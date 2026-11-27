@@ -184,7 +184,7 @@ sync<StrongRef<PCB>> PCB::fork(const UserContext &ctx) {
     child->set_cwd(get_cwd());
     {
         LockGuard g{signal_lock};
-        for (int i = 0; i < 16; ++i) child->actions[i] = actions[i];
+        for (int i = 0; i < PCB::NSIG; ++i) child->actions[i] = actions[i];
     }
     child->fd_table.copy_from(fd_table);
     { LockGuard g{pid_lock}; process_table.put(child->pid, WeakRef{child}); }

@@ -475,9 +475,10 @@ struct PCB {
     struct SignalAction { uint64_t handler = 0, flags = 0, restorer = 0, mask = 0; };
     static constexpr uint64_t SIGNALS = (1ull<<1)|(1ull<<6)|(1ull<<9)|(1ull<<10)|(1ull<<13)|(1ull<<14);
     SpinLock signal_lock;
-    SignalAction actions[16];
+    static constexpr int NSIG = 65;
+    SignalAction actions[NSIG];
+    uint32_t signal_sender[NSIG]{};
     uint64_t pending = 0, alarm_deadline = 0;
-    uint32_t signal_sender[16]{};
     uint32_t death_signal = 0;
     bool finished = false;
     static int64_t send_signal(int64_t pid, uint32_t sig, uint32_t sender);
@@ -557,6 +558,10 @@ void free_strings(char **v);
 sync<void> sleep_until(uint64_t deadline);
 void poll_sleepers();
 
+struct Interruptible {
+    void (*interrupt)(Interruptible *self);
+};
+
 struct TCB {
     static SpinLock tid_lock;
     static uint64_t current_tid;
@@ -585,6 +590,13 @@ struct TCB {
     uint64_t clear_tid_addr = 0;
     sync<void> clear_tid();
     uint64_t blocked_signals = 0, signal_frame = 0;
+    uint64_t thread_pending = 0;
+    uint32_t thread_sender[PCB::NSIG]{};
+    struct { uint64_t sp = 0, size = 0; uint32_t flags = 2;} altstack;
+    SpinLock wait_lock;
+    Interruptible *blocked_on = nullptr;
+    void interrupt_wait();
+    bool signal_pending();
     bool deliver_signal(int forced = 0, uintptr_t address = 0, int code = 0);
     bool restore_signal();
 

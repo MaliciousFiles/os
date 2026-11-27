@@ -735,6 +735,32 @@ sync<void> TCB::clear_tid() {
   if (process->as->memory_areas) futex_wake(futex_key(this, addr, false), 1);
 }
 
+void TCB::interrupt_wait() {
+  Interruptible *w;
+  {
+    LockGuard g{wait_lock};
+    w = std::exchange(blocked_on, nullptr);
+  }
+  if (w) {
+    w->interrupt(w);
+  }
+}
+
+bool TCB::signal_pending() {
+  LockGuard g{process->signal_lock};
+  uint64_t ready = (process->pending | thread_pending) & ~blocked_signals;
+  for (int sig = 1; sig <= 64 && ready; ++sig) {
+    uint64_t mask = uint64_t{1} << (sig - 1);
+    if (ready & mask) {
+      if (process->actions[sig].handler != 1) {
+        return true;
+      }
+      ready &= ~mask;
+    }
+  }
+  return false;
+}
+
 void Syscall::init_core() {
   Msr::IA32_LSTAR().write(uint64_t(syscallHandler_));
   Msr::IA32_STAR().write((SYSRET_BASE << 48) |
