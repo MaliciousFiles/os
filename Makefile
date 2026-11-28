@@ -97,7 +97,7 @@ QEMU_ACCEL ?= tcg,thread=multi
 QEMU_CPU ?= max
 QEMU_SMP ?= 4
 QEMU_MEM ?= 128m
-QEMU_TIMEOUT ?= 10
+QEMU_TIMEOUT ?=
 QEMU_TIMEOUT_CMD ?= timeout
 QEMU_DEBUG ?= # -d int
 
@@ -121,7 +121,6 @@ qemu_console_flags = -chardev file,id=console,path=$2,input-path=${TEST_BUILD}$1
 
 QEMU_FLAGS = -no-reboot \
 	     ${QEMU_CONFIG_FLAGS} \
-	     -nographic\
 	     --monitor none \
 	     -serial file:${TEST_OUT}$*.debug \
 	     ${call qemu_console_flags,$*,${TEST_OUT}$*.out} \
@@ -130,7 +129,7 @@ QEMU_FLAGS = -no-reboot \
 
 TIME = $(shell which time)
 
-.PHONY: ${TESTS} sig test tests all clean lint check_compiler ${TEST_TARGETS} help qemu_config_flags qemu_cmd before_test 
+.PHONY: ${TESTS} sig test tests all clean lint check_compiler ${TEST_TARGETS} help qemu_config_flags qemu_cmd before_test
 
 all : ${TESTS};
 
@@ -314,7 +313,7 @@ ${TEST_BUILD}%.console : Makefile $$(wildcard ${TESTS_DIR}/$$*.in)
 ${TEST_OUTS} : ${TEST_OUT}%.out : Makefile % ${TEST_BUILD}%.console
 	@rm -f ${TEST_OUT}$*.out ${TEST_OUT}$*.debug ${TEST_OUT}$*.failure
 	@touch ${TEST_OUT}$*.failure
-	-(${TIME} --quiet -o ${TEST_OUT}$*.time -f "%E" ${QEMU_TIMEOUT_CMD} ${QEMU_TIMEOUT} ${QEMU_CMD} ${QEMU_FLAGS} > ${TEST_OUT}$*.failure 2>&1); if [ $$? -eq 124 ]; then echo "timeout" > ${TEST_OUT}$*.failure; echo "timeout" > ${TEST_OUT}$*.time; fi
+	-(${TIME} --quiet -o ${TEST_OUT}$*.time -f "%E" ${if ${QEMU_TIMEOUT},${QEMU_TIMEOUT_CMD} ${QEMU_TIMEOUT} }${QEMU_CMD} ${QEMU_FLAGS} > ${TEST_OUT}$*.failure 2>&1); qemu_status=$$?; if [ "${QEMU_TIMEOUT}" != "" ] && [ $$qemu_status -eq 124 ]; then echo "timeout" > ${TEST_OUT}$*.failure; echo "timeout" > ${TEST_OUT}$*.time; fi
 	@[ -s ${TEST_OUT}$*.debug ] || echo "failed to run, look in ${TEST_OUT}$*.failure for more details" > ${TEST_OUT}$*.out
 	@touch ${TEST_OUT}$*.out ${TEST_OUT}$*.cycles
 	@-egrep '^@@@ ' ${TEST_OUT}$*.debug > ${TEST_OUT}$*.cycles 2>&1
