@@ -66,6 +66,7 @@ constexpr uint64_t PIPE2 = 293;      // pipe2(pipefd[2], flags)
 constexpr uint64_t EXECVEAT = 322;   // execveat(dirfd, path, argv, envp,
                                      //      flags)
 constexpr uint64_t CLONE3 = 435;     // clone3(args, size), threads only
+constexpr uint64_t GRAPHICS_FILL = 1000; // test: fill the active framebuffer
 
 // open/openat's flags (Linux's values). Ignores permissions and write to
 // files.

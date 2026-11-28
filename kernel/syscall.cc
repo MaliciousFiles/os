@@ -24,6 +24,7 @@
 #include "memory/physmem.h"
 #include "async/sync.h"
 #include "machine/x86_64.h"
+#include "io/framebuffer.h"
 
 #include <utility>
 
@@ -262,6 +263,8 @@ uint32_t futex_wake(FutexKey key, uint32_t count) {
 sync<uint64_t> dispatch(TCB *t) {
   UserContext &c = t->context;
   switch (c.rax) {
+  case Syscall::GRAPHICS_FILL:
+    co_return Graphics::fill(uint32_t(c.rdi)) ? 0 : Syscall::ENODEV;
   case Syscall::READ: {
     // read(fd, buf, len): stdin only, one character from the console (COM2),
     // raw: no echo, no line editing.

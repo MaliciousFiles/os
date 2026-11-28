@@ -122,12 +122,7 @@ extern "C" [[noreturn]] void system_main(void) {
         fb->red_mask_size == 8 && fb->red_mask_shift == 16 &&
         fb->green_mask_size == 8 && fb->green_mask_shift == 8 &&
         fb->blue_mask_size == 8 && fb->blue_mask_shift == 0) {
-      for (uint64_t y = 0; y < Graphics::fb.height; ++y) {
-        for (uint64_t x = 0; x < Graphics::fb.width; ++x) {
-          Graphics::put_pixel(x, y, 0x00FF0000);
-        }
-      }
-      KPRINT("painted framebuffer red\n");
+      KPRINT("framebuffer initialized\n");
     } else {
       KPRINT("unsupported framebuffer format\n");
     }

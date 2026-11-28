@@ -45,3 +45,4 @@
 #define SYS_pipe2 293
 #define SYS_execveat 322
 #define SYS_clone3 435
+#define SYS_graphics_fill 1000
