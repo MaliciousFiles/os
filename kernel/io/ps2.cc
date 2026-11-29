@@ -8,7 +8,12 @@
 #include "async/event.h"
 #include "structures/pcb.h"
 #include "syscall.h"
+#include "structures/ccb.h"
+#include "structures/idt.h"
+#include "machine/x86_64.h"
+#include "memory/vmm.h"
 
+extern "C" void ps2Handler_();
 namespace {
 
 constexpr uint16_t DATA = 0x60;
@@ -89,6 +94,63 @@ bool mouse_command(uint8_t byte){
 
 bool set_mouse_rate(uint8_t rate){
     return mouse_command(0xF3) && mouse_command(rate);
+}
+
+constexpr uint8_t INPUT_VECTOR = 0x40;
+constexpr uint64_t RAW_CAPACITY = 1024;
+
+struct RawByte {
+    uint8_t status;
+    uint8_t data;
+};
+
+RawByte raw_ring[RAW_CAPACITY]{};
+uint64_t raw_head = 0;
+uint64_t raw_count = 0;
+uint64_t raw_dropped = 0;
+
+SpinLock raw_lock;
+::Event raw_available;
+
+volatile uint32_t* ioapic = nullptr;
+bool input_started = false;
+
+uint32_t ioapic_read(uint32_t reg){
+    ioapic[0] = reg;
+    return ioapic[4];
+}
+
+void ioapic_write(uint32_t reg, uint32_t value){
+    ioapic[0] = reg;
+    ioapic[4] = value;
+}
+
+void route_input_irq(uint32_t irq, uint32_t destination, bool masked){
+    uint32_t reg = 0x10 + 2*irq;
+
+    ioapic_write(reg, ioapic_read(reg) | (1u << 16));
+    ioapic_write(reg + 1, destination << 24);
+
+    ioapic_write(reg, INPUT_VECTOR | (masked ? (1u << 16) : 0));
+}
+
+void capture_bytes(){
+    while(true){
+        uint8_t status = inb(STATUS);
+        if(!(status & 0x01)) break;
+
+        uint8_t data = inb(DATA);
+        if(raw_count == RAW_CAPACITY){
+            raw_dropped++;
+            continue;
+        }
+
+        uint64_t tail = (raw_head+raw_count)%RAW_CAPACITY;
+        raw_ring[tail] = RawByte{status, data};
+        raw_count++;
+    }
+
+    if(raw_count != 0) raw_available.trigger();
 }
 
 
@@ -205,20 +267,97 @@ void PS2::decode_mouse(uint8_t byte) {
     }
 }
 
-async<void> PS2::poll() {
-    // TODO: loop never ends, havent decided how we know when to exit
-    while (true) {
-        uint8_t status_byte = inb(STATUS);
-        if(!(status_byte & 0x01)){
-            co_await impl::sleep_until(rdtsc() + (Sys::tsc_hz + 999) / 1000);
+async<void> PS2::process_input(){
+    while(true){
+        RawByte byte;
+
+        {
+            LockGuard guard{raw_lock};
+
+            while(raw_count == 0) co_await raw_available.wait(raw_lock);
+            
+            byte = raw_ring[raw_head];
+            raw_head = (raw_head + 1) % RAW_CAPACITY;
+            raw_count--;
         }
-        else {
-            uint8_t data_byte = inb(DATA);
-            if (status_byte & 0x20) decode_mouse(data_byte);
-            else decode_keyboard(data_byte);
+
+        // discard bytes marked with timeout/parity errors.
+        if(byte.status & 0xC0) continue;
+
+        if(byte.status & 0x20){
+            decode_mouse(byte.data);
+        } else {
+            decode_keyboard(byte.data);
         }
     }
-    
+}
+
+void PS2::start_interrupts(){
+    ASSERT(!input_started);
+    input_started = true;
+
+    // QEMU q35's I/O APIC.
+    ioapic = reinterpret_cast<volatile uint32_t*>(VMM::map_device(PA{0xFEC00000}, 4096).va());
+
+    bool was_disabled = disable();
+
+    uint32_t destination = impl::CCB::current()->apic_id;
+    ASSERT(destination < 256);
+
+    IDT::interrupt(INPUT_VECTOR, uintptr_t(ps2Handler_));
+
+    route_input_irq(1, destination, true);
+    route_input_irq(12, destination, true);
+
+    auto command = [](uint8_t value){
+        ASSERT(wait_then_write());
+        outb(COMMAND, value);
+    };
+
+    // pause both ports while changing the controller configuration.
+    command(0xAD);
+    command(0xA7);
+
+    {
+        LockGuard guard{raw_lock};
+        capture_bytes();
+    }
+
+    command(0x20);
+    ASSERT(wait_then_read());
+    uint8_t config = inb(DATA);
+
+    // clear iqr bits
+    config &= ~0x33;
+    // enable keyboard irq
+    config |= 0x41;
+    // enable mouse irq if the mouse is enabled
+    if(mouse_packet_size != 0) config |= 0x02;
+
+    process_input();
+
+    command(0x60);
+    ASSERT(wait_then_write());
+    outb(DATA, config);
+
+    route_input_irq(1, destination, false);
+    route_input_irq(12, destination, mouse_packet_size == 0);
+
+    {
+        LockGuard guard{raw_lock};
+        capture_bytes();
+    }
+
+    restore(was_disabled);
+}
+
+extern "C" void ps2Handler(){
+    {
+        LockGuard guard{raw_lock};
+        capture_bytes();
+    }
+
+    Msr::EOI().write(0);
 }
 
 void PS2::handle_event(Event event) {

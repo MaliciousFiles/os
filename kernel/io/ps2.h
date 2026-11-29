@@ -31,6 +31,7 @@ void decode_mouse(uint8_t byte);
 
 void handle_event(Event event);
 
-async<void> poll();
+void start_interrupts();
+async<void> process_input();
 
 } // namespace PS2

@@ -584,3 +584,54 @@ syscallHandler_:
 
 	.section .note.GNU-stack,"",@progbits
 	
+        .text
+        .global ps2Handler_
+ps2Handler_:
+        // Switch to kernel GS when interrupted from user mode.
+        testb $3, 8(%rsp)
+        jz 1f
+        swapgs
+1:
+        cld
+
+        push %rax
+        push %rcx
+        push %rdx
+        push %rsi
+        push %rdi
+        push %r8
+        push %r9
+        push %r10
+        push %r11
+        push %rbx
+
+        // Preserve floating-point/SSE state and align the stack.
+        mov %rsp, %rbx
+        sub $512, %rsp
+        and $-16, %rsp
+        fxsave64 (%rsp)
+
+        fninit
+        ldmxcsr kernel_mxcsr(%rip)
+
+        call ps2Handler
+
+        fxrstor64 (%rsp)
+        mov %rbx, %rsp
+
+        pop %rbx
+        pop %r11
+        pop %r10
+        pop %r9
+        pop %r8
+        pop %rdi
+        pop %rsi
+        pop %rdx
+        pop %rcx
+        pop %rax
+
+        testb $3, 8(%rsp)
+        jz 2f
+        swapgs
+2:
+        iretq
