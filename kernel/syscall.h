@@ -67,6 +67,8 @@ constexpr uint64_t EXECVEAT = 322;   // execveat(dirfd, path, argv, envp,
                                      //      flags)
 constexpr uint64_t CLONE3 = 435;     // clone3(args, size), threads only
 constexpr uint64_t GRAPHICS_FILL = 1000; // test: fill the active framebuffer
+constexpr uint64_t GRAPHICS_GET_INFO = 1001; // graphics_info *out
+constexpr uint64_t GRAPHICS_PRESENT = 1002;  // pixels, stride, pixel format
 
 // open/openat's flags (Linux's values). Ignores permissions and write to
 // files.

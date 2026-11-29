@@ -13,6 +13,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <graphics.h>
 #include <stdarg.h>
 #include <sys/futex.h>
 #include <sys/syscall.h>
@@ -44,6 +45,15 @@ long __syscall_result(long result) {
 
 long syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
   return __syscall_result(__syscall(n, a0, a1, a2, a3, a4, a5));
+}
+
+int graphics_get_info(struct graphics_info *info) {
+  return (int)syscall(SYS_graphics_get_info, (long)info, 0, 0, 0, 0, 0);
+}
+
+int graphics_present(const void *pixels, size_t stride, uint32_t format) {
+  return (int)syscall(SYS_graphics_present, (long)pixels, (long)stride,
+                      format, 0, 0, 0);
 }
 
 ssize_t read(int fd, void *buf, size_t count) {

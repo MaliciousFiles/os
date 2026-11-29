@@ -46,3 +46,5 @@
 #define SYS_execveat 322
 #define SYS_clone3 435
 #define SYS_graphics_fill 1000
+#define SYS_graphics_get_info 1001
+#define SYS_graphics_present 1002

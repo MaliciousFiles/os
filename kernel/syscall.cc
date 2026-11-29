@@ -90,6 +90,34 @@ bool write_user(void *dst, const void *src, uint64_t len) {
   return user_range(uintptr_t(dst), len) && !VMM::copy_user_(dst, src, len);
 }
 
+int64_t present_graphics(uintptr_t source, uint64_t stride, uint32_t format) {
+  if (!Graphics::ready) return Syscall::ENODEV;
+  if (!Graphics::supported_format(format) || source == 0 ||
+      Graphics::fb.width > UINT64_MAX / 4) return Syscall::EINVAL;
+
+  const uint64_t row_bytes = Graphics::fb.width * 4;
+  if (stride < row_bytes ||
+      Graphics::fb.height - 1 > (UINT64_MAX - row_bytes) / stride)
+    return Syscall::EINVAL;
+  const uint64_t source_bytes = (Graphics::fb.height - 1) * stride + row_bytes;
+  if (!user_range(source, source_bytes)) return Syscall::EFAULT;
+
+  // Keep userspace faults outside the framebuffer writer lock. 
+  constexpr uint64_t CHUNK_BYTES = 1024;
+  uint8_t bounce[CHUNK_BYTES];
+  for (uint64_t y = 0; y < Graphics::fb.height; ++y) {
+    for (uint64_t x_bytes = 0; x_bytes < row_bytes;) {
+      const uint64_t bytes = std::min<uint64_t>(CHUNK_BYTES, row_bytes - x_bytes);
+      const uintptr_t address = source + y * stride + x_bytes;
+      if (!read_user(bounce, reinterpret_cast<void *>(address), bytes))
+        return Syscall::EFAULT;
+      Graphics::write_pixels(y, x_bytes / 4, bounce, bytes / 4, format);
+      x_bytes += bytes;
+    }
+  }
+  return 0;
+}
+
 constexpr uint64_t PATH_MAX = 4096;
 
 struct Path { char bytes[PATH_MAX]; };
@@ -265,6 +293,16 @@ sync<uint64_t> dispatch(TCB *t) {
   switch (c.rax) {
   case Syscall::GRAPHICS_FILL:
     co_return Graphics::fill(uint32_t(c.rdi)) ? 0 : Syscall::ENODEV;
+  case Syscall::GRAPHICS_GET_INFO: {
+    // you'll never guess what this syscall does
+    if (!Graphics::ready) co_return Syscall::ENODEV;
+    auto info = Graphics::info();
+    if (!write_user(reinterpret_cast<void *>(c.rdi), &info, sizeof(info)))
+      co_return Syscall::EFAULT;
+    co_return 0;
+  }
+  case Syscall::GRAPHICS_PRESENT:
+    co_return present_graphics(c.rdi, c.rsi, uint32_t(c.rdx));
   case Syscall::READ: {
     // read(fd, buf, len): stdin only, one character from the console (COM2),
     // raw: no echo, no line editing.
