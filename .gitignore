@@ -1,6 +1,17 @@
 .idea/
-
-# Local build and graphics test outputs
+*.debug
 /build/
-/graphics_test.*
-/image.debug
+.nfs*
+*.data
+*.cycles
+*.time
+*.failure
+*.raw
+*.out
+*.result
+*.diff
+disks/
+all_tests/
+all_results/
+my_results/
+my_submission/
