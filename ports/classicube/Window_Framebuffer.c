@@ -13,9 +13,6 @@ add only the kernel interfaces needed to manage window buffers safely. Coordinat
 
 with the existing graphics_get_info / graphics_present calls, and leave input, decorations, and a 
 full window manager out of scope unless needed for a minimal demo.
-
-
-
 */
 struct _DisplayData DisplayInfo;
 struct cc_window WindowInfo;

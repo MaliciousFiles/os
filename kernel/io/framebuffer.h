@@ -54,8 +54,3 @@ void write_pixels(uint64_t y, uint64_t x, const uint8_t *source,
 void put_pixel(uint64_t x, uint64_t y, uint32_t color);
 
 bool fill(uint32_t color);
-
-// This is the kernel's scanout endpoint. Rendering and back buffers belong in
-// userspace; GRAPHICS_PRESENT copies a complete frame here. This is a software
-// present, not a hardware page flip or a vblank-synchronized swap.
-}
