@@ -6,7 +6,7 @@ If running Classicube, go to stdlib.h and set the macro(obvious which one) to 1,
 
 Texture files aren't automatically built into the executable, (minecraft/classicube/misc/cc_textures.zip). For a MVP dem, we can put it on the image at that path, or embed it ourselves.
 
-Also we need better timer stuff.
+Also we need better timer stuff, should be complete with the inputs from the syscalls team
 
 dynamic loading + most java esque syscalls not needed for this minimal build.
 Audio and networking are also pretty optional.
