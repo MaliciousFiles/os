@@ -1,8 +1,22 @@
-#include "../../third_party/classicube/src/Bitmap.h"
-#include "../../third_party/classicube/src/Errors.h"
-#include "../../third_party/classicube/src/Window.h"
+#include "../../minecraft/classicube/src/Bitmap.h"
+#include "../../minecraft/classicube/src/Errors.h"
+#include "../../minecraft/classicube/src/Window.h"
 #include "../../user/libc/include/graphics.h"
 
+
+/*
+Set up a window framebuffer that apps can render into independently of the display. 
+Give each window its own pixel buffer and dimensions, and provide basic create/resize/destroy and 
+present operations. For now, presenting a window should copy or composite its buffer into the 
+existing primary framebuffer. Keep the buffer and drawing work in user space where possible; 
+add only the kernel interfaces needed to manage window buffers safely. Coordinate the API shape 
+
+with the existing graphics_get_info / graphics_present calls, and leave input, decorations, and a 
+full window manager out of scope unless needed for a minimal demo.
+
+
+
+*/
 struct _DisplayData DisplayInfo;
 struct cc_window WindowInfo;
 struct cc_window Window_Alt;
