@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "async/atomic.h"
 #include "async/future.h"
 #include "lib/shared.h"
 #include "async/spin_lock.h"
@@ -173,6 +174,7 @@ class PipeFile : public OpenFile {
         PipePage *head = nullptr, *tail = nullptr;
         uint64_t pages = 0;
         bool reader = true, writer = true;
+        PipeFile* read_write_ends[2] = {nullptr, nullptr};
 
         ~State() {
             while (head) {
@@ -185,11 +187,31 @@ class PipeFile : public OpenFile {
     };
     StrongRef<State> state;
 
+    static uint32_t ready_bitmask(State &s, bool read_pipe) {
+      if (read_pipe) return (!s.writer ? Poll::HUP : 0) | (s.head ? Poll::IN | Poll::RDNORM : 0);
+      if (s.pages >= PIPE_CAPACITY && !(s.tail && FRAME_SIZE - s.tail->writeOffset >= PIPE_BUF)) {
+        return !s.reader ? Poll::ERR : 0;
+      } else {
+        return Poll::OUT | Poll::WRNORM | (!s.reader ? Poll::ERR : 0);
+      }
+    }
+
+    static void notify_read_and_write_ends(State &s) {
+      if (s.read_write_ends[0]) s.read_write_ends[0]->poll_queue.notify(ready_bitmask(s, true));
+      if (s.read_write_ends[1]) s.read_write_ends[1]->poll_queue.notify(ready_bitmask(s, false));
+    }
+
     PipeFile(StrongRef<State> state, bool read) : OpenFile(PIPE, read, !read), state(state) {}
 
 public:
+  uint32_t poll_mask() override {
+    LockGuard g{state->lock};
+    return ready_bitmask(*state.operator->(), rd);
+  }
     ~PipeFile() override {
         LockGuard g{state->lock};
+        State &s = *state.operator->();
+        s.read_write_ends[rd ? 0 : 1] = nullptr;
         if (rd) {
             state->reader = false;
             state->writable.trigger();
@@ -197,12 +219,14 @@ public:
             state->writer = false;
             state->readable.trigger();
         }
+        notify_read_and_write_ends(s);
     }
 
     static std::pair<StrongRef<OpenFile>, StrongRef<OpenFile>> create() {
         StrongRef state{new State};
-        return {StrongRef<OpenFile>{new PipeFile{state, true}},
-                StrongRef<OpenFile>{new PipeFile{state, false}}};
+        auto *read = new PipeFile{state, true}, *write = new PipeFile{state, false};
+        state->read_write_ends[0] = read; state->read_write_ends[1] = write;
+        return {StrongRef<OpenFile>{read}, StrongRef<OpenFile>{write}};
     }
 
     sync<uint64_t> read(char *buf, uint64_t len) override {
@@ -214,6 +238,7 @@ public:
         {
             LockGuard g{s.lock};
             while (s.head == nullptr && s.writer) {
+                if (is_nonblocking()) co_return Syscall::EAGAIN;
                 co_await s.readable.wait(s.lock);
                 if (current_thread_dead()) co_return 0;
             }
@@ -246,6 +271,7 @@ public:
                 s.writable.trigger();
             }
         }
+        notify_read_and_write_ends(s);
 
         co_return read ? read : left ? Syscall::EFAULT : 0;
     }
@@ -259,6 +285,8 @@ public:
             // Reserve enough room before copying any of this atomic chunk.
             while (s.reader && s.pages == PIPE_CAPACITY &&
                    (s.tail == nullptr || FRAME_SIZE - s.tail->writeOffset < writing)) {
+                if (is_nonblocking())
+                  co_return written ? written : Syscall::EAGAIN;
                 co_await s.writable.wait(s.lock);
                 if (current_thread_dead()) co_return written;
             }
@@ -284,6 +312,7 @@ public:
                 len -= to_write;
             }
             s.readable.trigger();
+            notify_read_and_write_ends(s);
         }
 
         co_return written;
@@ -582,6 +611,7 @@ constexpr uint64_t PROCESS_STACK_SIZE = 64 * 1024;
 void free_strings(char **v);
 sync<void> sleep_until(uint64_t deadline);
 void poll_sleepers();
+void wake_expired_threads();
 
 struct TCB {
     static SpinLock tid_lock;

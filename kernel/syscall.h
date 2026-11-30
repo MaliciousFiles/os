@@ -32,6 +32,7 @@ constexpr uint64_t READ = 0;         // read(fd, buf, len), files and console
 constexpr uint64_t WRITE = 1;        // write(fd, buf, len), to the console
 constexpr uint64_t OPEN = 2;         // open(path, flags, mode)
 constexpr uint64_t CLOSE = 3;        // close(fd)
+constexpr uint64_t POLL = 7;         // poll(struct pollfd *fds, nfds_t nfds, int timeout);
 constexpr uint64_t LSEEK = 8;        // lseek(fd, offset, whence)
 constexpr uint64_t MMAP = 9;         // mmap(addr, length, prot, flags, fd,
                                      //      offset), anonymous or MAP_PRIVATE

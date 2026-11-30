@@ -25,6 +25,7 @@
 #include "async/sync.h"
 #include "machine/x86_64.h"
 #include "net/socket_syscalls.h"
+#include "structures/polling.h"
 
 #include <utility>
 
@@ -621,11 +622,12 @@ sync<uint64_t> dispatch(TCB *t) {
     uint64_t flags = c.rsi;
 
     // we only support cloexec
-    if (flags & ~Syscall::O_CLOEXEC) co_return Syscall::EINVAL;
+    if (flags & ~(Syscall::O_CLOEXEC | Syscall::O_NONBLOCK)) co_return Syscall::EINVAL;
 
     if (!user_range((uintptr_t) pipefd, sizeof(uint32_t)*2)) co_return Syscall::EFAULT;
 
     auto [readFile, writeFile] = impl::PipeFile::create();
+    if (flags & Syscall::O_NONBLOCK) { readFile->set_nonblocking(true); writeFile->set_nonblocking(true); }
 
     uint32_t fds[2];
     int64_t result = t->process->fd_table.open_pair(readFile, writeFile, flags & Syscall::O_CLOEXEC, fds);
@@ -641,6 +643,15 @@ sync<uint64_t> dispatch(TCB *t) {
     uint64_t fd = c.rdi;
 
     co_return t->process->fd_table.close(fd) ? 0 : Syscall::EBADF;
+  }
+  case Syscall::POLL: {
+    // copied from man page
+    struct pollfd {
+        int   fd;         /* file descriptor */
+        short events;     /* requested events */
+        short revents;    /* returned events */
+    };
+    co_return Syscall::ENOSYS;
   }
   case Syscall::LSEEK: {
     // lseek(fd, offset, whence)
