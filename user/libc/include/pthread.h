@@ -1,3 +1,4 @@
+#include <time.h>
 /* Copyright (C) 2026 Ahmed Gheith and contributors.
  *
  * Use restricted to classroom projects.

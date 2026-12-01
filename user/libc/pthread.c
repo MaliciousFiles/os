@@ -114,7 +114,7 @@ int pthread_mutex_unlock(pthread_mutex_t *m) {
 
 static int cond_wait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs) {
   const int saved = errno;
-  unsigned seq = __atomic_load_n(&c->seq, __ATOMIC_ACQUIRED);
+  unsigned seq = __atomic_load_n(&c->seq, __ATOMIC_ACQUIRE);
   pthread_mutex_unlock(m);
   int err = 0;
   if (!abs) {

@@ -16,7 +16,7 @@ static void add_ms(struct timespec *ts, long ms) {
 
 static long ms_since(const struct timespec *start) {
     struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    clock_gettime(CLOCK_REALTIME, &now);
     return (now.tv_sec - start->tv_sec) * 1000 + (now.tv_nsec - start->tv_nsec) / 1000000;
 }
 
@@ -44,7 +44,7 @@ int main(void) {
     int r = pthread_cond_timedwait(&cv, &lock, &until);
     pthread_mutex_unlock(&lock);
     puts(r == ETIMEDOUT ? "timed wait timed out" : "timed wait FAIL");
-    puts(ms_since(*start) >= 190 ? "waited long enough" : "returned early FAIL");
+    puts(ms_since(&start) >= 190 ? "waited long enough" : "returned early FAIL");
     clock_gettime(CLOCK_REALTIME, &start);
     until = start;
     add_ms(&until, 3000);

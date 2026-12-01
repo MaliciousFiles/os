@@ -494,6 +494,8 @@ sync<uint64_t> dispatch(TCB *t) {
     if (size < 64 || size > sizeof(args)) co_return Syscall::EINVAL;
     if (!read_user(&args, cl_args, size)) co_return Syscall::EFAULT;
 
+    if (args.exit_signal != 0) co_return Syscall::EINVAL;
+
     if (args.stack == 0 || args.stack_size == 0) co_return Syscall::EINVAL;
     if (!user_range(args.stack, args.stack_size)) co_return Syscall::EFAULT;
     co_return co_await spawn_thread(t, args.flags, (args.stack + args.stack_size) & ~uintptr_t(15), args.parent_tid, args.child_tid, args.tls);
@@ -508,7 +510,7 @@ sync<uint64_t> dispatch(TCB *t) {
       if (c.rsi >= VMM::VA_END) co_return Syscall::EPERM;
       c.fs_base = c.rsi;
       co_return 0;
-    case Syscall::ARCH_GET_GS:
+    case Syscall::ARCH_SET_GS:
       if (c.rsi >= VMM::VA_END) co_return Syscall::EPERM;
       c.gs_base = c.rsi;
       co_return 0;
@@ -523,7 +525,7 @@ sync<uint64_t> dispatch(TCB *t) {
     }
   }
   case Syscall::SET_TID_ADDRESS: {
-    tid->clear_tid_addr = c.rdi;
+    t->clear_tid_addr = c.rdi;
     co_return t->tid;
   }
   case Syscall::RSEQ:

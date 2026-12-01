@@ -35,7 +35,7 @@ static void child(void *arg) {
 }
 
 int main(void) {
-    long r = syscall(SYS_set_tid_address, (long)&clear_slot, 0, 0, 0, 0);
+    long r = syscall(SYS_set_tid_address, (long)&clear_slot, 0, 0, 0, 0, 0);
     puts(r == gettid() ? "set_tid_address returns tid" : "set_tid_address FAIL");
     syscall(SYS_set_tid_address, 0, 0, 0, 0, 0, 0);
     r = syscall(SYS_clone, CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | 17, (long)(child_stack + sizeof(child_stack)), 0, 0, 0, 0);
