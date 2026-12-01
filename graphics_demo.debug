@@ -19,7 +19,7 @@ CR4 0000000000010622
   00000010 FSGSBase (Fast Global Base Switch)
 framebuffer address=ffff8000fc000000 width=1280 height=800 pitch=5120 bpp=32 hhdm=ffff800000000000
 framebuffer initialized
-tsc 2688077200 Hz, boot time 1796083160
+tsc 2688966800 Hz, boot time 1796083525
 | heap init ffffffff8008e5c0 00600000
 [kernel/lib/heap.cc:init:131] | heap range ffffffff8008e5c8 ffffffff8068e5b8
 _init_array_start:ffffffff8008a4a0 _init_array_end:ffffffff8008a540
@@ -32,16 +32,16 @@ bootstrapping core index=0 lapic_id=0
 old efer 0000000000000d00
 old efer 0000000000000d00
 new efer 0000000000000d01
-old efer 0000000000000d00
 new efer 0000000000000d01
 old efer 0000000000000d00
 new efer 0000000000000d01
-new efer 0000000000000d01
-bootstrapped core 2 (lapic_id 2)
 bootstrapped core 1 (lapic_id 1)
-bootstrapped core 3 (lapic_id 3)
 bootstrapped core 0 (lapic_id 0)
+old efer 0000000000000d00
+bootstrapped core 2 (lapic_id 2)
+new efer 0000000000000d01
+bootstrapped core 3 (lapic_id 3)
 CORE START (active: 1, queue: 1)
-CORE START (active: 4, queue: 1)
-CORE START (active: 2, queue: 1)
 CORE START (active: 3, queue: 1)
+CORE START (active: 2, queue: 1)
+CORE START (active: 4, queue: 1)
