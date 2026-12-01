@@ -143,6 +143,59 @@ PPN PhysMem::alloc() {
   return PPN{pa};
 }
 
+PPN PhysMem::allocBelow4G() { //technically this works, it might be too slow though
+  
+  constexpr uint64_t maxBase = (UINT64_C(1) << 32) - FRAME_SIZE;
+
+  PA pa{0};
+  lock.lock();
+
+  auto **frameLink = &avail;
+  while (*frameLink && PA{(*frameLink)->ppn()}.pa() > maxBase) {
+    frameLink = &(*frameLink)->next;
+  }
+
+  if (*frameLink) {
+    auto *frame = *frameLink;
+    pa = PA{frame->ppn()};
+    *frameLink = frame->next;
+  } else {
+    auto **rangeLink = &free_ranges;
+
+    while (*rangeLink && ((*rangeLink)->base > maxBase || (*rangeLink)->length < FRAME_SIZE)) {
+      rangeLink = &(*rangeLink)->next;
+    }
+
+    if (!*rangeLink) {
+      lock.unlock();
+      KPANIC("?\n", "out of frames below 4 GiB");
+    }
+
+    auto *range = *rangeLink;
+    pa = PA{range->base};
+
+    range->base += FRAME_SIZE;
+    range->length -= FRAME_SIZE;
+
+    if (range->length == 0) {
+      *rangeLink = range->next;
+    }
+  }
+
+  n_allocated++;
+  lock.unlock();
+
+  uint64_t *words = VA{pa};
+
+  for (uint64_t i = 0; i < FRAME_SIZE / sizeof(uint64_t); i++) {
+    words[i] = 0;
+  }
+
+  return PPN{pa};
+
+
+}
+
 void PhysMem::free(PPN ppn) {
   impl::AvailFrame *frame = VA(PA(ppn));
   lock.lock();

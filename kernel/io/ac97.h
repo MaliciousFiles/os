@@ -2,8 +2,14 @@
 
 #include <cstdint>
 #include "io/pci.h"
+#include "memory/vmm.h"
+#include "async/event.h"
 
-class BufferDescriptor; 
+struct BufferDescriptor {
+    uint32_t address;
+    uint16_t sampleCount;
+    uint16_t flags;
+};
 
 
 //contains information about each region
@@ -11,7 +17,21 @@ struct DMARegion {
     VA virtualAddress;
     PA dmaAddress; //will be the physical address? must fit in 32 bits tho
     size_t size;
+
+    DMARegion(VA va, PA pa, size_t size) : virtualAddress(va), dmaAddress(pa), size(size) {}
+
+    DMARegion(const DMARegion&) = delete;
+    DMARegion& operator=(const DMARegion&) = delete;
+
+    ~DMARegion() {
+        PPN frame = PPN{dmaAddress};
+        physMem.free(frame);
+    }
 };
+
+
+static constexpr unsigned SLOT_COUNT = 32;
+static constexpr unsigned QUEUE_CAPACITY = SLOT_COUNT - 1;
 
 
 class AC97Driver {
@@ -21,8 +41,28 @@ private:
     uint16_t mixerBase;
     uint16_t busMasterBase;
 
-    BufferDescriptor* bdl;
-    uintptr_t bdlDMAAddress;
+    StrongRef<DMARegion> descriptorList;
+    StrongRef<DMARegion> audioPages[SLOT_COUNT];
+
+    BufferDescriptor* bdl = nullptr;
+    uint32_t bdlDMAAddress = 0;;
+
+    unsigned head = 0;
+    unsigned tail = 0;
+    unsigned queued = 0;
+
+    bool started = false;
+    bool initialized = false;
+
+
+    BlockingLock playbackLock{};
+
+    SpinLock queueLock{};
+    Event queueChanged{};
+
+    uint64_t irqCount = 0;
+    uint64_t fifoErrors = 0;
+
 
     uint8_t read8(uint16_t offset) const {
         return inb(busMasterBase + offset);
@@ -56,13 +96,38 @@ private:
         outl(busMasterBase + offset, value);
     }
 
-    AC97Driver ();
+    uint16_t pcmStatus() const {
+        return read16(0x16);
+    }
+
+    uint8_t currentPcmDescriptor() const {
+        return read8(0x14);
+    }
+
+    uint16_t remainingPcmSamples() const {
+        return read16(0x18);
+    }
+
+    bool acquireCodec();
+    bool writeCodec16(uint16_t offset, uint16_t value);
+    bool initializeCodec();
+
+    void allocatePlaybackMemory();
+    bool resetPcmOutput();
+
+    void reclaimCompletedLocked();
 
 public:
-    void initialize();
-    void startPlayback();
-    void stopPlayback();
 
-    void submitAudio();
+    AC97Driver ();
 
-}
+    bool initialize();
+
+
+    bool stopPlayback();
+
+    bool handleInterrupt();
+
+    sync<bool> submitAudio(const int16_t* interleaved, size_t frameCount);
+    sync<bool> drainDMA();
+};

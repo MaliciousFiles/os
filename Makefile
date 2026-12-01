@@ -109,7 +109,9 @@ QEMU_CONFIG_FLAGS = -accel ${QEMU_ACCEL} \
 	            -cpu ${QEMU_CPU} \
 	            -smp ${QEMU_SMP} \
 	            -m ${QEMU_MEM} \
-	            ${QEMU_DEBUG}
+	            ${QEMU_DEBUG} \
+				-audiodev wav,id=audio0,path=ac97-test.wav \
+				-device AC97,audiodev=audio0,bus=pcie.0,addr=0x5
 
 # The console (user programs' read and write): the second serial port (COM2).
 # It reads TEST_BUILD/tN.console (TESTS_DIR/tN.in, if there is one, then ^D:

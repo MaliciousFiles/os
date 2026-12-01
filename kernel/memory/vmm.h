@@ -4,7 +4,7 @@
 
 #include "async/async.h"
 #include "filesystem/ext2.h"
-#include "physmem.h"
+#include "memory/physmem.h"
 #include "lib/shared.h"
 #include "async/sync.h"
 
@@ -76,7 +76,8 @@ inline VPN::VPN(VA va)
 
 namespace impl
 {
-void map(VPN vpn, PPN ppn, bool user, bool write, bool no_execute, uint64_t root = 0);
+void map(VPN vpn, PPN ppn, bool user, bool write, bool no_execute,
+         uint64_t root = 0, bool uncached = false);
 
 inline void invlpg(void *addr) {
   asm volatile("invlpg (%0)" : : "r"(addr) : "memory");
@@ -190,7 +191,9 @@ struct PageTableEntry
   bool present : 1;
   bool write : 1;
   bool user : 1;
-  uint16_t unused_1 : 3;
+  bool write_through : 1;
+  bool cache_disable : 1;
+  bool accessed : 1;
   bool dirty : 1;
   uint16_t unused_3 : 5;
   uint64_t ppn : 36;
@@ -244,8 +247,8 @@ static_assert(HEAP_BYTES % (UINT64_C(1) << 30) == 0);
 static_assert(((DEVICE_START_VAL + DEVICE_BYTES - 1) >> 39) ==
               (HEAP_START_VAL >> 39));
 
-// Maps device memory at pa and returns where.
+// Maps device memory at pa and returns where. Uncached mappings require PAT3=UC.
 //   Q: Does anything ever unmap it?
-extern VA map_device(PA pa, uint64_t bytes);
+extern VA map_device(PA pa, uint64_t bytes, bool uncached = false);
 
 } // namespace VMM

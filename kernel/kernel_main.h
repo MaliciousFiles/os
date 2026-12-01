@@ -13,6 +13,9 @@
 #pragma once
 
 #include "async/async.h"
-
-namespace impl { extern StrongRef<Ext2> fs; }
+#include "io/ac97.h"
+namespace impl { 
+    extern StrongRef<Ext2> fs; 
+    extern StrongRef<AC97Driver> ac97;    
+}
 extern async<void> kernel_main();

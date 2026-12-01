@@ -28,6 +28,7 @@
 #include "async/event.h"
 #include "io/console.h"
 #include "memory/vmm.h"
+#include "io/ac97.h"
 
 namespace impl
 {
@@ -35,7 +36,7 @@ class AddressSpace;
 struct TCB;
 bool current_thread_dead();
 
-enum FileType { SEEKING, CONSOLE, PIPE };
+enum FileType { SEEKING, CONSOLE, PIPE, AUDIO };
 
 class SeekingFile;
 
@@ -274,6 +275,32 @@ public:
         }
 
         co_return written;
+    }
+};
+
+class AudioFile : public OpenFile {
+    StrongRef<AC97Driver> driver;
+public:
+    explicit AudioFile(StrongRef<AC97Driver> driver) : OpenFile(AUDIO, false, true), driver(driver) {}
+
+    sync<uint64_t> write(char* buf, uint64_t len) override {
+        if (len == 0) {
+            co_return 0;
+        }
+
+        if (len > FRAME_SIZE || len % 4 != 0) {
+            co_return Syscall::EINVAL;
+        }
+
+
+        const auto* samples = (const int16_t*)buf;
+
+        if (!co_await driver->submitAudio(samples, len / 4)) {
+            co_return Syscall::EIO;
+        }
+
+        co_return len; 
+
     }
 };
 

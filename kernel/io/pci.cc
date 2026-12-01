@@ -85,7 +85,7 @@ Bar Function::bar(uint32_t n) const {
 }
 
 IoBar Function::io_bar(uint32_t n) const {
-  ASSERT(n > 6);
+  ASSERT(n < 6);
 
   const uint32_t offset = BAR0 + 4 * n;
 

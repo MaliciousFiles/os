@@ -39,6 +39,7 @@ void IDT::init_system() {
   // init_core points the APIC at spurious_index
   IDT::interrupt(impl::spurious_index, (uintptr_t)spuriousHandler_);
   IDT::interrupt(TIMER_VECTOR, (uintptr_t)timerHandler_);
+  IDT::interrupt(0x40, uintptr_t(ac97Handler_));
 
   // Interrupts are enabled now (for TLB shootdown IPIs). Mask the legacy PIC
   // so nothing shows up on the exception vectors.

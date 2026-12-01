@@ -31,14 +31,23 @@
 #include "lib/print.h"
 #include "filesystem/ramdisk.h"
 #include "lib/shared.h"
+#include "machine/ioapic.h"
 
-namespace impl { StrongRef<Ext2> fs; }
+namespace impl { StrongRef<Ext2> fs; StrongRef<AC97Driver> ac97; }
 
 using namespace impl;
 
 async<void> kernel_main() {
+
+    IOAPIC::init(PA{0xFEC00000ULL}, 0);
+
+    ac97 = StrongRef<AC97Driver>::make();
+    ASSERT(ac97->initialize());
+
     StrongRef<BlockIO> ide{new RamDisk(0)};
     fs = co_await Ext2::mount(ide);
+
+    
 
     StrongRef<Node> init = (co_await fs->find(fs->root, "/sbin/init")).file;
     ASSERT(init != nullptr);
@@ -61,5 +70,9 @@ async<void> kernel_main() {
 
     KPRINT("init exited: ?\n", Dec(exit_code));
     co_await fs->flush();
+
+    ASSERT(co_await ac97->drainDMA());
+    co_await impl::sleep_until(rdtsc() + Sys::tsc_hz / 10);
+
     mark_system_done();
 }

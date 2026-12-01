@@ -538,6 +538,27 @@ sync<uint64_t> dispatch(TCB *t) {
     bool read = (flags & 0b11) != Syscall::O_WRONLY;
     bool write = (flags & 0b11) != Syscall::O_RDONLY;
 
+    if (streq(path, "/dev/audio")) {
+      if ((flags & 0b11) != Syscall::O_WRONLY) {
+        co_return Syscall::EACCES;
+      }
+
+      if (flags & Syscall::O_DIRECTORY) {
+        co_return Syscall::ENOTDIR;
+      }
+
+      if ((flags & Syscall::O_CREAT) && (flags & Syscall::O_EXCL)) {
+        co_return Syscall::EEXIST;
+      }
+
+      if (impl::ac97 == nullptr) {
+        co_return Syscall::ENODEV;
+      }
+
+      co_return t->process->fd_table.open(
+        StrongRef<impl::OpenFile>{new impl::AudioFile(impl::ac97)}, flags & Syscall::O_CLOEXEC);
+    }
+
     StrongRef<Node> dir = t->process->get_cwd();
     if (path[0] != '/' && dir_fd != Syscall::AT_FDCWD) {
       auto file = t->process->fd_table.get(dir_fd);
