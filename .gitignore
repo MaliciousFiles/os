@@ -15,3 +15,8 @@ all_tests/
 all_results/
 my_results/
 my_submission/
+/graphics_test.*
+!/graphics_test.ok
+/graphics_demo.*
+!/graphics_demo.ok
+/image.debug
