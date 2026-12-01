@@ -3,4 +3,7 @@
 # Local build and graphics test outputs
 /build/
 /graphics_test.*
+!/graphics_test.ok
+/graphics_demo.*
+!/graphics_demo.ok
 /image.debug
