@@ -10,7 +10,7 @@ static int report_error(const char *message, size_t length) {
 
 static int32_t min_i32(int32_t a, int32_t b) { return a < b ? a : b; }
 
-// A simple rainbow cycle so the shapes are easy to tell apart.
+// rainbow cycle
 static uint32_t color_at(uint32_t step) {
   const uint32_t phase = step % 1536;
   uint32_t r, g, b;
@@ -54,7 +54,7 @@ static void draw_blooming_grid(struct graphics_surface *surface,
                                width - 1, cy + offset, color);
   }
 
-  // These rings make the grid feel like it is pushing out from a center.
+  // Throwing random slop against the wall
   for (int32_t ring = 1; ring <= 5; ++ring) {
     const int32_t radius = min_i32(width, height) * ring * scale / 1200;
     const int32_t x[8] = {0, 71, 100, 71, 0, -71, -100, -71};
@@ -121,24 +121,22 @@ static void draw_nested_shapes(struct graphics_surface *surface,
                                color);
   }
 
-  // A bright center marker helps show the animation's scale and symmetry.
+  // center thingy
   graphics_surface_fill_rect(surface, cx - 3, cy - 3, 7, 7, 0xFFFFFF);
 }
 
 int main(void) {
   struct graphics_surface surface;
-  if (graphics_surface_init(&surface, 0) < 0) {
+  /*if (graphics_surface_init(&surface, 0) < 0) {
     const char error[] = "graphics_surface_init failed\n";
     return report_error(error, sizeof(error) - 1);
   }
 
-  if (surface.display.width < 32 || surface.display.height < 32 ||
-      surface.display.width > INT32_MAX ||
-      surface.display.height > INT32_MAX) {
+  if (surface.display.width < 32 || surface.display.height < 32) {
     const char error[] = "unsupported framebuffer dimensions\n";
     graphics_surface_destroy(&surface);
     return report_error(error, sizeof(error) - 1);
-  }
+  }*/
 
   const int32_t width = (int32_t)surface.display.width;
   const int32_t height = (int32_t)surface.display.height;
@@ -147,7 +145,7 @@ int main(void) {
   for (uint32_t frame = 0;; ++frame) {
     graphics_surface_clear(&surface, 0x080D18);
 
-    // Three scenes rotate every six seconds: expanding grid, mandala, squares.
+    // 2 sec per/
     switch ((frame / 120) % 3) {
     case 0:
       draw_blooming_grid(&surface, width, height, frame);
@@ -161,7 +159,7 @@ int main(void) {
     }
 
     if (graphics_surface_swap_buffers(&surface) < 0) {
-      const char error[] = "graphics_surface_swap_buffers failed\n";
+      const char error[] = "graphics_surface_swap_buffers failed lock in vro\n";
       graphics_surface_destroy(&surface);
       return report_error(error, sizeof(error) - 1);
     }

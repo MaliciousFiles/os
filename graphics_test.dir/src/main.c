@@ -44,14 +44,7 @@ static uint32_t triangle_color(uint32_t frame) {
 
 int main(void) {
   struct graphics_surface surface;
-  if (graphics_surface_init(&surface, 0) < 0) {
-    const char error[] = "graphics_surface_init failed\n";
-    return report_error(error, sizeof(error) - 1);
-  }
-
-  if (surface.display.width < 16 || surface.display.height < 16 ||
-      surface.display.width > INT32_MAX ||
-      surface.display.height > INT32_MAX) {
+  if (surface.display.width < 16 || surface.display.height < 16) {
     const char error[] = "unsupported framebuffer dimensions\n";
     graphics_surface_destroy(&surface);
     return report_error(error, sizeof(error) - 1);
@@ -70,7 +63,7 @@ int main(void) {
   for (uint32_t frame = 0;; ++frame) {
     graphics_surface_clear(&surface, 0x101820);
 
-    // Fill a large triangle with horizontal scanlines.
+    // triangle with horizontal scanlines.
     for (int32_t y = apex_y; y <= base_y; ++y) {
       const int64_t offset = y - apex_y;
       const int32_t x0 = apex_x +
@@ -82,7 +75,7 @@ int main(void) {
                                  triangle_color(frame));
     }
 
-    // Keep the outline white so the changing fill remains easy to see.
+    // Keep the outline white 
     graphics_surface_draw_line(&surface, apex_x, apex_y, left_x, base_y,
                                0xFFFFFF);
     graphics_surface_draw_line(&surface, apex_x, apex_y, right_x, base_y,
@@ -91,7 +84,7 @@ int main(void) {
                                0xFFFFFF);
 
     if (graphics_surface_swap_buffers(&surface) < 0) {
-      const char error[] = "graphics_surface_swap_buffers failed\n";
+      const char error[] = "graphics_surface_swap_buffers failed lock in\n";
       graphics_surface_destroy(&surface);
       return report_error(error, sizeof(error) - 1);
     }
