@@ -1,9 +1,8 @@
 #include "net/virtio_driver.h"
 #include "io/pci.h"
 #include "lib/print.h"
+#include "machine/machine.h"
 #include "memory/vmm.h"
-
-#include <cstdint>
 
 namespace Net {
 
@@ -35,6 +34,83 @@ struct VirtioRegisters {
   volatile uint8_t *device = nullptr;
   uint32_t notify_off_multiplier = 0;
 };
+
+// common group/control panel for device layout, in little endian
+struct VirtioCommonConfig {
+  // 64 feature bits but u can only access 32 at a time.
+  uint32_t device_feature_select; // 0x00
+  uint32_t device_feature;        // 0x04  what the card offers (read-only)
+  uint32_t driver_feature_select; // 0x08
+  uint32_t driver_feature;        // 0x0C  what the driver accepts
+  uint16_t config_msix_vector;    // 0x10
+  uint16_t num_queues;            // 0x12  (read-only)
+  uint8_t device_status;          // 0x14  the STATUS_* bits below
+  uint8_t config_generation;      // 0x15  (read-only)
+
+  // per queue fields to describe field picked by queue select
+  uint16_t queue_select;      // 0x16
+  uint16_t queue_size;        // 0x18
+  uint16_t queue_msix_vector; // 0x1A
+  uint16_t queue_enable;      // 0x1C
+  uint16_t queue_notify_off;  // 0x1E  (read-only)
+  uint64_t queue_desc;        // 0x20  physical address of the descriptor table
+  uint64_t queue_driver;      // 0x28  physical address of the available ring
+  uint64_t queue_device;      // 0x30  physical address of the used ring
+};
+
+// device_status bits, write 0 to reset
+constexpr uint8_t STATUS_ACKNOWLEDGE = 1; // "I see you"
+constexpr uint8_t STATUS_DRIVER = 2;      // "I know how to drive you"
+constexpr uint8_t STATUS_DRIVER_OK = 4;   // "I'm ready, start working"
+constexpr uint8_t STATUS_FEATURES_OK = 8; // "these are the features we'll use"
+constexpr uint8_t STATUS_FAILED = 128;    // "I give up on this card"
+
+// Feature bits the driver needs
+constexpr uint64_t VIRTIO_NET_F_MAC = UINT64_C(1) << 5;
+constexpr uint64_t VIRTIO_F_VERSION_1 = UINT64_C(1) << 32;
+
+//do whole handshake - reset card, introduce driver, agree on features, false if fail
+bool handshake(volatile VirtioCommonConfig *common) {
+  common->device_status = 0;
+  while (common->device_status != 0) {
+    pause();
+  }
+
+  //introduce driver
+  uint8_t status = STATUS_ACKNOWLEDGE;
+  common->device_status = status;
+  status |= STATUS_DRIVER;
+  common->device_status = status;
+
+  //check and accept needed feattures
+  common->device_feature_select = 0;
+  uint64_t offered = common->device_feature;
+  common->device_feature_select = 1;
+  offered |= uint64_t(common->device_feature) << 32;
+
+  constexpr uint64_t wanted = VIRTIO_F_VERSION_1 | VIRTIO_NET_F_MAC;
+  if ((offered & wanted) != wanted) {
+    KPRINT("card offers features ?, need ?\n", offered, wanted);
+    common->device_status = status | STATUS_FAILED;
+    return false;
+  }
+
+  common->driver_feature_select = 0;
+  common->driver_feature = uint32_t(wanted);
+  common->driver_feature_select = 1;
+  common->driver_feature = uint32_t(wanted >> 32);
+
+  //lock in features or fail if fails
+  status |= STATUS_FEATURES_OK;
+  common->device_status = status;
+  if ((common->device_status & STATUS_FEATURES_OK) == 0) {
+    KPRINT("virtio-net: card rejected our features\n");
+    common->device_status = status | STATUS_FAILED;
+    return false;
+  }
+
+  return true;
+}
 
 } // namespace
 
@@ -105,8 +181,19 @@ void virtio_net_init() {
     return;
   }
 
-  // first 6 bytes = mac 
-  //test print for now
+  // reset the card and agree on features
+  volatile VirtioCommonConfig *common = (volatile VirtioCommonConfig *)regs.common;
+  if (!handshake(common)) {
+    return;
+  }
+
+  // TODO: set up the rx and tx virtqueues here
+
+  // tell the card the driver is ready
+  common->device_status = common->device_status | STATUS_DRIVER_OK;
+
+  // first 6 bytes = mac
+  // test print for now
   volatile uint8_t *mac = regs.device;
   KPRINT("virtio-net MAC ?:?:?:?:?:?\n", mac[0], mac[1], mac[2], mac[3], mac[4],
          mac[5]);
