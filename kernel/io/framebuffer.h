@@ -54,5 +54,4 @@ void write_pixels(uint64_t y, uint64_t x, const uint8_t *source,
 void put_pixel(uint64_t x, uint64_t y, uint32_t color);
 
 bool fill(uint32_t color);
-
 } // namespace Graphics
