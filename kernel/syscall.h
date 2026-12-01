@@ -173,6 +173,7 @@ constexpr int64_t EADDRNOTAVAIL = -99;
 constexpr int64_t ENETUNREACH = -101;
 constexpr int64_t ECONNABORTED = -103;
 constexpr int64_t ECONNRESET = -104;
+constexpr int64_t ENOBUFS = -105;
 constexpr int64_t EISCONN = -106;
 constexpr int64_t ENOTCONN = -107;
 constexpr int64_t ETIMEDOUT = -110;

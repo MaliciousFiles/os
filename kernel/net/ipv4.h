@@ -92,7 +92,12 @@ Route route(Ipv4Addr dst);
 // the outgoing interface's address. Returns 0, or ENETUNREACH / EMSGSIZE.
 // Transports that checksum a pseudo-header should pick src with route()
 // first.
-int64_t ip_output(UniqueRef<Packet> packet, Ipv4Addr src, Ipv4Addr dst, uint8_t protocol, uint8_t ttl = 64);
+//
+// via (not null) sends through that interface straight to dst instead of
+// routing: multicast out a chosen interface (IP_MULTICAST_IF), and the local
+// copy of a multicast through loopback (IP_MULTICAST_LOOP).
+int64_t ip_output(UniqueRef<Packet> packet, Ipv4Addr src, Ipv4Addr dst, uint8_t protocol, uint8_t ttl = 64,
+                  NetIf *via = nullptr);
 
 // An interface hands up a received packet whose data starts at the IPv4
 // header. Drops what's broken or not for us.
