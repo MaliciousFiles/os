@@ -23,11 +23,13 @@
 #define SYS_mmap 9
 #define SYS_munmap 11
 #define SYS_rt_sigaction 13
+#define SYS_rt_sigprocmask 14
 #define SYS_rt_sigreturn 15
 #define SYS_sched_yield 24
 #define SYS_nanosleep 35
 #define SYS_alarm 37
 #define SYS_getpid 39
+#define SYS_clone 56
 #define SYS_fork 57
 #define SYS_execve 59
 #define SYS_exit 60        // ends the calling thread
@@ -37,9 +39,13 @@
 #define SYS_chdir 80
 #define SYS_exit_group 231 // ends the process, every thread
 #define SYS_getppid 110
+#define SYS_arch_prctl 158
 #define SYS_reboot 169
 #define SYS_gettid 186
 #define SYS_futex 202
+#define SYS_set_tid_address 218
+#define SYS_clock_gettime 228
+#define SYS_tgkill 234
 #define SYS_openat 257
 #define SYS_dup3 292
 #define SYS_pipe2 293

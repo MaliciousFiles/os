@@ -259,6 +259,37 @@ uint32_t futex_wake(FutexKey key, uint32_t count) {
   return woke;
 }
 
+sync<int64_t> spawn_thread(TCB *t, uint64_t flags, uint64_t child_rsp, uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
+  constexpr uint64_t REQUIRED = Syscall::CLONE_VM | Syscall::CLONE_SIGHAND | Syscall::CLONE_THREAD;
+  constexpr uint64_t ALLOWED = REQUIRED | Syscall::CLONE_FS | Syscall::CLONE_FILES | Syscall::CLONE_SYSVSEM |
+      Syscall::CLONE_SETTLS | Syscall::CLONE_PARENT_SETTID | Syscall::CLONE_CHILD_CLEARTID;
+  if ((flags & REQUIRED) != REQUIRED || (flags & ~ALLOWED)) co_return Syscall::EINVAL;
+  if (child_rsp < 16 || !user_range(child_rsp - 16, 16)) co_return Syscall::EFAULT;
+  if ((flags & Syscall::CLONE_PARENT_SETTID) && !user_range(parent_tid, sizeof(int))) co_return Syscall::EFAULT;
+  if ((flags & Syscall::CLONE_CHILD_CLEARTID) && !user_range(child_tid, sizeof(int))) co_return Syscall::EFAULT;
+  auto alive = co_await t->process->alive_threads;
+  if (alive.data() == 0) co_return Syscall::EAGAIN;
+  const uint64_t tid = TCB::provision_tid();
+  StrongRef<TCB> child{new TCB{t->process, t->context, tid}};
+  child->self = WeakRef{child};
+  child->anchor = child;
+  child->blocked_signals = t->blocked_signals;
+  child->context.rax = 0;
+  child->context.rsp = child_rsp;
+  if (flags & Syscall::CLONE_SETTLS) child->context.fs_base = tls;
+  if (flags & Syscall::CLONE_CHILD_CLEARTID) child->clear_tid_addr = child_tid;
+  if ((flags & Syscall::CLONE_PARENT_SETTID) && !store_tid(parent_tid, (int)tid)) {
+    child->anchor = nullptr;
+    co_return Syscall::EFAULT;
+  }
+  t->process->tail->next_process = child.operator->();
+  t->process->tail = child.operator->();
+  alive.data() += 1;
+  alive.unlock();
+  impl::thread_queue.add(child);
+  co_return (int64_t)tid;
+}
+
 sync<uint64_t> dispatch(TCB *t) {
   UserContext &c = t->context;
   switch (c.rax) {
@@ -463,55 +494,41 @@ sync<uint64_t> dispatch(TCB *t) {
     if (size < 64 || size > sizeof(args)) co_return Syscall::EINVAL;
     if (!read_user(&args, cl_args, size)) co_return Syscall::EFAULT;
 
-    constexpr uint64_t REQUIRED = Syscall::CLONE_VM | Syscall::CLONE_SIGHAND | Syscall::CLONE_THREAD;
-    constexpr uint64_t ALLOWED =
-        REQUIRED | Syscall::CLONE_FS | Syscall::CLONE_FILES |
-        Syscall::CLONE_SYSVSEM | Syscall::CLONE_SETTLS |
-        Syscall::CLONE_PARENT_SETTID | Syscall::CLONE_CHILD_CLEARTID;
-
-    // we only support stackful threads (same mem space, same signal handlers, same process)
-    if ((args.flags & REQUIRED) != REQUIRED) co_return Syscall::EINVAL;
-
-    // only support a subset
-    if (args.flags & ~ALLOWED) co_return Syscall::EINVAL;
-
-    // can't have an exit signal on a thread
-    if (args.exit_signal != 0) co_return Syscall::EINVAL;
-
-    // we're using the same VM, a stack must be specified
     if (args.stack == 0 || args.stack_size == 0) co_return Syscall::EINVAL;
     if (!user_range(args.stack, args.stack_size)) co_return Syscall::EFAULT;
-
-    if (args.flags & Syscall::CLONE_PARENT_SETTID && !user_range(args.parent_tid, sizeof(int))) co_return Syscall::EFAULT;
-    if ((args.flags & Syscall::CLONE_CHILD_CLEARTID) && !user_range(args.child_tid, sizeof(int))) co_return Syscall::EFAULT;
-
-    auto alive = co_await t->process->alive_threads;
-    if (alive.data() == 0) co_return Syscall::EAGAIN; // shouldn't ever happen...
-
-    const uint64_t tid = TCB::provision_tid();
-    StrongRef<TCB> child{new TCB{t->process, t->context, tid}};
-    child->self = WeakRef{child};
-    child->anchor = child;
-    child->blocked_signals = t->blocked_signals;
-
-    // same regs as parent on the new stack; rax=0 so __clone3 calls child(self)
-    child->context.rax = 0;
-    child->context.rsp = (args.stack + args.stack_size) & ~uintptr_t(15);
-
-    if (args.flags & Syscall::CLONE_SETTLS) child->context.fs_base = args.tls;
-    if (args.flags & Syscall::CLONE_CHILD_CLEARTID) child->clear_tid_addr = args.child_tid;
-    if ((args.flags & Syscall::CLONE_PARENT_SETTID) && !store_tid(args.parent_tid, (int)tid)) {
-      child->anchor = nullptr;
-      co_return Syscall::EFAULT;
+    co_return co_await spawn_thread(t, args.flags, (args.stack + args.stack_size) & ~uintptr_t(15), args.parent_tid, args.child_tid, args.tls);
+  }
+  case Syscall::CLONE: {
+    if (c.rdi & 0xff) co_return Syscall::EINVAL;
+    co_return co_await spawn_thread(t, c.rdi, c.rsi, c.rdx, c.r10, c.r8);
+  }
+  case Syscall::ARCH_PRCTL: {
+    switch (c.rdi) {
+    case Syscall::ARCH_SET_FS:
+      if (c.rsi >= VMM::VA_END) co_return Syscall::EPERM;
+      c.fs_base = c.rsi;
+      co_return 0;
+    case Syscall::ARCH_GET_GS:
+      if (c.rsi >= VMM::VA_END) co_return Syscall::EPERM;
+      c.gs_base = c.rsi;
+      co_return 0;
+    case Syscall::ARCH_GET_FS:
+      if (!write_user((void*)c.rsi, &c.fs_base, sizeof(uint64_t))) co_return Syscall::EFAULT;
+      co_return 0;
+    case Syscall::ARCH_GET_GS:
+      if (!write_user((void*)c.rsi, &c.gs_base, sizeof(uint64_t))) co_return Syscall::EFAULT;
+      co_return 0;
+    default:
+      co_return Syscall::EINVAL;
     }
-
-    t->process->tail->next_process = child.operator->();
-    t->process->tail = child.operator->();
-    alive.data() += 1;
-    alive.unlock();
-
-    impl::thread_queue.add(child);
-    co_return tid;
+  }
+  case Syscall::SET_TID_ADDRESS: {
+    tid->clear_tid_addr = c.rdi;
+    co_return t->tid;
+  }
+  case Syscall::RSEQ:
+  case Syscall::SET_ROBUST_LIST: {
+    co_return Syscall::ENOSYS;
   }
   case Syscall::OPENAT:
   case Syscall::OPEN: {

@@ -138,6 +138,10 @@ int reboot(int magic1, int magic2, int command, void *argument) {
 
 int sched_yield(void) { return (int)syscall(SYS_sched_yield, 0, 0, 0, 0, 0, 0); }
 
+int clock_gettime(clockid_t clock, struct timespec *ts) {
+  return (int)syscall(SYS_clock_gettime, clock, (long)ts, 0, 0, 0, 0);
+}
+
 void _exit(int status) {
   __syscall(SYS_exit_group, status, 0, 0, 0, 0, 0);
   __builtin_unreachable();
