@@ -14,6 +14,8 @@
 #include "syscall.h"
 
 #include "async/async.h"
+#include "async/poll_queue.h"
+#include "lib/shared.h"
 #include "structures/ccb.h"
 #include "lib/debug.h"
 #include "structures/gdt.h"
@@ -651,7 +653,52 @@ sync<uint64_t> dispatch(TCB *t) {
         short events;     /* requested events */
         short revents;    /* returned events */
     };
-    co_return Syscall::ENOSYS;
+    struct FileWatcher: PollWaiter {
+      impl::WaitingThread* waiter = nullptr;
+      void wake(uint32_t) override { waiter->wakeup(); }
+    };
+    /** more stuff from the man page
+     *        int ppoll(struct pollfd *fds, nfds_t nfds,
+               const struct timespec *_Nullable tmo_p,
+               const sigset_t *_Nullable sigmask);
+     */
+    constexpr uint64_t FD_MAX_COUNT = 128;
+    uint64_t num_fds = c.rsi; if (num_fds > FD_MAX_COUNT) co_return Syscall::EINVAL;
+    int32_t timeout = int32_t(c.rdx); pollfd watch_requests[FD_MAX_COUNT];
+    if (num_fds != 0 && !read_user(watch_requests, (void *)c.rdi, num_fds * sizeof(pollfd))) co_return Syscall::EINVAL;
+    uint64_t deadline_rtime = impl::ms_from_now_to_ticks(timeout);
+    impl::WaitingThread waiter; FileWatcher watechers[FD_MAX_COUNT]; StrongRef<impl::OpenFile> watched_files[FD_MAX_COUNT];
+
+    for (uint64_t i = 0; i < num_fds; i++) {
+      if (watch_requests[i].fd < 0) continue;
+      else watched_files[i] = t->process->fd_table.get(watch_requests[i].fd);
+      if (watched_files[i] == nullptr) continue;
+      else watechers[i].waiter = &waiter;
+      watched_files[i]->poll_queue.add(&watechers[i]);
+    }
+    int64_t done = 0;
+    while (true) {
+      waiter.reset(); done = 0;
+      for (uint64_t i = 0; i < num_fds; i++) {
+        pollfd &req = watch_requests[i]; req.revents = 0;
+        if (req.fd < 0) continue;
+        else if (watched_files[i] == nullptr) req.revents = Poll::NVAL;
+        else {
+          uint32_t requested = uint16_t(req.events) | Poll::ERR | Poll::HUP;
+          uint32_t ready = watched_files[i]->poll_mask();
+          req.revents = short(ready & requested);
+        }
+        if (req.revents != 0) done ++;
+      }
+      if (done > 0) break;
+      else if (timeout == 0 || impl::didDeadlinePass(deadline_rtime)) break;
+      else if (impl::current_thread_dead()) { done = Syscall::EINTR; break; }
+      else co_await waiter.sleep_until(deadline_rtime);
+    }
+    for (uint64_t i = 0; i < num_fds; i++) { if (watched_files[i] != nullptr) watched_files[i]->poll_queue.remove(&watechers[i]); }
+    bool status = write_user((void *)c.rdi, watch_requests, (num_fds * sizeof(pollfd)));
+    if (num_fds != 0 && done >= 0 && !status) co_return Syscall::EFAULT;
+    else co_return done;
   }
   case Syscall::LSEEK: {
     // lseek(fd, offset, whence)
