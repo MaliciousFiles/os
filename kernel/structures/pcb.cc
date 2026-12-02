@@ -254,7 +254,7 @@ sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, char **argv, char **envp)
     co_await VMM::reset(as);
     {
         auto mapping = co_await as->vma_list_lock;
-        as->memory_areas = AddressSpace::initial_areas();
+        VMM::vma_init(as.operator->());
     }
     set_cr3(as->cr3_phys());
 
