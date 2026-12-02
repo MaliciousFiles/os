@@ -15,6 +15,7 @@
 // The normal kernel_main owns this global. These tests do not mount a filesystem.
 namespace impl {
 StrongRef<Ext2> fs;
+StrongRef<AC97Driver> ac97;
 }
 
 namespace {

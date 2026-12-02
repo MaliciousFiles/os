@@ -653,7 +653,9 @@ sync<uint64_t> dispatch(TCB *t) {
     path = pathname->bytes;
 
     if (impl::AudioOpenController::matches_path(path)) {
-      co_return audio0.open_with_flags(t->process->fd_table, flags);
+      if (impl::ac97 == nullptr || !impl::ac97->usable())
+        co_return Syscall::ENODEV;
+      co_return audio0.open_with_flags(t->process->fd_table, flags, impl::ac97);
     }
 
     bool read = (flags & 0b11) != Syscall::O_WRONLY;

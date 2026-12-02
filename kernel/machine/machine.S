@@ -18,6 +18,13 @@ outb:
 	outb %al, %dx
 	ret
 
+	.global outw
+outw:
+	mov %di, %dx
+	mov %si, %ax
+	outw %ax, %dx
+	ret
+
 	.global outl
 outl:
 	mov %di, %dx
@@ -30,6 +37,13 @@ inb:
 	mov %di, %dx
 	xor %rax, %rax
 	inb %dx, %al
+	ret
+
+	.global inw
+inw:
+	mov %di, %dx
+	xor %eax, %eax
+	inw %dx, %ax
 	ret
 
 	.global inl
@@ -326,6 +340,55 @@ tlbHandler_:
         fninit
         ldmxcsr kernel_mxcsr(%rip)
         call tlbHandler
+        fxrstor64 (%rsp)
+        mov %rbx, %rsp
+
+        pop %rbx
+        pop %r11
+        pop %r10
+        pop %r9
+        pop %r8
+        pop %rdi
+        pop %rsi
+        pop %rdx
+        pop %rcx
+        pop %rax
+
+        testb $3, 8(%rsp)
+        jz 1f
+        swapgs
+1:
+        iretq
+
+	.global ac97Handler_
+ac97Handler_:
+        // from user mode (CS RPL 3): switch to the kernel's GS
+        testb $3, 8(%rsp)
+        jz 1f
+        swapgs
+1:
+        push %rax
+        push %rcx
+        push %rdx
+        push %rsi
+        push %rdi
+        push %r8
+        push %r9
+        push %r10
+        push %r11
+        push %rbx
+
+        // fxsave needs a 512 byte, 16-byte aligned area, this also leaves
+        // %rsp aligned for the call
+        mov %rsp, %rbx    // callee-saved, survives the call
+        sub $512, %rsp
+        and $-16, %rsp
+        fxsave64 (%rsp)
+        // the kernel's x87/SSE control settings, not the interrupted code's
+        fninit
+        ldmxcsr kernel_mxcsr(%rip)
+        cld                     // C++ ABI requires DF clear; iretq restores it
+        call ac97Handler
         fxrstor64 (%rsp)
         mov %rbx, %rsp
 

@@ -32,6 +32,7 @@
 #include "io/audio_abi.h"
 #include "io/console.h"
 #include "memory/vmm.h"
+#include "io/ac97.h"
 
 namespace impl {
 class AddressSpace;
@@ -198,6 +199,7 @@ public:
 
 class AudioFile : public OpenFile {
   StrongRef<PlaybackState> playback_;
+  StrongRef<AC97Driver> hardware_;
   BlockingLock writer_lock_;
 
   SpinLock lifecycle_lock_;
@@ -211,7 +213,10 @@ class AudioFile : public OpenFile {
 
 public:
   explicit AudioFile(StrongRef<PlaybackState> playback)
-      : OpenFile(AUDIO, false, true), playback_(playback) {
+      : AudioFile(playback, {}) {}
+
+  AudioFile(StrongRef<PlaybackState> playback, StrongRef<AC97Driver> hardware)
+      : OpenFile(AUDIO, false, true), playback_(playback), hardware_(hardware) {
     ASSERT(playback_ != nullptr);
   }
 
@@ -245,7 +250,8 @@ public:
       break;
     }
 
-    info.flags = AudioABI::FLAG_SOFTWARE_ONLY;
+    if (hardware_ == nullptr)
+      info.flags |= AudioABI::FLAG_SOFTWARE_ONLY;
     if (closed_)
       info.flags |= AudioABI::FLAG_CLOSED;
 
@@ -278,6 +284,23 @@ public:
 
     const int64_t res = co_await audio_write_from_user(
         *playback_.operator->(), gen, user_src, byte_count);
+    if (res <= 0 || hardware_ == nullptr)
+      co_return static_cast<uint64_t>(res);
+
+    PlaybackState::ConsumerBuffer period;
+    if (!playback_->try_take_ready(period))
+      co_return static_cast<uint64_t>(Syscall::EPIPE);
+
+    const bool submitted = co_await hardware_->submitAudio(
+        reinterpret_cast<const int16_t *>(period.data), period.frame_count);
+    const bool completed = playback_->complete_period(period.ticket);
+    ASSERT(completed);
+
+    if (!submitted) {
+      playback_->fail(gen);
+      co_return static_cast<uint64_t>(Syscall::EIO);
+    }
+
     co_return static_cast<uint64_t>(res);
   }
 
@@ -697,7 +720,8 @@ public:
 
     return true;
   }
-  int64_t open_with_flags(FileDescriptorTable &table, uint64_t flags) {
+  int64_t open_with_flags(FileDescriptorTable &table, uint64_t flags,
+                          StrongRef<AC97Driver> hardware = {}) {
     if (flags & Syscall::O_DIRECTORY)
       return Syscall::ENOTDIR;
 
@@ -712,10 +736,11 @@ public:
     if (flags & ~allowed_flags)
       return Syscall::EINVAL;
 
-    return open(table, (flags & Syscall::O_CLOEXEC) != 0);
+    return open(table, (flags & Syscall::O_CLOEXEC) != 0, hardware);
   }
 
-  int64_t open(FileDescriptorTable &table, bool cloexec) {
+  int64_t open(FileDescriptorTable &table, bool cloexec,
+               StrongRef<AC97Driver> hardware = {}) {
     auto gate = gate_;
 
     {
@@ -726,8 +751,8 @@ public:
       gate->busy = true;
     }
 
-    StrongRef<OpenFile> file{
-        new AudioFile(StrongRef<PlaybackState>{new PlaybackState})};
+    StrongRef<OpenFile> file{new AudioFile(
+        StrongRef<PlaybackState>{new PlaybackState}, hardware)};
 
     file.free_hook([gate] {
       LockGuard g{gate->lock};

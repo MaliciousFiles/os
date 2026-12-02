@@ -107,6 +107,7 @@ class PhysMem {
 public:
   PhysMem();
   PPN alloc();
+  PPN allocBelow4G(); // specifically for the ac97's dma
   void free(PPN ppn);
   uint64_t total_frames() { return (total_memory + FRAME_SIZE - 1)/FRAME_SIZE; }
   uint64_t ppn_index(uint64_t ppn);

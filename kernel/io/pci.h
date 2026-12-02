@@ -30,6 +30,11 @@ struct Bar {
   uint64_t bytes;
 };
 
+struct IoBar {
+  uint16_t port;
+  uint32_t size;
+};
+
 class Function {
   uint32_t address; // CONFIG_ADDRESS without the register offset
 
@@ -48,6 +53,8 @@ public:
   // Memory BAR n (0..5), 32 or 64 bits.
   //   Q: Why can't a 64-bit BAR be BAR 5?
   Bar bar(uint32_t n) const;
+
+  IoBar io_bar(uint32_t n) const;
 };
 
 // The first function with these ids, on any bus.
