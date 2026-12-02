@@ -153,26 +153,53 @@ static StrongRef<VMM::SharedAnonymous::Range> coverage(StrongRef<VMM::SharedAnon
 }
 
 /*
- * The VMA set (see vmm.h), on the sorted list as->memory_areas.
+ * The VMA set (see vmm.h). as->memory_areas is the root of an AVL tree keyed
+ * by base, or with -DVMA_LIST the head of a list sorted by base.
+ *
+ * AVL: a binary search tree where, at every node, the two subtrees' heights
+ * differ by at most one, so it stays O(log n) deep. Inserting or removing a
+ * node can break that by two on the way back up; a rotation (or two) at that
+ * node fixes it without changing the in-order (base) order.
+ *
+ * Each node also keeps max_free, the longest free hole in its subtree, so
+ * find_free can skip subtrees with nothing big enough. It depends on the
+ * subtree's free and length fields: anything that changes them must call
+ * fix() (vma_set_free does). height and max_free are recomputed by update()
+ * at every node a rotation, insert or remove touches.
+ *
+ * The functions here are recursive, at most the tree's height deep: ~25 for
+ * 100k VMAs, fine on a kernel stack.
  */
-VMM::VirtualMemoryArea *VMM::vma_find(impl::AddressSpace *as, uint64_t vpn) {
+using VMM::VirtualMemoryArea;
+
+#ifdef VMA_LIST
+
+static void fix(impl::AddressSpace *, VirtualMemoryArea *) {}
+
+// node goes right after area
+static void link_after(impl::AddressSpace *, VirtualMemoryArea *area, VirtualMemoryArea *node) {
+  node->next = area->next;
+  area->next = node;
+}
+
+// takes area's successor out and returns it
+static VirtualMemoryArea *unlink_next(impl::AddressSpace *, VirtualMemoryArea *area) {
+  VirtualMemoryArea *next = area->next;
+  area->next = next->next;
+  return next;
+}
+
+VirtualMemoryArea *VMM::vma_find(impl::AddressSpace *as, uint64_t vpn) {
   VirtualMemoryArea *area = as->memory_areas;
   while (area->next != nullptr && area->next->base <= vpn)
     area = area->next;
   return area;
 }
 
-VMM::VirtualMemoryArea *VMM::vma_first(impl::AddressSpace *as) { return as->memory_areas; }
+VirtualMemoryArea *VMM::vma_first(impl::AddressSpace *as) { return as->memory_areas; }
 
-VMM::VirtualMemoryArea *VMM::vma_next(impl::AddressSpace *, VirtualMemoryArea *area) {
+VirtualMemoryArea *VMM::vma_next(impl::AddressSpace *, VirtualMemoryArea *area) {
   return area->next;
-}
-
-bool VMM::vma_alive(impl::AddressSpace *as) { return as->memory_areas != nullptr; }
-
-bool VMM::range_is_free(impl::AddressSpace *as, uint64_t base, uint64_t frames) {
-  VirtualMemoryArea *area = vma_find(as, base);
-  return area->free && base >= area->base && area->length - (base - area->base) >= frames;
 }
 
 uint64_t VMM::find_free(impl::AddressSpace *as, uint64_t frames, uint64_t hint) {
@@ -182,54 +209,6 @@ uint64_t VMM::find_free(impl::AddressSpace *as, uint64_t frames, uint64_t hint) 
         area->base + area->length - base >= frames) return base;
   }
   return 0;
-}
-
-VMM::VirtualMemoryArea *VMM::carve(impl::AddressSpace *as, uint64_t base, uint64_t frames) {
-  ASSERT(range_is_free(as, base, frames));
-  VirtualMemoryArea *area = vma_split(as, base);
-  vma_split(as, base + frames);
-  return area;
-}
-
-VMM::VirtualMemoryArea *VMM::vma_split(impl::AddressSpace *as, uint64_t vpn) {
-  if (vpn < VA_START.vpn().vpn() || vpn >= (VA_END >> LOG_FRAME_SIZE)) return nullptr;
-  VirtualMemoryArea *area = vma_find(as, vpn);
-  if (area->base == vpn) return area;
-
-  uint64_t before = vpn - area->base;
-  uint64_t offset = area->free ? 0 : area->offset + before * FRAME_SIZE;
-  // The second half's coverage exists before the first half's shrinks: a
-  // shared anonymous page is freed the moment no Range covers it.
-  area->next = new VirtualMemoryArea{
-    area->next, area->free, vpn, area->length - before, area->prot, area->flags, area->file,
-    offset, area->anonymous, coverage(area->anonymous, offset, area->length - before)
-  };
-  area->length = before;
-  area->coverage = coverage(area->anonymous, area->offset, before);
-  return area->next;
-}
-
-bool VMM::vma_mergeable(const VirtualMemoryArea *a, const VirtualMemoryArea *b) {
-  return a->free && b->free;
-}
-
-VMM::VirtualMemoryArea *VMM::vma_merge(impl::AddressSpace *as, VirtualMemoryArea *area) {
-  if (area->base > VA_START.vpn().vpn()) {
-    VirtualMemoryArea *prev = vma_find(as, area->base - 1);
-    if (vma_mergeable(prev, area)) area = prev;
-  }
-  while (area->next && vma_mergeable(area, area->next)) {
-    VirtualMemoryArea *next = area->next;
-    area->length += next->length;
-    area->next = next->next;
-    delete next;
-  }
-  return area;
-}
-
-void VMM::vma_init(impl::AddressSpace *as) {
-  ASSERT(as->memory_areas == nullptr);
-  as->memory_areas = impl::AddressSpace::initial_areas();
 }
 
 void VMM::vma_clear(impl::AddressSpace *as) {
@@ -251,21 +230,297 @@ void VMM::vma_clone(impl::AddressSpace *dst, impl::AddressSpace *src) {
   }
 }
 
+#else // the AVL tree
+
+static int height(VirtualMemoryArea *n) { return n ? n->height : 0; }
+static uint64_t max_free(VirtualMemoryArea *n) { return n ? n->max_free : 0; }
+static uint64_t max(uint64_t a, uint64_t b) { return a < b ? b : a; }
+
+// recomputes n's height and max_free from its children's
+static void update(VirtualMemoryArea *n) {
+  n->height = 1 + int(max(height(n->left), height(n->right)));
+  n->max_free = max(n->free ? n->length : 0, max(max_free(n->left), max_free(n->right)));
+}
+
+/*
+ *      n          l
+ *     / \        / \
+ *    l   c  ->  a   n
+ *   / \            / \
+ *  a   b          b   c
+ */
+static VirtualMemoryArea *rotate_right(VirtualMemoryArea *n) {
+  VirtualMemoryArea *l = n->left;
+  n->left = l->right;
+  l->right = n;
+  update(n);
+  update(l);
+  return l;
+}
+
+static VirtualMemoryArea *rotate_left(VirtualMemoryArea *n) {
+  VirtualMemoryArea *r = n->right;
+  n->right = r->left;
+  r->left = n;
+  update(n);
+  update(r);
+  return r;
+}
+
+// n's children are balanced and up to date; returns the subtree's new root
+static VirtualMemoryArea *rebalance(VirtualMemoryArea *n) {
+  update(n);
+  int balance = height(n->left) - height(n->right);
+  if (balance > 1) {
+    // left-right: first turn it into left-left
+    if (height(n->left->left) < height(n->left->right)) n->left = rotate_left(n->left);
+    return rotate_right(n);
+  }
+  if (balance < -1) {
+    if (height(n->right->right) < height(n->right->left)) n->right = rotate_right(n->right);
+    return rotate_left(n);
+  }
+  return n;
+}
+
+static VirtualMemoryArea *tree_insert(VirtualMemoryArea *n, VirtualMemoryArea *node) {
+  if (n == nullptr) {
+    node->left = node->right = nullptr;
+    update(node);
+    return node;
+  }
+  if (node->base < n->base) n->left = tree_insert(n->left, node);
+  else n->right = tree_insert(n->right, node);
+  return rebalance(n);
+}
+
+// takes the lowest node out of n's subtree into *min
+static VirtualMemoryArea *tree_remove_min(VirtualMemoryArea *n, VirtualMemoryArea **min) {
+  if (n->left == nullptr) {
+    *min = n;
+    return n->right;
+  }
+  n->left = tree_remove_min(n->left, min);
+  return rebalance(n);
+}
+
+// Takes the node at base out (it isn't deleted). Nodes are relinked, never
+// copied into each other: callers hold pointers to them.
+static VirtualMemoryArea *tree_remove(VirtualMemoryArea *n, uint64_t base) {
+  ASSERT(n != nullptr);
+  if (base < n->base) n->left = tree_remove(n->left, base);
+  else if (base > n->base) n->right = tree_remove(n->right, base);
+  else {
+    if (n->left == nullptr) return n->right;
+    if (n->right == nullptr) return n->left;
+    // two children: its successor (the lowest on its right) takes its place
+    VirtualMemoryArea *min;
+    VirtualMemoryArea *right = tree_remove_min(n->right, &min);
+    min->left = n->left;
+    min->right = right;
+    n = min;
+  }
+  return rebalance(n);
+}
+
+// after base's free or length changed: update it and everything above it
+static void tree_fix(VirtualMemoryArea *n, uint64_t base) {
+  if (n->base != base) tree_fix(base < n->base ? n->left : n->right, base);
+  update(n);
+}
+
+static void fix(impl::AddressSpace *as, VirtualMemoryArea *area) {
+  tree_fix(as->memory_areas, area->base);
+}
+
+// The insert passes through area (node's base is between area's and its
+// successor's), so it also updates area, which the caller may have shrunk.
+static void link_after(impl::AddressSpace *as, VirtualMemoryArea *, VirtualMemoryArea *node) {
+  as->memory_areas = tree_insert(as->memory_areas, node);
+}
+
+static VirtualMemoryArea *unlink_next(impl::AddressSpace *as, VirtualMemoryArea *area) {
+  VirtualMemoryArea *next = VMM::vma_next(as, area);
+  as->memory_areas = tree_remove(as->memory_areas, next->base);
+  return next;
+}
+
+static uint64_t tree_find_free(VirtualMemoryArea *n, uint64_t frames, uint64_t hint) {
+  if (n == nullptr || n->max_free < frames) return 0;
+  // if n ends at or before hint, so does all of its left
+  if (n->base + n->length > hint) {
+    if (uint64_t base = tree_find_free(n->left, frames, hint)) return base;
+    uint64_t base = max(n->base, hint);
+    if (n->free && n->base + n->length - base >= frames) return base;
+  }
+  return tree_find_free(n->right, frames, hint);
+}
+
+static void tree_delete(VirtualMemoryArea *n) {
+  if (n == nullptr) return;
+  tree_delete(n->left);
+  tree_delete(n->right);
+  delete n;
+}
+
+static VirtualMemoryArea *tree_copy(VirtualMemoryArea *a) {
+  if (a == nullptr) return nullptr;
+  auto *c = new VirtualMemoryArea{nullptr, a->free, a->base, a->length, a->prot, a->flags, a->file, a->offset, a->anonymous, a->coverage};
+  c->left = tree_copy(a->left);
+  c->right = tree_copy(a->right);
+  c->height = a->height;
+  c->max_free = a->max_free;
+  return c;
+}
+
+VirtualMemoryArea *VMM::vma_find(impl::AddressSpace *as, uint64_t vpn) {
+  VirtualMemoryArea *best = nullptr;
+  for (VirtualMemoryArea *n = as->memory_areas; n;) {
+    if (n->base <= vpn) { best = n; n = n->right; }
+    else n = n->left;
+  }
+  return best ? best : vma_first(as);
+}
+
+VirtualMemoryArea *VMM::vma_first(impl::AddressSpace *as) {
+  VirtualMemoryArea *n = as->memory_areas;
+  while (n && n->left) n = n->left;
+  return n;
+}
+
+// the lowest base above area's: no parent pointers, so search from the root
+VirtualMemoryArea *VMM::vma_next(impl::AddressSpace *as, VirtualMemoryArea *area) {
+  VirtualMemoryArea *best = nullptr;
+  for (VirtualMemoryArea *n = as->memory_areas; n;) {
+    if (n->base > area->base) { best = n; n = n->left; }
+    else n = n->right;
+  }
+  return best;
+}
+
+uint64_t VMM::find_free(impl::AddressSpace *as, uint64_t frames, uint64_t hint) {
+  return tree_find_free(as->memory_areas, frames, hint);
+}
+
+void VMM::vma_clear(impl::AddressSpace *as) {
+  tree_delete(as->memory_areas);
+  as->memory_areas = nullptr;
+}
+
+void VMM::vma_clone(impl::AddressSpace *dst, impl::AddressSpace *src) {
+  vma_clear(dst);
+  dst->memory_areas = tree_copy(src->memory_areas);
+}
+
+#endif // VMA_LIST
+
+bool VMM::vma_alive(impl::AddressSpace *as) { return as->memory_areas != nullptr; }
+
+bool VMM::range_is_free(impl::AddressSpace *as, uint64_t base, uint64_t frames) {
+  VirtualMemoryArea *area = vma_find(as, base);
+  return area->free && base >= area->base && area->length - (base - area->base) >= frames;
+}
+
+VirtualMemoryArea *VMM::carve(impl::AddressSpace *as, uint64_t base, uint64_t frames) {
+  ASSERT(range_is_free(as, base, frames));
+  VirtualMemoryArea *area = vma_split(as, base);
+  vma_split(as, base + frames);
+  return area;
+}
+
+VirtualMemoryArea *VMM::vma_split(impl::AddressSpace *as, uint64_t vpn) {
+  if (vpn < VA_START.vpn().vpn() || vpn >= (VA_END >> LOG_FRAME_SIZE)) return nullptr;
+  VirtualMemoryArea *area = vma_find(as, vpn);
+  if (area->base == vpn) return area;
+
+  uint64_t before = vpn - area->base;
+  uint64_t offset = area->free ? 0 : area->offset + before * FRAME_SIZE;
+  // The second half's coverage exists before the first half's shrinks: a
+  // shared anonymous page is freed the moment no Range covers it.
+  auto *rest = new VirtualMemoryArea{
+    nullptr, area->free, vpn, area->length - before, area->prot, area->flags, area->file,
+    offset, area->anonymous, coverage(area->anonymous, offset, area->length - before)
+  };
+  area->length = before;
+  area->coverage = coverage(area->anonymous, area->offset, before);
+  link_after(as, area, rest);
+  return rest;
+}
+
+bool VMM::vma_mergeable(const VirtualMemoryArea *a, const VirtualMemoryArea *b) {
+  return a->free && b->free;
+}
+
+VirtualMemoryArea *VMM::vma_merge(impl::AddressSpace *as, VirtualMemoryArea *area) {
+  if (area->base > VA_START.vpn().vpn()) {
+    VirtualMemoryArea *prev = vma_find(as, area->base - 1);
+    if (vma_mergeable(prev, area)) area = prev;
+  }
+  for (VirtualMemoryArea *next; (next = vma_next(as, area)) && vma_mergeable(area, next);) {
+    unlink_next(as, area);
+    area->length += next->length;
+    delete next;
+    fix(as, area);
+  }
+  return area;
+}
+
+void VMM::vma_set_free(impl::AddressSpace *as, VirtualMemoryArea *area, bool free) {
+  area->free = free;
+  fix(as, area);
+}
+
+void VMM::vma_init(impl::AddressSpace *as) {
+  ASSERT(as->memory_areas == nullptr);
+  as->memory_areas = impl::AddressSpace::initial_areas();
+}
+
+#ifdef VMA_CHECK
+namespace {
+struct CheckState { uint64_t expect = VMM::VA_START.vpn().vpn(); bool prev_free = false; };
+
+// the next VMA in base order
+void check_one(VirtualMemoryArea *a, CheckState &s) {
+  using namespace VMM;
+  if (a->base != s.expect || a->length == 0 || a->length > (VA_END >> LOG_FRAME_SIZE) - a->base)
+    KPANIC("vma_check: VMA at ? (? pages), expected base ?\n", a->base, Dec(a->length), s.expect);
+  if (a->free && s.prev_free) KPANIC("vma_check: two free holes meet at ?\n", a->base);
+  if (a->free && (a->file != nullptr || a->anonymous != nullptr || a->coverage != nullptr))
+    KPANIC("vma_check: free hole at ? still holds a file or backing\n", a->base);
+  s.prev_free = a->free;
+  s.expect = a->base + a->length;
+}
+
+#ifndef VMA_LIST
+// In order, by hand (vma_next assumes the order is right). Bases in strict
+// order everywhere is exactly "a search tree", so check_one checks that too.
+void check_tree(VirtualMemoryArea *n, CheckState &s) {
+  if (n == nullptr) return;
+  check_tree(n->left, s);
+  check_one(n, s);
+  check_tree(n->right, s);
+  int balance = height(n->left) - height(n->right);
+  int h = n->height;
+  uint64_t mf = n->max_free;
+  update(n);
+  if (n->height != h || n->max_free != mf || balance < -1 || balance > 1)
+    KPANIC("vma_check: node at ?: height ? (should be ?), max_free ? (should be ?), balance ?\n",
+           n->base, Dec(h), Dec(n->height), Dec(mf), Dec(n->max_free), balance);
+}
+#endif
+} // namespace
+#endif
+
 void VMM::vma_check([[maybe_unused]] impl::AddressSpace *as) {
 #ifdef VMA_CHECK
   if (!vma_alive(as)) return;
-  uint64_t expect = VA_START.vpn().vpn();
-  bool prev_free = false;
-  for (VirtualMemoryArea *a = vma_first(as); a; a = vma_next(as, a)) {
-    if (a->base != expect || a->length == 0 || a->length > (VA_END >> LOG_FRAME_SIZE) - a->base)
-      KPANIC("vma_check: VMA at ? (? pages), expected base ?\n", a->base, Dec(a->length), expect);
-    if (a->free && prev_free) KPANIC("vma_check: two free holes meet at ?\n", a->base);
-    if (a->free && (a->file != nullptr || a->anonymous != nullptr || a->coverage != nullptr))
-      KPANIC("vma_check: free hole at ? still holds a file or backing\n", a->base);
-    prev_free = a->free;
-    expect = a->base + a->length;
-  }
-  if (expect != (VA_END >> LOG_FRAME_SIZE)) KPANIC("vma_check: VMAs stop at ?\n", expect);
+  CheckState s;
+#ifdef VMA_LIST
+  for (VirtualMemoryArea *a = as->memory_areas; a; a = a->next) check_one(a, s);
+#else
+  check_tree(as->memory_areas, s);
+#endif
+  if (s.expect != (VA_END >> LOG_FRAME_SIZE)) KPANIC("vma_check: VMAs stop at ?\n", s.expect);
 #endif
 }
 
@@ -330,7 +585,7 @@ static void *reserve_area(impl::AddressSpace *as, void *addr, uint64_t frames,
   }
 
   VirtualMemoryArea *area = carve(as, base, frames);
-  area->free = false;
+  vma_set_free(as, area, false);
   area->prot = prot;
   area->flags = flags;
   area->file = file;
@@ -592,7 +847,7 @@ static sync<int> munmap_impl(void *addr, std::size_t length,
 
     actually_freed = new UnmapRange{actually_freed, area->base << LOG_FRAME_SIZE,
                                     area->length, area->file, area->offset, area->flags};
-    area->free = true;
+    vma_set_free(as, area, true);
     area->file = nullptr;
     area->coverage = nullptr;
     area->anonymous = nullptr;

@@ -131,6 +131,11 @@ struct VirtualMemoryArea
   uint64_t offset;      // byte offset in file or shared anonymous backing
   StrongRef<SharedAnonymous> anonymous{};
   StrongRef<SharedAnonymous::Range> coverage{};
+
+  // The VMA tree's links, kept by the vma_* functions (unused with -DVMA_LIST)
+  VirtualMemoryArea *left = nullptr, *right = nullptr;
+  int height = 1;
+  uint64_t max_free = 0; // pages in the longest free hole in this subtree
 };
 
 } // namespace VMM
@@ -148,12 +153,20 @@ namespace impl { class AddressSpace; }
  * The caller holds as->vma_list_lock. None of these suspend, so they're safe
  * to call between co_awaits without the set changing under you. Failure is
  * nullptr (or 0 for find_free).
+ *
+ * Stored as an AVL tree keyed by base (O(log n) everything), or with
+ * -DVMA_LIST the original sorted list, for comparing.
+ *
+ * Callers may change a VMA's prot, flags, file, offset and backing directly,
+ * but never base or length (vma_split / vma_merge) or free (vma_set_free):
+ * the tree's search order and free-space index depend on them.
  */
 namespace VMM {
 // Last VMA with base <= vpn (allocated region or free hole); the first VMA if
 // vpn is below VA_START. The VMA contains vpn iff vpn < base + length.
 VirtualMemoryArea *vma_find(impl::AddressSpace *as, uint64_t vpn);
-// In base order; vma_next is nullptr after the last one.
+// In base order; vma_next is nullptr after the last one. O(log n) each in
+// the tree.
 VirtualMemoryArea *vma_first(impl::AddressSpace *as);
 VirtualMemoryArea *vma_next(impl::AddressSpace *as, VirtualMemoryArea *area);
 // false once reset() tore the address space down (until vma_init).
@@ -171,6 +184,8 @@ VirtualMemoryArea *carve(impl::AddressSpace *as, uint64_t base, uint64_t frames)
 // each half of a shared anonymous mapping gets its own coverage. nullptr if
 // vpn is outside [VA_START, VA_END) (those boundaries always exist).
 VirtualMemoryArea *vma_split(impl::AddressSpace *as, uint64_t vpn);
+// Marks area allocated or free (the caller sets or clears the other fields).
+void vma_set_free(impl::AddressSpace *as, VirtualMemoryArea *area, bool free);
 // Can b, the VMA right after a, be folded into a? Only two free holes, for now.
 bool vma_mergeable(const VirtualMemoryArea *a, const VirtualMemoryArea *b);
 // Folds area into the VMA before it and the VMAs after it while they're
@@ -211,13 +226,15 @@ public:
   ~AddressSpace();
   uint64_t const cr3;
   static VMM::VirtualMemoryArea *initial_areas() {
-    return new VMM::VirtualMemoryArea{
+    auto *area = new VMM::VirtualMemoryArea{
       nullptr, true, VMM::VA_START.vpn().vpn(),
       (VMM::VA_END >> LOG_FRAME_SIZE) - VMM::VA_START.vpn().vpn(),
       VMM::PROT_NONE, 0, StrongRef<Node>{}, 0
     };
+    area->max_free = area->length; // one free hole, the whole tree
+    return area;
   }
-  VMM::VirtualMemoryArea *memory_areas = initial_areas();
+  VMM::VirtualMemoryArea *memory_areas = initial_areas(); // tree root / list head
   uintptr_t heap_start = 0, heap_break = 0;
   BlockingLock heap_lock{};
   BlockingLock vma_list_lock{};
