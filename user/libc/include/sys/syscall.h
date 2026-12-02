@@ -39,9 +39,12 @@
 #define SYS_chdir 80
 #define SYS_exit_group 231 // ends the process, every thread
 #define SYS_getppid 110
+#define SYS_rt_sigpending 127
+#define SYS_sigaltstack 131
 #define SYS_arch_prctl 158
 #define SYS_reboot 169
 #define SYS_gettid 186
+#define SYS_tkill 200
 #define SYS_futex 202
 #define SYS_set_tid_address 218
 #define SYS_clock_gettime 228

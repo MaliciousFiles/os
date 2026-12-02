@@ -17,5 +17,6 @@
 #include "pthread_impl.h"
 
 struct pthread __main_thread;
+_Static_assert(offsetof(struct pthread, tid) == 24, "crt0.S stores the main thread's tid at offset 24");
 
 int *__errno_location(void) { return &pthread_self()->err; }

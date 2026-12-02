@@ -1,6 +1,8 @@
 #include <errno.h>
 #include <signal.h>
 
+#include "pthread_impl.h"
+
 extern void __restore_rt(void);
 
 int sigaction(int sig, const struct sigaction *action, struct sigaction *old) {
@@ -46,3 +48,34 @@ int sigdelset(sigset_t *set, int sig) {
 int sigismember(const sigset_t *set, int sig) {
     return valid_signal(sig) ? !!(*set & (1UL << (sig - 1))) : -1;
 }
+
+// how: SIG_BLOCK, SIG_UNBLOCK, SIG_SETMASK
+// set: the new signal mask
+// old: the old signal mask
+int sigprocmask(int how, const sigset_t *set, sigset_t *old) {
+    return syscall(SYS_rt_sigprocmask, how, (long)set, (long)old, sizeof(sigset_t), 0, 0);
+}
+int pthread_sigmask(int how, const sigset_t *set, sigset_t *old) {
+    long result = __syscall(SYS_rt_sigprocmask, how, (long)set, (long)old, sizeof(sigset_t), 0, 0);
+    return result < 0 ? (int)-result : 0;
+}
+
+// tgid: the process ID
+// tid: the thread ID
+// sig: the signal number
+int tgkill(pid_t tgid, pid_t tid, int sig) { return syscall(SYS_tgkill, tgid, tid, sig, 0, 0, 0); }
+int pthread_kill(pthread_t thread, int sig) {
+    // a thread that ended has tid 0 (CHILD_CLEARTID)
+    pid_t tid = thread == pthread_self() ? gettid() : thread->tid;
+    if (tid <= 0) return ESRCH;
+
+    // tgkill: sig to thread tid of process tgid only
+    long result = __syscall(SYS_tgkill, getpid(), tid, sig, 0, 0, 0);
+    return result < 0 ? (int)-result : 0;
+}
+
+// set: the set of pending signals
+int sigpending(sigset_t *set) { return syscall(SYS_rt_sigpending, (long)set, sizeof(sigset_t), 0, 0, 0, 0); }
+// ss: the new signal stack
+// old: the old signal stack
+int sigaltstack(const stack_t *ss, stack_t *old) { return syscall(SYS_sigaltstack, (long)ss, (long)old, 0, 0, 0, 0); }

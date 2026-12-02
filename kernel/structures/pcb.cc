@@ -203,6 +203,7 @@ sync<StrongRef<PCB>> PCB::fork(const UserContext &ctx) {
     auto *caller = CCB::current()->current_thread;
     thread->blocked_signals = caller->blocked_signals;
     thread->signal_frame = caller->signal_frame;
+    thread->altstack = caller->altstack; // fork keeps it, a new thread (clone) does not
     child->leader = child->tail = thread.operator->();
 
     auto alive = co_await child->alive_threads;
@@ -240,9 +241,10 @@ sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, char **argv, char **envp)
     t->next_process = nullptr;
     t->clear_tid_addr = 0;
     t->signal_frame = 0;
+    t->altstack = {};
     {
         LockGuard g{signal_lock};
-        for (auto &a : actions) if (a.handler != 1) a = {};
+        for (auto &a : actions) if (a.handler != SIG_IGN) a = {};
     }
 
     auto alive = co_await alive_threads;
@@ -377,14 +379,92 @@ int64_t PCB::send_signal(int64_t pid, uint32_t sig, uint32_t sender) {
         target = *p;
     }
     if (target == nullptr) return Syscall::ESRCH;
-    LockGuard g{target->signal_lock};
-    if (target->finished) return Syscall::ESRCH;
-    if (sig && target->actions[sig].handler != 1) {
-        uint64_t bit = 1ull << (sig - 1);
-        if (!(target->pending & bit)) target->signal_sender[sig] = sender;
-        target->pending |= bit;
+
+    // a thread that can take the signal, woken if it's blocked in a syscall
+    StrongRef<TCB> wake;
+    {
+        // signal_lock while walking the thread list, as terminate does
+        LockGuard g{target->signal_lock};
+        if (target->finished) return Syscall::ESRCH;
+        if (!sig || target->ignores(sig)) return 0;
+        // queue the signal
+        queue_signal(target->pending, target->signal_source, target->signal_rt_queue, sig, {sender, SI_USER});
+        // find a thread that can take the signal
+        for (TCB *t = target->leader; t; t = t->next_process) {
+            if (!t->zombie && !(t->blocked_signals & sig_bit(sig))) {
+                wake = StrongRef<TCB>{t->self};
+                break;
+            }
+        }
     }
+    // wake the thread if found
+    if (wake != nullptr) wake->interrupt_wait();
     return 0;
+}
+
+// tgkill: sig to thread tid of process tgid only. 0, or ESRCH if there's
+// no such live thread
+int64_t PCB::send_thread_signal(int64_t tgid, int64_t tid, uint32_t sig, uint32_t sender) {
+    StrongRef<PCB> target;
+    {
+        // pid_lock to get the process
+        LockGuard g{pid_lock};
+        auto p = process_table.get(tgid);
+        if (!p.has_value()) return Syscall::ESRCH;
+        target=*p;
+    }
+    if (target==nullptr) return Syscall::ESRCH;
+
+    // find the thread
+    StrongRef<TCB> thread;
+    {
+        // signal_lock while walking the thread list, as terminate does
+        LockGuard g{target->signal_lock};
+        if (target->finished) return Syscall::ESRCH;
+        // walk the thread list
+        for (TCB *t = target->leader; t; t = t->next_process) {
+            // find the thread
+            if (t->tid == uint64_t(tid) && !t->zombie) {
+                thread = StrongRef<TCB>{t->self};
+                break;
+            }
+        }
+        // no thread found
+        if (thread == nullptr) return Syscall::ESRCH;
+        if (!sig || target->ignores(sig)) return 0;
+        queue_signal(thread->thread_pending, thread->thread_source, thread->thread_rt_queue, sig, {sender, SI_TKILL});
+    }
+    // delivered when it next returns to user mode; this ends a blocking syscall first
+    thread->interrupt_wait();
+    return 0;
+}
+
+// removes next unblocked, not ignored signal from thread_pending
+// from process->pending; 0 if none
+// caller holds process->signal_lock
+int TCB::take_pending(PCB::SigSource &source) {
+    auto take = [&](uint64_t &pending_set, PCB::SigSource *sources, PCB::SigQueue &queue) {
+        uint64_t ready = pending_set & ~blocked_signals;
+
+        // finds next unblocked, not ignored signal
+        while (ready) {
+            int sig = __builtin_ctzll(ready) + 1;
+            pending_set &= ~PCB::sig_bit(sig);
+            if (!process->ignores(sig)) {
+                source = sources[sig];
+                // queued instance of real time signal stays pending
+                if (queue.take(sig, sources[sig])) pending_set |= PCB::sig_bit(sig);
+                return sig;
+            }
+            queue.discard(PCB::sig_bit(sig));
+            ready &= ~PCB::sig_bit(sig);
+        }
+        return 0;
+    };
+
+    // removes next unblocked, not ignored signal from thread_pending
+    int sig = take(thread_pending, thread_source, thread_rt_queue);
+    return sig ? sig : take(process->pending, process->signal_source, process->signal_rt_queue);
 }
 
 void PCB::terminate(uint32_t sig) {
@@ -404,9 +484,16 @@ bool signal_range(uint64_t address, uint64_t len) {
 }
 
 // Linux x86-64 ucontext prefix, including the gregset indices used by handlers.
+// stack is uc_stack: ss_sp, ss_flags (an int, padded), ss_size.
 struct SignalContext {
     uint64_t flags, link, stack[3], regs[23], fpregs, reserved[8], mask, mask_padding[15];
 };
+static_assert(offsetof(SignalContext, regs) == 40);     // uc_mcontext.gregs
+static_assert(offsetof(SignalContext, fpregs) == 224);  // uc_mcontext.fpregs
+static_assert(offsetof(SignalContext, mask) == 296);    // uc_sigmask
+
+// uc_flags: the saved SS is meaningful and restored as is (Linux sets both)
+constexpr uint64_t UC_SIGCONTEXT_SS = 0x2, UC_STRICT_RESTORE_SS = 0x4;
 struct SignalFrame {
     uint64_t restorer;
     SignalContext uc;
@@ -415,10 +502,13 @@ struct SignalFrame {
     UserContext saved;
     uint8_t fpstate[512 + 15]; // user RSP is 8 mod 16; align the FXSAVE image separately
 };
-void export_regs(SignalContext &u, const UserContext &c) {
+
+void export_regs(SignalContext &u, const UserContext &c, const FaultInfo &fault, uint64_t mask) {
     uint64_t r[] = {c.r8,c.r9,c.r10,c.r11,c.r12,c.r13,c.r14,c.r15,c.rdi,c.rsi,c.rbp,c.rbx,
                     c.rdx,c.rax,c.rcx,c.rsp,c.rip,c.rflags,
-                    (uint64_t(GDT::USER_DS)<<48)|GDT::USER_CS,0,0,0,0};
+                    (uint64_t(GDT::USER_DS)<<48)|GDT::USER_CS,
+                    fault.err, fault.trapno, mask, fault.addr};
+    static_assert(sizeof(r) == sizeof(u.regs));
     memcpy(u.regs, r, sizeof(r));
 }
 void import_regs(UserContext &c, const SignalContext &u) {
@@ -430,40 +520,64 @@ void import_regs(UserContext &c, const SignalContext &u) {
 }
 }
 
-bool TCB::deliver_signal(int forced, uintptr_t address, int code) {
-    StrongRef<TCB> hold{self}; // termination may concurrently release the process-list pin
+// delivers fault.sig if set (a CPU fault), otherwise the next pending signal
+// false: the thread is dead
+bool TCB::deliver_signal(const FaultInfo &fault) {
+    StrongRef<TCB> hold{self}; // termination may concurrently release the process list pin
     PCB::SignalAction action;
-    uint32_t sender = 0;
-    int sig = forced;
+    PCB::SigSource source{0, fault.code};
+
+    // forced: the signal number is not 0
+    const bool forced = fault.sig != 0;
+    int sig = fault.sig;
+
+    // finish a syscall that returned ERESTARTSYS
+    // EINTR if a handler without SA_RESTART runs, otherwise restart it
+    auto finish_interrupted = [&](bool handler_runs, uint64_t flags) {
+        if (!std::exchange(syscall_interrupted, false)) return;
+
+        if (handler_runs && !(flags & Syscall::SA_RESTART)) {
+            context.rax = Syscall::EINTR;
+        } else {
+            context.rax = syscall_nr;
+            context.rip -= 2;
+        }
+
+    };
+
     {
         LockGuard g{process->signal_lock};
         if (zombie) return false;
         if (process->alarm_deadline && rdtsc() >= process->alarm_deadline) {
             process->alarm_deadline = 0;
-            process->pending |= 1ull<<13;
-            process->signal_sender[14] = 0;
+            if (!process->ignores(14))
+                PCB::queue_signal(process->pending, process->signal_source, process->signal_rt_queue, 14, {0, PCB::SI_KERNEL});
         }
+        if (!sig) sig = take_pending(source);
         if (!sig) {
-            uint64_t ready = process->pending & ~blocked_signals;
-            while (ready) {
-                sig = __builtin_ctzll(ready) + 1;
-                process->pending &= ~(1ull << (sig-1));
-                if (process->actions[sig].handler != 1) break;
-                ready &= ~(1ull << (sig-1));
-                sig = 0;
-            }
+            finish_interrupted(false, 0);
+            return true;
         }
-        if (!sig) return true;
         action = process->actions[sig];
-        sender = process->signal_sender[sig];
+        if (action.handler > PCB::SIG_IGN && (action.flags & Syscall::SA_RESETHAND)) process->actions[sig] = {};
     }
-    if (action.handler <= 1 || (forced && (blocked_signals & (1ull<<(sig-1))))) {
+    if (action.handler <= PCB::SIG_IGN || (forced && (blocked_signals & PCB::sig_bit(sig)))) {
         process->terminate(sig);
         return false;
     }
-    // Preserve the ABI red zone; handler entry has RSP == 8 (mod 16).
-    uint64_t sp = ((context.rsp - 128 - sizeof(SignalFrame)) & ~15ull) - 8;
-    if (!signal_range(sp, sizeof(SignalFrame)) ||
+    finish_interrupted(true, action.flags);
+    // preserve the ABI red zone; handler entry has RSP == 8 (mod 16)
+    // SA_ONSTACK switches to the alternate stack unless it's already on it
+    const uint32_t stack_flags = altstack_flags(context.rsp);
+    
+    const bool switch_stack = (action.flags & Syscall::SA_ONSTACK) && stack_flags == 0;
+    
+    uint64_t top = switch_stack ? altstack.sp + altstack.size : context.rsp - 128;
+    uint64_t sp = ((top - sizeof(SignalFrame)) & ~15ull) - 8;
+    // a frame that doesn't fit on the alternate stack overflows it (SIGSEGV)
+    const bool overflows = (switch_stack || stack_flags == PCB::SS_ONSTACK) && sp < altstack.sp;
+    
+    if (overflows || !signal_range(sp, sizeof(SignalFrame)) ||
         action.handler >= VMM::VA_END || action.restorer >= VMM::VA_END) {
         process->terminate(11);
         return false;
@@ -472,20 +586,30 @@ bool TCB::deliver_signal(int forced, uintptr_t address, int code) {
     frame.restorer = action.restorer;
     frame.previous = signal_frame;
     frame.saved = context;
+    frame.uc.flags = UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS;
+    frame.uc.stack[0] = altstack.sp;
+    frame.uc.stack[1] = stack_flags;
+    frame.uc.stack[2] = altstack.size;
     frame.uc.mask = blocked_signals;
     frame.uc.fpregs = (sp + offsetof(SignalFrame, fpstate) + 15) & ~15ull;
     memcpy(reinterpret_cast<uint8_t*>(&frame) + frame.uc.fpregs - sp, context.fpu, sizeof(context.fpu));
-    export_regs(frame.uc, context);
+    export_regs(frame.uc, context, fault, blocked_signals);
+
+    // fill in the siginfo, byte offsets:
+    // 0 si_signo, 8 si_code
+    // 16 si_addr (faults) or si_pid (other signals)
     auto *info = reinterpret_cast<int32_t*>(frame.info);
-    info[0] = sig; info[2] = forced ? code : sender == 0 ? 128 : 0;
-    if (forced) memcpy(frame.info + 16, &address, sizeof(address));
-    else info[4] = sender;
+    info[0] = sig;
+    info[2] = source.code;
+    if (forced) memcpy(frame.info + 16, &fault.addr, sizeof(fault.addr));
+    else info[4] = source.pid;
     if (VMM::copy_user_((void*)sp, &frame, sizeof(frame))) {
         process->terminate(11);
         return false;
     }
     signal_frame = sp;
-    blocked_signals |= (action.mask | (1ull<<(sig-1))) & PCB::SIGNALS;
+    uint64_t self_bit = (action.flags & Syscall::SA_NODEFER) ? 0 : PCB::sig_bit(sig);
+    blocked_signals |= (action.mask | self_bit) & PCB::BLOCKABLE;
     context.rsp = sp;
     context.rip = action.handler;
     context.rdi = sig;
@@ -498,16 +622,23 @@ bool TCB::deliver_signal(int forced, uintptr_t address, int code) {
 bool TCB::restore_signal() {
     if (!signal_frame || !signal_range(signal_frame, sizeof(SignalFrame))) return false;
     SignalFrame frame;
+
     if (VMM::copy_user_(&frame, (void*)signal_frame, sizeof(frame))) return false;
-    if (frame.uc.regs[15] >= VMM::VA_END || frame.uc.regs[16] >= VMM::VA_END ||
-        frame.saved.fs_base >= VMM::VA_END || frame.saved.gs_base >= VMM::VA_END) return false;
+    if (frame.uc.regs[15] >= VMM::VA_END || frame.uc.regs[16] >= VMM::VA_END) return false;
+
+    // restore the context
+    // the general registers come from the ucontext which handlers may edit
+    // FS/GS bases stay as they are now: a handler may have set them (TLS)
+    uint64_t fs_base = context.fs_base, gs_base = context.gs_base;
     context = frame.saved;
     import_regs(context, frame.uc);
+    context.fs_base = fs_base;
+    context.gs_base = gs_base;
     if (frame.uc.fpregs) {
         if (!signal_range(frame.uc.fpregs, sizeof(context.fpu)) ||
             VMM::copy_user_(context.fpu, (void*)frame.uc.fpregs, sizeof(context.fpu))) return false;
     }
-    blocked_signals = frame.uc.mask & PCB::SIGNALS;
+    blocked_signals = frame.uc.mask & PCB::BLOCKABLE;
     signal_frame = frame.previous;
     // fxrstor rejects reserved MXCSR bits.
     *reinterpret_cast<uint32_t*>(context.fpu + 24) &= 0x0000ffbf;

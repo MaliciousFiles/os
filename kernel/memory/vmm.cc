@@ -1074,7 +1074,7 @@ pageFaultHandler(uintptr_t cr2, impl::PageFaultTrapFrame *trap_frame, const void
     trap_frame->rip = uintptr_t(copy_user_fault_);
     return;
   }
-  auto fault_signal = [&](int signal, uintptr_t address, int code) {
+  auto fault_signal = [&](int signal, uintptr_t address, int code, uint64_t trapno) {
     auto &c = t->context;
     c.rax=trap_frame->rax; c.rbx=trap_frame->rbx; c.rcx=trap_frame->rcx;
     c.rdx=trap_frame->rdx; c.rdi=trap_frame->rdi; c.rsi=trap_frame->rsi; c.rbp=trap_frame->rbp;
@@ -1084,14 +1084,16 @@ pageFaultHandler(uintptr_t cr2, impl::PageFaultTrapFrame *trap_frame, const void
     c.rip=trap_frame->rip; c.rsp=trap_frame->rsp; c.rflags=trap_frame->rflags;
     c.fs_base=rdfsbase(); c.gs_base=Msr::KernelGSBase().read();
     memcpy(c.fpu, fpu, sizeof(c.fpu));
-    if (!t->deliver_signal(signal, address, code)) {
+    // bit 63 of the error code only tells #GP from #PF (machine.S)
+    impl::FaultInfo fault{signal, code, address, trapno, trap_frame->error_code & ~(1ull << 63)};
+    if (!t->deliver_signal(fault)) {
       CCB::current()->current_thread = nullptr;
       drop_to_kernel_cr3();
       bounce_to_yield_();
     }
     t->resume();
   };
-  if (gp && user && t) fault_signal(11, 0, 128);
+  if (gp && user && t) fault_signal(11, 0, 128, 13);
   if (gp) KPANIC("?", "general protection fault in kernel");
   Atomic<bool> done{false};
   int signal = 0, code = 0;
@@ -1108,7 +1110,7 @@ pageFaultHandler(uintptr_t cr2, impl::PageFaultTrapFrame *trap_frame, const void
   apply_saved_context(coroutine{{}, cr3, t});
   if (signal) {
     if (copying) trap_frame->rip = uintptr_t(copy_user_fault_);
-    else if (user) fault_signal(signal, cr2, code);
+    else if (user) fault_signal(signal, cr2, code, 14);
     else KPANIC("Kernel access fault at ? (address ?)\n", trap_frame->rip, cr2);
   }
 }

@@ -472,16 +472,134 @@ struct PCB {
     uint64_t ppid = 0;
     FileDescriptorTable fd_table;
 
-    struct SignalAction { uint64_t handler = 0, flags = 0, restorer = 0, mask = 0; };
-    static constexpr uint64_t SIGNALS = (1ull<<1)|(1ull<<6)|(1ull<<9)|(1ull<<10)|(1ull<<13)|(1ull<<14);
-    SpinLock signal_lock;
+    // signal action struct
+    // handler: the function to call when the signal is delivered
+    // flags: the flags for the signal
+    // restorer: where the handler returns to; it calls rt_sigreturn
+    // mask: signals also blocked while the handler runs
+    struct SignalAction { 
+        uint64_t handler = 0;
+        uint64_t flags = 0;
+        uint64_t restorer = 0;
+        uint64_t mask = 0;
+    };
+
+    // number of signals
     static constexpr int NSIG = 65;
+
+    // SIG_DFL: default signal handler
+    // SIG_IGN: ignore signal
+    // SIGKILL: kill process
+    // SIGSTOP: stop process
+    static constexpr uint64_t SIG_DFL = 0;
+    static constexpr uint64_t SIG_IGN = 1;
+    static constexpr uint64_t SIGKILL = 9;
+    static constexpr uint64_t SIGSTOP = 19;
+
+    // get the bit for a signal
+    static constexpr uint64_t sig_bit(uint64_t sig) { return 1ull << (sig - 1); }
+
+    // check if a signal is valid
+    static constexpr bool valid_signal(uint64_t sig) { return sig >= 1 && sig < NSIG; }
+
+    // blockable signals
+    // (plain shifts: sig_bit can't be called here, the class isn't complete yet)
+    static constexpr uint64_t BLOCKABLE = ~((1ull << (SIGKILL - 1)) | (1ull << (SIGSTOP - 1)));
+
+    // default ignored signals: SIGCHLD, SIGURG, SIGWINCH, and, with no job
+    // control, SIGCONT and the stop signals
+    static constexpr uint64_t DEFAULT_IGNORED = (1ull << (17 - 1)) | (1ull << (18 - 1)) | (1ull << (19 - 1)) | (1ull << (20 - 1)) |
+                                                (1ull << (21 - 1)) | (1ull << (22 - 1)) | (1ull << (23 - 1)) | (1ull << (28 - 1));
+    
+    // caller holds signal_lock
+    bool ignores(uint64_t sig) const {
+        uint64_t handler = actions[sig].handler;
+        return handler == SIG_IGN || (handler == SIG_DFL && (DEFAULT_IGNORED & sig_bit(sig)));
+    }
+
+
+    // siginfo's si_code for signals that aren't faults
+    static constexpr int32_t SI_USER = 0;      // kill
+    static constexpr int32_t SI_KERNEL = 0x80; // the kernel (alarm)
+    static constexpr int32_t SI_TKILL = -6;    // tgkill, tkill
+
+    // who sent a pending signal, for its siginfo
+    struct SigSource {
+        uint32_t pid=0;
+        int32_t code = SI_USER;
+    };
+
+    // the kernel's first real-time signal (glibc keeps 32 and 33 for itself)
+    static constexpr uint64_t SIGRTMIN = 32;
+
+    // sigaltstacss ss_flags
+    static constexpr uint32_t SS_ONSTACK = 1, SS_DISABLE = 2;
+
+    // extra instances of real time signals already pending, oldest first
+    // when it's full more are dropped (linux RLIMIT_SIGPENDING)
+    struct SigQueue {
+        static constexpr uint32_t MAX = 32;
+
+        struct Entry {
+            uint32_t sig;
+            SigSource source;
+        };
+
+        Entry entries[MAX];
+
+        uint32_t count=0;
+
+        // removes the oldest instance of sig into source; false if none
+        bool take(uint64_t sig, SigSource &source) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (entries[i].sig != sig) continue;
+                // set the source and keep the queue
+                source = entries[i].source;
+                for (; i+1 < count; ++i) entries[i] = entries[i + 1];
+                --count;
+                return true;
+            }
+            return false;
+        }
+
+        // drops every instance of the signals in bits
+        void discard(uint64_t bits) {
+            uint32_t kept = 0;
+            // discard the signal from the queue
+            for (uint32_t i=0; i < count; ++i)
+                if (!(bits & sig_bit(entries[i].sig))) entries[kept++] = entries[i];
+            count = kept;
+        }
+    };
+
+    // adds sig to a pending set
+    // standard signals dont queue, real-time ones do
+    // caller holds signal_lock
+    static void queue_signal(uint64_t &pending_set, SigSource *sources, SigQueue &queue, uint64_t sig, SigSource source) {
+        // if the signal is not pending
+        // add it to the pending set and set the source
+        if (!(pending_set & sig_bit(sig))) {
+            sources[sig] = source;
+            pending_set |= sig_bit(sig);
+            // if signal is real time signal and queue not full
+        } else if (sig >= SIGRTMIN && queue.count < SigQueue::MAX) {
+            queue.entries[queue.count++] = {uint32_t(sig), source};
+        }
+    }
+
+    // signal_lock guards actions, the process pending set, sources and queue
+    // and every threads thread_pending, thread_source and thread_rt_queue
+    SpinLock signal_lock;
     SignalAction actions[NSIG];
-    uint32_t signal_sender[NSIG]{};
+    SigSource signal_source[NSIG]{};
+    SigQueue signal_rt_queue;
     uint64_t pending = 0, alarm_deadline = 0;
     uint32_t death_signal = 0;
     bool finished = false;
     static int64_t send_signal(int64_t pid, uint32_t sig, uint32_t sender);
+    // tgkill: sig to thread tid of process tgid only. 0, or ESRCH if there's
+    // no such live thread.
+    static int64_t send_thread_signal(int64_t tgid, int64_t tid, uint32_t sig, uint32_t sender);
     void terminate(uint32_t sig);
 
 private:
@@ -558,6 +676,15 @@ void free_strings(char **v);
 sync<void> sleep_until(uint64_t deadline);
 void poll_sleepers();
 
+// a CPU fault delivered as a signal
+struct FaultInfo {
+    int sig = 0;          // 0: not a fault
+    int code = 0;         // si_code
+    uintptr_t addr = 0;   // si_addr and CR2
+    uint64_t trapno = 0;  // the exception vector
+    uint64_t err = 0;     // the exception error code
+};
+
 struct Interruptible {
     void (*interrupt)(Interruptible *self);
 };
@@ -590,14 +717,40 @@ struct TCB {
     uint64_t clear_tid_addr = 0;
     sync<void> clear_tid();
     uint64_t blocked_signals = 0, signal_frame = 0;
+    
+    // signals sent to this thread only (tgkill) 
+    // process->signal_lock guards both
     uint64_t thread_pending = 0;
-    uint32_t thread_sender[PCB::NSIG]{};
+    PCB::SigSource thread_source[PCB::NSIG]{};
+    PCB::SigQueue thread_rt_queue;
+
+    // removes next unblocked
+    // not ignored signal from thread_pending
+    // from process->pending; 0 if none
+    // caller holds process->signal_lock
+    int take_pending(PCB::SigSource &source);
+
+    // sigaltstack's stack; flags: SS_DISABLE, or 0 when there is one
+    // only this thread changes it
     struct { uint64_t sp = 0, size = 0; uint32_t flags = 2;} altstack;
+
+    // ss_flags for user stack pointer sp: SS_DISABLE, SS_ONSTACK or 0
+    uint32_t altstack_flags(uint64_t sp) const {
+        if (altstack.size == 0) return PCB::SS_DISABLE;
+        return sp > altstack.sp && sp - altstack.sp <= altstack.size ? PCB::SS_ONSTACK : 0;
+    }
     SpinLock wait_lock;
     Interruptible *blocked_on = nullptr;
     void interrupt_wait();
     bool signal_pending();
-    bool deliver_signal(int forced = 0, uintptr_t address = 0, int code = 0);
+
+    // the syscall being handled
+    // whether it returned Syscall::ERESTARTSYS
+    // deliver_signal then restarts it, or returns EINTR
+    uint64_t syscall_nr = 0;
+    bool syscall_interrupted = false;
+    bool deliver_signal(const FaultInfo &fault = {});
+
     bool restore_signal();
 
     // Only stacks allocated by setup_stack are kernel-owned. clone3 stacks

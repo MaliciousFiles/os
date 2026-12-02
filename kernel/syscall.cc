@@ -352,34 +352,148 @@ sync<uint64_t> dispatch(TCB *t) {
   case Syscall::ALARM: {
     LockGuard g{t->process->signal_lock};
     uint64_t now = rdtsc(), old = t->process->alarm_deadline;
-    if (old && old <= now) t->process->pending |= 1ull<<13;
+    if (old && old <= now && !t->process->ignores(14))
+      impl::PCB::queue_signal(t->process->pending, t->process->signal_source, t->process->signal_rt_queue, 14, {0, impl::PCB::SI_KERNEL});
     t->process->alarm_deadline = uint32_t(c.rdi) ? now + uint64_t(uint32_t(c.rdi))*Sys::tsc_hz : 0;
     co_return old > now ? (old-now + Sys::tsc_hz-1)/Sys::tsc_hz : 0;
   }
   case Syscall::KILL: {
     int64_t pid = int32_t(c.rdi);
     uint32_t sig = c.rsi;
-    if (pid <= 0 || (sig && (sig >= 16 || !(impl::PCB::SIGNALS & (1ull<<(sig-1)))))) co_return Syscall::EINVAL;
+    if (pid <= 0 || (sig && !impl::PCB::valid_signal(sig))) co_return Syscall::EINVAL;
     co_return impl::PCB::send_signal(pid, sig, t->process->pid);
+  }
+
+  // tgkill: sig to thread tid of process tgid only
+  // 0, or ESRCH if there's no such live thread
+  case Syscall::TGKILL: {
+    // tgkill(tgid, tid, sig)
+    int64_t tgid = int32_t(c.rdi);
+    int64_t tid = int32_t(c.rsi);
+    uint32_t sig = c.rdx;
+
+    // validate tgid, tid, and sig
+    if (tgid <= 0 || tid <= 0 || (sig && !impl::PCB::valid_signal(sig))) co_return Syscall::EINVAL;
+    co_return impl::PCB::send_thread_signal(tgid, tid, sig, t->process->pid);
+  }
+
+  // tkill: like tgkill, without the tgid
+  case Syscall::TKILL: {
+    // tkill(tid, sig). There's no table from tids to threads, so it only
+    // reaches threads of the caller's own process.
+    int64_t tid = int32_t(c.rdi);
+    uint32_t sig = c.rsi;
+
+    // validate tid and sig
+    if (tid <= 0 || (sig && !impl::PCB::valid_signal(sig))) co_return Syscall::EINVAL;
+    co_return impl::PCB::send_thread_signal(t->process->pid, tid, sig, t->process->pid);
   }
   case Syscall::RT_SIGACTION: {
     uint32_t sig = c.rdi;
-    if (!sig || sig >= 16 || !(impl::PCB::SIGNALS & (1ull<<(sig-1))) || c.r10 != 8) co_return Syscall::EINVAL;
+    if (!impl::PCB::valid_signal(sig) || c.r10 != 8) co_return Syscall::EINVAL;
+    if (c.rsi && (sig == impl::PCB::SIGKILL || sig == impl::PCB::SIGSTOP)) co_return Syscall::EINVAL;
     impl::PCB::SignalAction action, old;
     if (c.rsi) {
+      constexpr uint64_t ALLOWED_FLAGS = Syscall::SA_NOCLDSTOP | Syscall::SA_NOCLDWAIT | Syscall::SA_SIGINFO |
+          Syscall::SA_RESTORER | Syscall::SA_ONSTACK | Syscall::SA_RESTART | Syscall::SA_NODEFER | Syscall::SA_RESETHAND;
       if (!read_user(&action, (void*)c.rsi, sizeof(action))) co_return Syscall::EFAULT;
-      if (action.flags & ~(4ull|0x04000000ull|0x10000000ull)) co_return Syscall::EINVAL;
-      action.mask &= impl::PCB::SIGNALS;
+      if (action.flags & ~ALLOWED_FLAGS) co_return Syscall::EINVAL;
+      action.mask &= impl::PCB::BLOCKABLE;
     }
     {
+      // the thread list, to discard the signal from every thread if it's now ignored
+      auto threads = co_await t->process->alive_threads;
       LockGuard g{t->process->signal_lock};
       old = t->process->actions[sig];
       if (c.rsi) {
         t->process->actions[sig] = action;
-        if (action.handler == 1) t->process->pending &= ~(1ull<<(sig-1));
+
+        // if the signal ignored and the proc not finished: discard the signal
+        if (t->process->ignores(sig) && !t->process->finished) {
+          uint64_t bit = impl::PCB::sig_bit(sig);
+          t->process->pending &= ~bit;
+          t->process->signal_rt_queue.discard(bit);
+          // discard the signal 
+          for (TCB *s = t->process->leader; s; s = s->next_process) {
+            s->thread_pending &= ~bit;
+            s->thread_rt_queue.discard(bit);
+          }
+        }
       }
     }
     if (c.rdx && !write_user((void*)c.rdx, &old, sizeof(old))) co_return Syscall::EFAULT;
+    co_return 0;
+  }
+  case Syscall::RT_SIGPROCMASK: {
+    // rt_sigprocmask(how, set, oldset, sigsetsize). A signal this unblocks
+    // is delivered on the way back to user mode (TCB::resume).
+    uint64_t how = c.rdi;
+    auto *set_addr = (void*)c.rsi;
+    auto *old_addr = (void*)c.rdx;
+    if (c.r10 != 8) co_return Syscall::EINVAL;
+
+    uint64_t set = 0;
+    if (set_addr) {
+      if (how != Syscall::SIG_BLOCK && how != Syscall::SIG_UNBLOCK && how != Syscall::SIG_SETMASK) co_return Syscall::EINVAL;
+      if (!read_user(&set, set_addr, sizeof(set))) co_return Syscall::EFAULT;
+    }
+
+    uint64_t old;
+    {
+      LockGuard g{t->process->signal_lock};
+      old = t->blocked_signals;
+      if (set_addr) {
+        uint64_t blocked = how == Syscall::SIG_BLOCK ? old | set : how == Syscall::SIG_UNBLOCK ? old & ~set : set;
+        t->blocked_signals = blocked & impl::PCB::BLOCKABLE;
+      }
+    }
+    if (old_addr && !write_user(old_addr, &old, sizeof(old))) co_return Syscall::EFAULT;
+    co_return 0;
+  }
+  case Syscall::RT_SIGPENDING: {
+    // rt_sigpending(set, sigsetsize): the pending signals the thread blocks
+    if (c.rsi > 8) co_return Syscall::EINVAL;
+    uint64_t set;
+    {
+      // get the pending signals
+      LockGuard g{t->process->signal_lock};
+      set = (t->process->pending | t->thread_pending) & t->blocked_signals;
+    }
+
+    // write the pending signals to the user space
+    if (c.rsi && !write_user((void*)c.rdi, &set, c.rsi)) co_return Syscall::EFAULT;
+    co_return 0;
+  }
+
+  // sigaltstack: the calling threads stack for SA_ONSTACK handlers
+  case Syscall::SIGALTSTACK: {
+    // sigaltstack(ss, old_ss), stack_t: ss_sp, ss_flags (an int, padded), ss_size
+    struct StackT { 
+      uint64_t sp; 
+      uint32_t flags, pad; 
+      uint64_t size; 
+    };
+    StackT old{t->altstack.sp, t->altstack_flags(t->context.rsp), 0, t->altstack.size};
+    if (c.rdi) {
+      StackT ss;
+      if (!read_user(&ss, (void*)c.rdi, sizeof(ss))) co_return Syscall::EFAULT;
+      
+      // a handler can't move the stack it's running on
+      if (old.flags == impl::PCB::SS_ONSTACK) co_return Syscall::EPERM;
+      
+      // SS_ONSTACK is accepted and means 0; no SS_AUTODISARM
+      if (ss.flags == impl::PCB::SS_DISABLE) {
+        t->altstack = {};
+      } else if (ss.flags == 0 || ss.flags == impl::PCB::SS_ONSTACK) {
+        if (ss.size < Syscall::MINSIGSTKSZ) co_return Syscall::ENOMEM;
+        t->altstack.sp = ss.sp;
+        t->altstack.size = ss.size;
+        t->altstack.flags = 0;
+      } else {
+        co_return Syscall::EINVAL;
+      }
+    }
+    if (c.rsi && !write_user((void*)c.rsi, &old, sizeof(old))) co_return Syscall::EFAULT;
     co_return 0;
   }
   case Syscall::RT_SIGRETURN:
@@ -738,8 +852,16 @@ sync<uint64_t> dispatch(TCB *t) {
   }
 }
 
+// the syscall's result goes in RAX
+// ERESTARTSYS stays there for deliver_signal to turn into a restart or EINTR
+// rt_sigreturn's result is the interrupted code's RAX, whatever its value
+void set_result(TCB *t, uint64_t result) {
+  t->syscall_interrupted = int64_t(result) == Syscall::ERESTARTSYS && t->syscall_nr != Syscall::RT_SIGRETURN;
+  t->context.rax = result;
+}
+
 async<void> finish_syscall(StrongRef<TCB> t, sync<uint64_t> call) {
-  t->context.rax = co_await call;
+  set_result(t.operator->(), co_await call);
   if (!t->zombie) impl::thread_queue.add(t);
 }
 
@@ -768,10 +890,10 @@ void TCB::interrupt_wait() {
 bool TCB::signal_pending() {
   LockGuard g{process->signal_lock};
   uint64_t ready = (process->pending | thread_pending) & ~blocked_signals;
-  for (int sig = 1; sig <= 64 && ready; ++sig) {
-    uint64_t mask = uint64_t{1} << (sig - 1);
+  for (int sig = 1; sig < PCB::NSIG && ready; ++sig) {
+    uint64_t mask = PCB::sig_bit(sig);
     if (ready & mask) {
-      if (process->actions[sig].handler != 1) {
+      if (!process->ignores(sig)) {
         return true;
       }
       ready &= ~mask;
@@ -798,10 +920,11 @@ extern "C" [[noreturn]] void syscallHandler() {
   {
     // All owners must leave scope before resume/bounce abandons this stack.
     StrongRef<TCB> hold{raw->self};
+    raw->syscall_nr = raw->context.rax;
     sync<uint64_t> call = dispatch(raw);
 
     if (call.await_ready()) {
-      raw->context.rax = uint64_t(call.await_resume());
+      set_result(raw, uint64_t(call.await_resume()));
       resume_user = !raw->zombie;
       if (!resume_user) {
         ccb->current_thread = nullptr;

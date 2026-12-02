@@ -84,8 +84,10 @@ constexpr uint32_t FUTEX_WAIT_BITSET = 9, FUTEX_WAKE_BITSET = 10;
 constexpr uint32_t FUTEX_CLOCK_REALTIME = 256, FUTEX_BITSET_MATCH_ANY = 0xffffffff;
 constexpr uint64_t CLOCK_REALTIME = 0, CLOCK_MONOTONIC = 1, CLOCK_BOOTTIME = 7;
 constexpr uint64_t SIG_BLOCK = 0, SIG_UNBLOCK = 1, SIG_SETMASK = 2;
+constexpr uint64_t SA_NOCLDSTOP = 1, SA_NOCLDWAIT = 2;
 constexpr uint64_t SA_SIGINFO = 4, SA_RESTORER = 0x04000000, SA_ONSTACK = 0x08000000,
                    SA_RESTART = 0x10000000, SA_NODEFER = 0x40000000, SA_RESETHAND = 0x80000000;
+constexpr uint64_t MINSIGSTKSZ = 2048;
 constexpr int64_t EPERM = -1, EINTR = -4, ENOMEM = -12, ENOTTY = -25, ETIMEDOUT = -110;
 
 // open/openat's flags (Linux's values). Ignores permissions and write to
@@ -153,6 +155,11 @@ constexpr int64_t ENAMETOOLONG = -36;
 constexpr int64_t ENOSYS = -38;
 constexpr int64_t ELOOP = -40;
 constexpr int64_t EOVERFLOW = -75;
+
+// kernel internal, never reaches user mode
+// a blocking syscall a signal interrupted returns it
+// deliver_signal turns it into a restart or EINTR
+constexpr int64_t ERESTARTSYS = -512;
 
 constexpr uint64_t RUSAGE_STRUCT_SIZE = 152;
 
