@@ -417,6 +417,8 @@ sync<uint64_t> dispatch(TCB *t) {
     }
     co_return 0;
   }
+  case Syscall::BRK: co_return co_await VMM::brk(c.rdi);
+  case Syscall::MINCORE: co_return co_await VMM::mincore(c.rdi, c.rsi, (unsigned char*)c.rdx);
   case Syscall::MMAP: {
     // mmap(addr, length, prot, flags, fd, offset), anonymous only
     auto *addr = (char*)c.rdi;
@@ -436,9 +438,14 @@ sync<uint64_t> dispatch(TCB *t) {
       file = of->seeking()->file;
     }
 
-    if (addr != nullptr && !user_range((uintptr_t)addr, length)) co_return Syscall::EFAULT;
+    if (addr != nullptr && !user_range((uintptr_t)addr, length)) {
+      if (flags & (VMM::MAP_FIXED | VMM::MAP_FIXED_NOREPLACE)) co_return Syscall::EINVAL;
+      addr = nullptr;
+    }
 
-    void *p = co_await VMM::mmap(addr, length, prot, flags, file, offset);
+    bool collision = false;
+    void *p = co_await VMM::mmap(addr, length, prot, flags, file, offset, &collision);
+    if (collision) co_return Syscall::EEXIST;
     if (p == VMM::MAP_FAILED) co_return Syscall::EINVAL;
     co_return (uintptr_t)p;
   }

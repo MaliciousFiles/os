@@ -37,6 +37,9 @@ constexpr uint64_t MMAP = 9;         // mmap(addr, length, prot, flags, fd,
                                      //      offset), anonymous or MAP_PRIVATE
                                      //      file (MAP_FILE is 0)
 constexpr uint64_t MUNMAP = 11;      // munmap(addr, length)
+constexpr uint64_t BRK = 12;
+constexpr uint64_t MINCORE = 27;
+constexpr int64_t ENOMEM = -12;
 constexpr uint64_t RT_SIGACTION = 13;
 constexpr uint64_t RT_SIGRETURN = 15;
 constexpr uint64_t NANOSLEEP = 35;

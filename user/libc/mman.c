@@ -28,3 +28,25 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd,
 int munmap(void *addr, size_t length) {
   return (int)syscall(SYS_munmap, (long)addr, (long)length, 0, 0, 0, 0);
 }
+
+int mincore(void *addr, size_t length, unsigned char *vec) {
+  return syscall(SYS_mincore, (long)addr, length, (long)vec, 0, 0, 0);
+}
+
+int brk(void *addr) {
+  long actual = __syscall(SYS_brk, (long)addr, 0, 0, 0, 0, 0);
+  if ((void*)actual == addr) return 0;
+  errno = ENOMEM;
+  return -1;
+}
+
+void *sbrk(intptr_t increment) {
+  intptr_t old = __syscall(SYS_brk, 0, 0, 0, 0, 0, 0);
+  intptr_t end;
+  if (__builtin_add_overflow(old, increment, &end) || end <= 0) {
+    errno = ENOMEM;
+    return (void*)-1;
+  }
+  if (increment && brk((void*)end)) return (void*)-1;
+  return (void*)old;
+}

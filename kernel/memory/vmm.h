@@ -92,6 +92,7 @@ constexpr int PROT_EXEC = 4;
 
 constexpr int MAP_SHARED = 0x01;
 constexpr int MAP_PRIVATE = 0x02;
+constexpr int MAP_FIXED_NOREPLACE = 0x100000;
 constexpr int MAP_FIXED = 0x10;
 constexpr int MAP_ANONYMOUS = 0x20;
 
@@ -170,6 +171,8 @@ public:
     };
   }
   VMM::VirtualMemoryArea *memory_areas = initial_areas();
+  uintptr_t heap_start = 0, heap_break = 0;
+  BlockingLock heap_lock{};
   BlockingLock vma_list_lock{};
 
   static constexpr uint64_t HALF_FRAME = FRAME_SIZE/2;
@@ -207,7 +210,9 @@ extern void init_system();
 
 extern sync<void *> mmap(void *addr, std::size_t length,
                          int prot, int flags, StrongRef<Node> file,
-                         uint64_t offset);
+                         uint64_t offset, bool *collision = nullptr);
+extern sync<uintptr_t> brk(uintptr_t requested);
+extern sync<int> mincore(uintptr_t addr, size_t length, unsigned char *vec);
 
 /* read the munmap spec for details on corner cases */
 extern sync<int> munmap(void *addr, std::size_t length);

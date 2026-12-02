@@ -12,6 +12,7 @@
  */
 
 #include "vmm.h"
+#include "syscall.h"
 
 #include "structures/ccb.h"
 #include "filesystem/ext2.h"
@@ -151,7 +152,7 @@ static StrongRef<VMM::SharedAnonymous::Range> coverage(StrongRef<VMM::SharedAnon
       : StrongRef<VMM::SharedAnonymous::Range>::make(backing, offset, frames);
 }
 
-sync<void*> VMM::mmap(void *addr, std::size_t length, int prot, int flags, StrongRef<Node> file, uint64_t offset)
+sync<void*> VMM::mmap(void *addr, std::size_t length, int prot, int flags, StrongRef<Node> file, uint64_t offset, bool *collision)
 {
   auto *t = impl::CCB::current()->current_thread;
   ASSERT(t != nullptr /* mmap is only for lower half memory, shouldn't happen in kernel */);
@@ -167,11 +168,11 @@ sync<void*> VMM::mmap(void *addr, std::size_t length, int prot, int flags, Stron
   if (file == nullptr) offset = 0;
   if (addr != nullptr && (!is_canonical((uint64_t)addr) ||
       (uint64_t)addr >= VA_END || length > VA_END - (uint64_t)addr)) co_return MAP_FAILED;
-  if ((flags & MAP_FIXED) && (addr == nullptr || (uint64_t)addr % FRAME_SIZE != 0)) co_return MAP_FAILED;
+  if ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && (addr == nullptr || (uint64_t)addr % FRAME_SIZE != 0)) co_return MAP_FAILED;
   StrongRef<SharedAnonymous> anonymous{};
   if ((flags & MAP_SHARED) && (flags & MAP_ANONYMOUS))
     anonymous = StrongRef<SharedAnonymous>::make();
-  if (flags & MAP_FIXED) {
+  if ((flags & MAP_FIXED) && !(flags & MAP_FIXED_NOREPLACE)) {
     VirtualMemoryArea replacement{nullptr, false, uint64_t(addr) >> LOG_FRAME_SIZE,
                                  frames, prot, flags, file, offset, anonymous};
     if (co_await munmap_impl(addr, length, &replacement) != 0) co_return MAP_FAILED;
@@ -179,6 +180,14 @@ sync<void*> VMM::mmap(void *addr, std::size_t length, int prot, int flags, Stron
   }
 
   auto proof = co_await process->as->vma_list_lock;
+  if (flags & MAP_FIXED_NOREPLACE) {
+    uint64_t page = uintptr_t(addr) >> LOG_FRAME_SIZE;
+    auto *area = find_vma(process->as->memory_areas, page);
+    if (!area->free || frames > area->base + area->length - page) {
+      if (collision) *collision = true;
+      co_return MAP_FAILED;
+    }
+  }
   co_return reserve_area(process->as.operator->(), addr, frames, prot, flags, file, offset, anonymous);
 }
 
@@ -624,6 +633,60 @@ uint64_t VMM::physical_address(uintptr_t addr) {
   return pte ? (pte->ppn << LOG_FRAME_SIZE) + (addr % FRAME_SIZE) : 0;
 }
 
+sync<uintptr_t> VMM::brk(uintptr_t requested) {
+  auto as = impl::CCB::current()->current_thread->process->as;
+  auto guard = co_await as->heap_lock;
+  if (!as->heap_start || requested < as->heap_start || requested >= VA_END)
+    co_return as->heap_break;
+  uintptr_t old_end = (as->heap_break + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1);
+  uintptr_t new_end = (requested + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1);
+  if (new_end > old_end) {
+    void *result = co_await mmap((void*)old_end, new_end - old_end, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, {}, 0);
+    if (result == MAP_FAILED) co_return as->heap_break;
+  } else if (new_end < old_end && co_await munmap((void*)new_end, old_end - new_end)) {
+    co_return as->heap_break;
+  }
+  as->heap_break = requested;
+  co_return requested;
+}
+
+sync<int> VMM::mincore(uintptr_t addr, size_t length, unsigned char *vec) {
+  if (addr % FRAME_SIZE) co_return Syscall::EINVAL;
+  if (addr < FRAME_SIZE || addr >= VA_END || length > VA_END - addr) co_return Syscall::ENOMEM;
+  size_t pages = (length + FRAME_SIZE - 1) / FRAME_SIZE;
+  if (pages && (uintptr_t(vec) < FRAME_SIZE || uintptr_t(vec) > VA_END - pages))
+    co_return Syscall::EFAULT;
+  auto as = impl::CCB::current()->current_thread->process->as;
+  unsigned char result[64];
+  for (size_t i = 0; i < pages;) {
+    size_t n = pages - i < sizeof(result) ? pages - i : sizeof(result);
+    {
+      auto guard = co_await as->vma_list_lock;
+      uint64_t page = addr / FRAME_SIZE + i;
+      auto *area = find_vma(as->memory_areas, page);
+      for (size_t j = 0; j < n; ++j, ++page) {
+        if (page == area->base + area->length) area = area->next;
+        if (!area || area->free) co_return Syscall::ENOMEM;
+        result[j] = find_entry(VPN{page}, (PageTableEntry*)as->cr3) != nullptr;
+        uint64_t offset = area->offset + (page - area->base) * FRAME_SIZE;
+        if (!result[j] && area->file != nullptr) {
+          auto cache = co_await area->file->mapped_blocks;
+          result[j] = cache.data().get(offset).has_value();
+        } else if (!result[j] && area->anonymous != nullptr) {
+          LockGuard lock(area->anonymous->lock);
+          for (auto *p = area->anonymous->pages; p; p = p->next)
+            if (p->offset == offset) { result[j] = 1; break; }
+        }
+      }
+    }
+    // Copying to a lazy output page may itself fault and acquire the VMA lock.
+    if (copy_user_(vec + i, result, n)) co_return Syscall::EFAULT;
+    i += n;
+  }
+  co_return 0;
+}
+
 static sync<void> write_back(VPN base, uint64_t frames, StrongRef<Node> file, uint64_t offset,
                              VMM::PageTableEntry *root)
 {
@@ -649,7 +712,10 @@ static sync<void> write_back(VPN base, uint64_t frames, StrongRef<Node> file, ui
 
 sync<void> VMM::copy_address_space(StrongRef<impl::AddressSpace> src, StrongRef<impl::AddressSpace> dst)
 {
+  auto heap_guard = co_await src->heap_lock;
   auto fork_guard = co_await fork_truncate_lock;
+  dst->heap_start = src->heap_start;
+  dst->heap_break = src->heap_break;
   struct ChildMapping { ChildMapping *next; uint64_t vpn; uint64_t ppn; bool write; bool no_execute; };
   struct ShootRange { ShootRange *next; VPN start; VPN end; };
 

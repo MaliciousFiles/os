@@ -551,7 +551,7 @@ void drop_to_kernel_cr3();
 
 constexpr uint64_t USER_FLAGS = 0xCD5;
 constexpr uint64_t FORCED_FLAGS = 0x202;
-constexpr uint64_t PROCESS_STACK_SIZE = 64 * 1024;
+constexpr uint64_t PROCESS_STACK_SIZE = 8 * 1024 * 1024;
 
 void free_strings(char **v);
 sync<void> sleep_until(uint64_t deadline);
@@ -600,13 +600,20 @@ struct TCB {
     sync<bool> setup_stack(uint64_t stack_size) {
         CCB::current()->current_thread = this;
 
-        this->stack_size = stack_size;
+        this->stack_size = stack_size + FRAME_SIZE;
         stack_base = (uintptr_t)co_await VMM::mmap(
-            (void*)(0x700000000000ull - tid * 0x100000ull), stack_size, VMM::PROT_READ | VMM::PROT_WRITE,
+            (void*)(0x700000000000ull - tid * 0x1000000ull), this->stack_size, VMM::PROT_NONE,
             VMM::MAP_PRIVATE | VMM::MAP_ANONYMOUS, {}, 0);
         if ((void *)stack_base == VMM::MAP_FAILED) co_return false;
 
-        uintptr_t stack_top = (stack_base + stack_size) & ~uintptr_t(15);
+        void *usable = (void*)(stack_base + FRAME_SIZE);
+        void *mapped = co_await VMM::mmap(usable, stack_size, VMM::PROT_READ | VMM::PROT_WRITE,
+            VMM::MAP_PRIVATE | VMM::MAP_ANONYMOUS | VMM::MAP_FIXED, {}, 0);
+        if (mapped != usable) {
+            co_await VMM::munmap((void*)stack_base, this->stack_size);
+            co_return false;
+        }
+        uintptr_t stack_top = (stack_base + this->stack_size) & ~uintptr_t(15);
         context.rsp = stack_top;
         co_return true;
     }

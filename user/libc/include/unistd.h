@@ -27,6 +27,10 @@
 // doesn't take). Returns its result, or -1 with errno set if it failed.
 long syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5);
 
+#include <stdint.h>
+int brk(void *addr);
+void *sbrk(intptr_t increment);
+
 ssize_t read(int fd, void *buf, size_t count);
 ssize_t write(int fd, const void *buf, size_t count);
 int close(int fd);
