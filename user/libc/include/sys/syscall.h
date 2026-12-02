@@ -37,6 +37,7 @@
 #define SYS_kill 62
 #define SYS_getcwd 79
 #define SYS_chdir 80
+#define SYS_gettimeofday 96
 #define SYS_exit_group 231 // ends the process, every thread
 #define SYS_getppid 110
 #define SYS_arch_prctl 158

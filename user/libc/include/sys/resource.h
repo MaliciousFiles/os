@@ -1,6 +1,6 @@
 #pragma once
 
-struct timeval { long tv_sec, tv_usec; };
+#include <sys/time.h>
 struct rusage {
     struct timeval ru_utime, ru_stime;
     long ru_maxrss, ru_ixrss, ru_idrss, ru_isrss, ru_minflt, ru_majflt;
