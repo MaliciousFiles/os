@@ -367,6 +367,11 @@ static sync<void> release_pages(VMM::DeferredFreeList *list)
   }
 }
 
+static constexpr uint64_t PTE_PRESENT = 1;
+static constexpr uint64_t PTE_WRITE = 1ull << 1;
+static constexpr uint64_t PTE_PROT_NONE = 1ull << 9;
+static constexpr uint64_t PTE_NX = 1ull << 63;
+
 static uint64_t unmap(VMM::PageTableEntry *layer, uint8_t layer_idx, uint64_t base,
                       uint64_t frames, StrongRef<Node> &file, uint64_t file_offset, VMM::DeferredFreeList* list)
 {
@@ -382,6 +387,8 @@ static uint64_t unmap(VMM::PageTableEntry *layer, uint8_t layer_idx, uint64_t ba
     {
       // Hardware updates A/D bits concurrently even under the software lock.
       uint64_t old = __atomic_exchange_n((uint64_t*)(void*)(layer+i), 0, __ATOMIC_SEQ_CST);
+      if (old & PTE_PROT_NONE)
+        old |= PTE_PRESENT;
       if (!(old & 1)) continue;
       uint64_t ppn = (old >> LOG_FRAME_SIZE) & ((uint64_t(1) << 36) - 1);
       uint64_t page_off = file_offset + (i - index) * FRAME_SIZE;
@@ -615,8 +622,107 @@ static VMM::PageTableEntry* find_entry(VPN vpn, VMM::PageTableEntry *root = null
   }
 
   VMM::PageTableEntry *entry = layer + ((index & mask) >> 27);
+  if (__atomic_load_n((uint64_t*)(void*)entry, __ATOMIC_RELAXED) & PTE_PROT_NONE)
+    return entry;
   if (!entry->present) return nullptr;
   return entry;
+}
+
+static VMM::VirtualMemoryArea *split_vmm(VMM::VirtualMemoryArea *left, uint64_t at) {
+  ASSERT(left->base < at && at < left->base + left->length);
+  auto *right = new VMM::VirtualMemoryArea(*left);
+  uint64_t left_pages = at - left->base;
+  right->base = at;
+  right->length -= left_pages;
+  right->offset += left_pages * FRAME_SIZE;
+  right->coverage = coverage(right->anonymous, right->offset, right->length);
+  left->length = left_pages;
+  left->coverage = coverage(left->anonymous, left->offset, left_pages);
+  left->next = right;
+  return right;
+}
+
+static void update_prot(VMM::PageTableEntry *entry, int prot, bool shared) {
+  LockGuard lock(page_table_lock);
+  auto *word = (uint64_t*)(void*)entry;
+  uint64_t old = __atomic_load_n(word, __ATOMIC_RELAXED);
+  bool saved = false;
+  while (!saved) {
+    uint64_t updated = old & ~(PTE_PRESENT | PTE_WRITE | PTE_PROT_NONE | PTE_NX);
+    updated |= prot == VMM::PROT_NONE ? PTE_PROT_NONE : PTE_PRESENT;
+    if (!(prot & VMM::PROT_EXEC))
+      updated |= PTE_NX;
+    bool wants_write = (prot & VMM::PROT_WRITE) != 0;
+    bool was_writable = (old & PTE_WRITE) != 0;
+
+    if (wants_write) {
+      if (shared || was_writable)
+        updated |= PTE_WRITE;
+    }
+    saved = __atomic_compare_exchange_n(word, &old, updated, false,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+  }
+}
+
+sync<int> VMM::mprotect(uintptr_t addr, std::size_t length, int prot) {
+  if (addr < VA_START.va() || addr >= VA_END || length > VA_END - addr)
+    co_return Syscall::ENOMEM;
+  if (prot & (PROT_WRITE | PROT_EXEC))
+    prot |= PROT_READ;
+
+  uint64_t first = addr / FRAME_SIZE;
+  uint64_t end = first + (length + FRAME_SIZE - 1) / FRAME_SIZE;
+  auto as = impl::CCB::current()->current_thread->process->as;
+  auto guard = co_await as->vma_list_lock;
+  if (as->memory_areas == nullptr)
+    co_return Syscall::ENOMEM;
+  auto *first_area = find_vma(as->memory_areas, first);
+  auto *area = first_area;
+  while (area && area->base < end) {
+    if (area->free)
+      co_return Syscall::ENOMEM;
+    if ((prot & PROT_WRITE) && (area->flags & VMA_DENY_WRITE))
+      co_return Syscall::EACCES;
+    area = area->next;
+  }
+
+  area = first_area;
+  while (area && area->base < end) {
+    if (area->prot != prot) {
+      if (first > area->base)
+        area = split_vmm(area, first);
+      if (end < area->base + area->length)
+        split_vmm(area, end);
+      area->prot = prot;
+      for (uint64_t vpn = area->base; vpn < area->base + area->length; ++vpn) {
+        auto *entry = find_entry(VPN{vpn}, (PageTableEntry*)as->cr3);
+        if (entry)
+          update_prot(entry, prot, area->flags & MAP_SHARED);
+      }
+    }
+    area = area->next;
+  }
+
+  area = as->memory_areas;
+  while (area && area->next) {
+    auto *right = area->next;
+    if (!area->free && !right->free && area->prot == right->prot &&
+        area->flags == right->flags && area->file == right->file &&
+        area->anonymous == right->anonymous &&
+        area->offset + area->length * FRAME_SIZE == right->offset) {
+      area->length += right->length;
+      area->coverage = coverage(area->anonymous, area->offset, area->length);
+      area->next = right->next;
+      delete right;
+    } else {
+      area = right;
+    }
+  }
+
+  guard.unlock();
+  sti();
+  co_await TLB::Shootdown{VPN{first}, VPN{end}};
+  co_return 0;
 }
 
 uint64_t VMM::physical_address(uintptr_t addr) {
@@ -653,6 +759,8 @@ sync<void> VMM::copy_address_space(StrongRef<impl::AddressSpace> src, StrongRef<
   struct ChildMapping { ChildMapping *next; uint64_t vpn; uint64_t ppn; bool write; bool no_execute; };
   struct ShootRange { ShootRange *next; VPN start; VPN end; };
 
+  struct HiddenPage { HiddenPage *next; VPN vpn; };
+  HiddenPage *hidden = nullptr;
   ChildMapping *mappings = nullptr;
   ShootRange *shoots = nullptr;
 
@@ -681,6 +789,8 @@ sync<void> VMM::copy_address_space(StrongRef<impl::AddressSpace> src, StrongRef<
       uint64_t vpn = a->base + i;
       VMM::PageTableEntry *pte = find_entry(VPN{vpn});
       if (pte == nullptr) continue;
+      if (a->prot == PROT_NONE)
+        hidden = new HiddenPage{hidden, VPN{vpn}};
       uint64_t ppn = pte->ppn;
 
       if (a->file == nullptr)
@@ -724,6 +834,12 @@ sync<void> VMM::copy_address_space(StrongRef<impl::AddressSpace> src, StrongRef<
     ChildMapping *next = m->next;
     delete m;
     m = next;
+  }
+  while (hidden) {
+    auto *page = hidden;
+    hidden = page->next;
+    update_prot(find_entry(page->vpn), PROT_NONE, false);
+    delete page;
   }
   set_cr3(parent_cr3);
 
@@ -956,6 +1072,11 @@ static sync<void> pageFault(uintptr_t cr2, impl::PageFaultTrapFrame *trap_frame,
         {
           oldPpn = pte->ppn;
           auto cached = cache.data().get(offset);
+          if (!cached.has_value() || (*cached)->ppn.ppn() != oldPpn) {
+            pte->write = true;
+            impl::invlpg((void *)VA{vpn}.va());
+            co_return;
+          }
           ASSERT(cached.has_value() && (*cached)->ppn.ppn() == oldPpn);
 
           newPpn = physMem.alloc().ppn();

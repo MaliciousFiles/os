@@ -94,6 +94,8 @@ constexpr int MAP_SHARED = 0x01;
 constexpr int MAP_PRIVATE = 0x02;
 constexpr int MAP_FIXED = 0x10;
 constexpr int MAP_ANONYMOUS = 0x20;
+// dont let mprotect make this writable
+constexpr int VMA_DENY_WRITE = 0x40000000;
 
 const static VA VA_START = VA{VPN{1}};
 constexpr uint64_t VA_END = uint64_t(1) << 47; // not a canonical VA
@@ -211,6 +213,10 @@ extern sync<void *> mmap(void *addr, std::size_t length,
 
 /* read the munmap spec for details on corner cases */
 extern sync<int> munmap(void *addr, std::size_t length);
+
+// changes prot of [addr, addr+length). checks the whole range first. returns 0 or -errno
+extern sync<int> mprotect(uintptr_t addr, std::size_t length, int prot);
+
 extern sync<void> truncate_file(StrongRef<Node> file, uint32_t length);
 // Returns the number of bytes not copied on a user-memory fault (zero on success).
 extern "C" std::size_t copy_user_(void *dst, const void *src, std::size_t length);

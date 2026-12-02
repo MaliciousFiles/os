@@ -579,6 +579,7 @@ sync<uint64_t> dispatch(TCB *t) {
     uint64_t flags = c.r10;
     uint64_t fd = c.r8;
     uint64_t offset = c.r9;
+    flags &= ~uint64_t(VMM::VMA_DENY_WRITE);
 
     StrongRef<Node> file{};
     if (!(flags & VMM::MAP_ANONYMOUS)) {
@@ -588,6 +589,8 @@ sync<uint64_t> dispatch(TCB *t) {
       if (of->type != impl::SEEKING || co_await of->seeking()->file->is_dir()) co_return Syscall::ENODEV;
       if ((flags & VMM::MAP_SHARED) && (prot & VMM::PROT_WRITE) && !of->wr) co_return Syscall::EACCES;
       file = of->seeking()->file;
+      if ((flags & VMM::MAP_SHARED) && !of->wr)
+        flags |= VMM::VMA_DENY_WRITE;
     }
 
     if (addr != nullptr && !user_range((uintptr_t)addr, length)) co_return Syscall::EFAULT;
@@ -935,6 +938,26 @@ sync<uint64_t> dispatch(TCB *t) {
     }
 
     co_return co_await t->process->exec(t, res.file, path, kargv, kenvp);
+  }
+  case Syscall::MPROTECT: {
+    const uintptr_t addr = c.rdi;
+    const uint64_t length = c.rsi;
+    const int prot = static_cast<int>(c.rdx);
+
+    if (addr % FRAME_SIZE != 0) co_return Syscall::EINVAL;
+    if (length == 0) co_return 0;
+    if (prot & ~(VMM::PROT_READ | VMM::PROT_WRITE | VMM::PROT_EXEC))
+    co_return Syscall::EINVAL;
+    co_return co_await VMM::mprotect(c.rdi, c.rsi, static_cast<int>(c.rdx));
+  }
+    case Syscall::BRK: {
+    // just for test
+    co_return 0;
+  }
+  case Syscall::SET_TID_ADDRESS: {
+    // remember where to write 0 when the thread exits
+    t->clear_tid_addr = c.rdi;
+    co_return t->tid;
   }
   default:
     co_return Syscall::ENOSYS;

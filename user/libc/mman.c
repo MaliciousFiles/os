@@ -28,3 +28,7 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd,
 int munmap(void *addr, size_t length) {
   return (int)syscall(SYS_munmap, (long)addr, (long)length, 0, 0, 0, 0);
 }
+
+int mprotect(void *addr, size_t length, int prot) {
+  return (int)syscall(SYS_mprotect, (long)addr, (long)length, prot, 0, 0, 0);
+}

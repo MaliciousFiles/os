@@ -37,6 +37,12 @@ constexpr uint64_t LSEEK = 8;        // lseek(fd, offset, whence)
 constexpr uint64_t MMAP = 9;         // mmap(addr, length, prot, flags, fd,
                                      //      offset), anonymous or MAP_PRIVATE
                                      //      file (MAP_FILE is 0)
+
+constexpr uint64_t MPROTECT = 10;         // mprotect(addr, length, prot)
+constexpr uint64_t BRK = 12;              // stopgap for now, see below
+constexpr uint64_t SET_TID_ADDRESS = 218; // set_tid_address(tidptr)
+constexpr int64_t ENOMEM = -12;
+
 constexpr uint64_t MUNMAP = 11;      // munmap(addr, length)
 constexpr uint64_t RT_SIGACTION = 13;
 constexpr uint64_t RT_SIGRETURN = 15;
