@@ -348,6 +348,21 @@ sync<uint64_t> dispatch(TCB *t) {
     co_await yield();
     co_return 0;
   }
+  case Syscall::GETTIMEOFDAY: {
+    if (c.rdi) {
+      uint64_t elapsed = rdtsc() - Sys::start_tsc;
+      struct { int64_t sec, usec; } time{
+          Sys::boot_unix_time + int64_t(elapsed / Sys::tsc_hz),
+          int64_t((elapsed % Sys::tsc_hz) * 1000000 / Sys::tsc_hz)};
+      if (!write_user((void*)c.rdi, &time, sizeof(time))) co_return Syscall::EFAULT;
+    }
+    if (c.rsi) {
+      // No timezone configuration: report UTC, as Linux does by default.
+      struct { int32_t minuteswest, dsttime; } timezone{};
+      if (!write_user((void*)c.rsi, &timezone, sizeof(timezone))) co_return Syscall::EFAULT;
+    }
+    co_return 0;
+  }
   case Syscall::CLOCK_GETTIME:
   case Syscall::CLOCK_GETRES: {
     if (c.rdi != Syscall::CLOCK_REALTIME && c.rdi != Syscall::CLOCK_MONOTONIC &&
