@@ -26,6 +26,7 @@
 #include "ccb.h"
 #include "elf.h"
 #include "async/event.h"
+#include "async/interruptible.h"
 #include "io/console.h"
 #include "memory/vmm.h"
 
@@ -155,8 +156,8 @@ class PipeFile : public OpenFile {
 
     struct State {
         SpinLock lock;
-        BlockingLock reader_lock;
-        Event readable, writable;
+        bool reading = false;
+        SignalEvent readable, writable, readers;
         PipePage *head = nullptr, *tail = nullptr;
         uint64_t pages = 0;
         bool reader = true, writer = true;
@@ -195,13 +196,29 @@ public:
     sync<uint64_t> read(char *buf, uint64_t len) override {
         if (len == 0) co_return 0;
         auto &s = *state.operator->();
-        auto reader = co_await s.reader_lock;
+        s.lock.lock();
+        while (s.reading) {
+            if (co_await s.readers.wait(s.lock)) {
+                s.lock.unlock();
+                co_return Syscall::EINTR;
+            }
+        }
+        s.reading = true;
+        s.lock.unlock();
+        struct Reader {
+            State &s;
+            ~Reader() {
+                LockGuard g{s.lock};
+                s.reading = false;
+                s.readers.trigger();
+            }
+        } reader{s};
         char bounce[FRAME_SIZE];
         uint64_t available = 0;
         {
             LockGuard g{s.lock};
             while (s.head == nullptr && s.writer) {
-                co_await s.readable.wait(s.lock);
+                if (co_await s.readable.wait(s.lock)) co_return Syscall::EINTR;
                 if (current_thread_dead()) co_return 0;
             }
             for (auto *p = s.head; p && available < std::min<uint64_t>(len, FRAME_SIZE); p = p->next) {
@@ -246,7 +263,7 @@ public:
             // Reserve enough room before copying any of this atomic chunk.
             while (s.reader && s.pages == PIPE_CAPACITY &&
                    (s.tail == nullptr || FRAME_SIZE - s.tail->writeOffset < writing)) {
-                co_await s.writable.wait(s.lock);
+                if (co_await s.writable.wait(s.lock)) co_return written ? written : Syscall::EINTR;
                 if (current_thread_dead()) co_return written;
             }
             if (!s.reader) co_return written == 0 ? Syscall::EPIPE : written;
@@ -288,6 +305,7 @@ struct FileDescriptorTable {
 
     uint64_t next_fd;
     uint64_t capacity = 8;
+    uint64_t soft_limit = MAX_FDS, hard_limit = MAX_FDS;
     FileDescriptor *table;
     uint64_t *free_fds;
 
@@ -351,7 +369,7 @@ struct FileDescriptorTable {
     }
 
     uint64_t install(StrongRef<OpenFile> file, bool cloexec) {
-        if (next_fd == MAX_FDS) return Syscall::EMFILE;
+        if (next_fd >= soft_limit) return Syscall::EMFILE;
         if (next_fd == capacity) resize();
         uint64_t fd = next_fd;
         table[fd] = { .file = file, .close_on_exec = cloexec };
@@ -368,11 +386,10 @@ struct FileDescriptorTable {
 
     int64_t open_pair(StrongRef<OpenFile> read, StrongRef<OpenFile> write, bool cloexec, uint32_t *fds) {
         LockGuard g{lock};
-        if (capacity == MAX_FDS) {
-            uint64_t available = 0;
-            for (uint64_t fd = 0; fd < capacity && available < 2; ++fd) available += is_free(fd) != 0;
-            if (available < 2) return Syscall::EMFILE;
-        }
+        uint64_t available = soft_limit > capacity ? soft_limit - capacity : 0;
+        for (uint64_t fd = 0; fd < std::min(capacity, soft_limit) && available < 2; ++fd)
+            available += is_free(fd) != 0;
+        if (available < 2) return Syscall::EMFILE;
         fds[0] = install(read, cloexec);
         fds[1] = install(write, cloexec);
         return 0;
@@ -382,7 +399,7 @@ struct FileDescriptorTable {
         LockGuard g{lock};
         if (oldFd >= capacity) return Syscall::EBADF;
         if (is_free(oldFd)) return Syscall::EBADF;
-        if (newFd >= MAX_FDS) return Syscall::EBADF;
+        if (newFd >= soft_limit) return Syscall::EBADF;
 
         if (newFd >= capacity) resize(newFd+1);
         if (!is_free(newFd)) do_close(newFd);
@@ -430,6 +447,8 @@ struct FileDescriptorTable {
         delete[] free_fds;
 
         capacity = parent.capacity;
+        soft_limit = parent.soft_limit;
+        hard_limit = parent.hard_limit;
         table = new FileDescriptor[capacity];
         free_fds = new uint64_t[chunks()];
         memset(free_fds, 0xFF, chunks() * sizeof(uint64_t));
@@ -471,9 +490,16 @@ struct PCB {
     uint64_t const pid;
     uint64_t ppid = 0;
     FileDescriptorTable fd_table;
+    SpinLock limit_lock;
+    uint64_t stack_soft = 8 * 1024 * 1024, stack_hard = 64 * 1024 * 1024;
+    uint64_t main_stack_base = 0, main_stack_top = 0;
+    uint32_t dumpable = 1;
+    static StrongRef<TCB> find_thread(uint64_t tid);
+    static StrongRef<PCB> find_process(uint64_t pid);
+    static uint64_t process_count();
 
     struct SignalAction { uint64_t handler = 0, flags = 0, restorer = 0, mask = 0; };
-    static constexpr uint64_t SIGNALS = (1ull<<1)|(1ull<<6)|(1ull<<9)|(1ull<<10)|(1ull<<13)|(1ull<<14);
+    static constexpr uint64_t SIGNALS = ~(uint64_t{1} << 8 | uint64_t{1} << 18);
     SpinLock signal_lock;
     static constexpr int NSIG = 65;
     SignalAction actions[NSIG];
@@ -481,6 +507,10 @@ struct PCB {
     uint64_t pending = 0, alarm_deadline = 0;
     uint32_t death_signal = 0;
     bool finished = false;
+    bool ignores_signal(uint32_t sig) const {
+        return actions[sig].handler == 1 ||
+               (actions[sig].handler == 0 && (sig == 17 || sig == 18 || sig == 23 || sig == 28));
+    }
     static int64_t send_signal(int64_t pid, uint32_t sig, uint32_t sender);
     void terminate(uint32_t sig);
 
@@ -552,15 +582,12 @@ void drop_to_kernel_cr3();
 
 constexpr uint64_t USER_FLAGS = 0xCD5;
 constexpr uint64_t FORCED_FLAGS = 0x202;
-constexpr uint64_t PROCESS_STACK_SIZE = 64 * 1024;
+constexpr uint64_t PROCESS_STACK_SIZE = 8 * 1024 * 1024;
+constexpr uint64_t MAX_STACK_SIZE = 64 * 1024 * 1024;
 
 void free_strings(char **v);
-sync<void> sleep_until(uint64_t deadline);
+sync<int64_t> sleep_until(uint64_t deadline);
 void poll_sleepers();
-
-struct Interruptible {
-    void (*interrupt)(Interruptible *self);
-};
 
 struct TCB {
     static SpinLock tid_lock;
@@ -591,10 +618,19 @@ struct TCB {
     sync<void> clear_tid();
     uint64_t blocked_signals = 0, signal_frame = 0;
     uint64_t thread_pending = 0;
+    struct FutexRestart {
+        uint64_t deadline = UINT64_MAX, instruction = 0;
+        uint64_t address = 0, operation = 0, value = 0, timeout = 0, bits = 0;
+        bool active = false;
+    } futex_restart;
+    uint64_t syscall_deadline = UINT64_MAX;
+    uint64_t syscall_number = 0;
+    bool syscall_restartable = false;
     uint32_t thread_sender[PCB::NSIG]{};
+    int32_t thread_code[PCB::NSIG]{};
+    uint32_t no_new_privs = 0;
     struct { uint64_t sp = 0, size = 0; uint32_t flags = 2;} altstack;
-    SpinLock wait_lock;
-    Interruptible *blocked_on = nullptr;
+    char name[16] = "init";
     void interrupt_wait();
     bool signal_pending();
     bool deliver_signal(int forced = 0, uintptr_t address = 0, int code = 0);
@@ -612,13 +648,20 @@ struct TCB {
     sync<bool> setup_stack(uint64_t stack_size) {
         CCB::current()->current_thread = this;
 
-        this->stack_size = stack_size;
+        bool main = process->leader == nullptr || process->leader == this;
+        uint64_t reservation = main ? MAX_STACK_SIZE : stack_size;
+        this->stack_size = reservation;
         stack_base = (uintptr_t)co_await VMM::mmap(
-            (void*)(0x700000000000ull - tid * 0x100000ull), stack_size, VMM::PROT_READ | VMM::PROT_WRITE,
-            VMM::MAP_PRIVATE | VMM::MAP_ANONYMOUS, {}, 0);
+            (void*)(0x700000000000ull - tid * (MAX_STACK_SIZE + FRAME_SIZE)), reservation, VMM::PROT_READ | VMM::PROT_WRITE,
+            VMM::MAP_PRIVATE | VMM::MAP_ANONYMOUS | (main ? VMM::MAP_KERNEL_STACK : 0), {}, 0);
         if ((void *)stack_base == VMM::MAP_FAILED) co_return false;
 
-        uintptr_t stack_top = (stack_base + stack_size) & ~uintptr_t(15);
+        uintptr_t stack_top = (stack_base + reservation) & ~uintptr_t(15);
+        if (main) {
+            LockGuard g{process->limit_lock};
+            process->main_stack_base = stack_base;
+            process->main_stack_top = stack_top;
+        }
         context.rsp = stack_top;
         co_return true;
     }

@@ -132,6 +132,7 @@ constexpr uint64_t CLONE_PARENT_SETTID = 0x100000;
 constexpr uint64_t CLONE_CHILD_CLEARTID = 0x200000;
 
 // error results
+constexpr int64_t E2BIG = -7;
 constexpr int64_t ENOENT = -2;
 constexpr int64_t ESRCH = -3;
 constexpr int64_t EBADF = -9;

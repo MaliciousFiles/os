@@ -51,3 +51,16 @@
 #define SYS_pipe2 293
 #define SYS_execveat 322
 #define SYS_clone3 435
+
+#define SYS_uname 63
+#define SYS_sysinfo 99
+#define SYS_getuid 102
+#define SYS_getgid 104
+#define SYS_geteuid 107
+#define SYS_getegid 108
+#define SYS_prctl 157
+#define SYS_tkill 200
+#define SYS_sched_getaffinity 204
+#define SYS_clock_getres 229
+#define SYS_clock_nanosleep 230
+#define SYS_prlimit64 302

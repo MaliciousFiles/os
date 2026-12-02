@@ -170,4 +170,12 @@ uint64_t PhysMem::allocated()
   return n_allocated;
 }
 
+void PhysMem::statistics(uint64_t &total, uint64_t &available) {
+  LockGuard g{lock};
+  total = total_memory;
+  available = 0;
+  for (auto *r = free_ranges; r; r = r->next) available += r->length;
+  for (auto *f = avail; f; f = f->next) available += FRAME_SIZE;
+}
+
 PhysMem physMem{};

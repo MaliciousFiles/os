@@ -33,42 +33,35 @@ bool current_thread_dead() {
     auto *t = CCB::current()->current_thread;
     return t && t->zombie;
 }
-namespace {
-SpinLock sleep_lock;
-struct Sleeper {
-    uint64_t deadline;
-    coroutine waiter;
-    Sleeper *next = nullptr;
-    static Sleeper *sleepers;
-    bool await_ready() { return rdtsc() >= deadline; }
-    void await_suspend(std::coroutine_handle<> h) {
-        LockGuard g{sleep_lock};
-        waiter = make_coroutine(h);
-        auto **p = &sleepers;
-        while (*p && (*p)->deadline <= deadline) p = &(*p)->next;
-        next = *p;
-        *p = this;
-    }
-    void await_resume() {}
-};
-Sleeper *Sleeper::sleepers = nullptr;
-}
-sync<void> sleep_until(uint64_t deadline) { co_await Sleeper{deadline, {}}; }
-void poll_sleepers() {
-    LockGuard g{sleep_lock};
-    uint64_t now = rdtsc();
-    while (Sleeper::sleepers && Sleeper::sleepers->deadline <= now) {
-        auto *s = Sleeper::sleepers;
-        Sleeper::sleepers = s->next;
-        auto waiter = s->waiter;
-        ready_queue.add(waiter);
-    }
-}
 
 ChainingHashMap<WeakRef<PCB>> PCB::process_table{1024};
 uint64_t PCB::current_pid = 1;
 bool PCB::has_rolled_over = false;
 SpinLock PCB::pid_lock{};
+
+StrongRef<PCB> PCB::find_process(uint64_t pid) {
+    LockGuard g{pid_lock};
+    auto p = process_table.get(pid);
+    return p.has_value() ? StrongRef<PCB>{*p} : StrongRef<PCB>{};
+}
+
+StrongRef<TCB> PCB::find_thread(uint64_t tid) {
+    LockGuard g{pid_lock};
+    StrongRef<TCB> found;
+    process_table.each([&](const WeakRef<PCB> &weak) {
+        StrongRef<PCB> p{weak};
+        if (p == nullptr || found != nullptr) return;
+        LockGuard guard{p->signal_lock};
+        for (auto *t = p->leader; t; t = t->next_process)
+            if (t->tid == tid && !t->zombie) { found = StrongRef<TCB>{t->self}; break; }
+    });
+    return found;
+}
+
+uint64_t PCB::process_count() {
+    LockGuard g{pid_lock};
+    return process_table.size();
+}
 
 void drop_to_kernel_cr3() {
   CCB *ccb = CCB::current();
@@ -137,12 +130,17 @@ static async<void> free_mm(StrongRef<PCB> p) {
   co_await DrainDeadMm{p->as->cr3_phys()};
   co_await VMM::destroy(p->as);
 
-  for (TCB *raw = p->leader; raw;) {
+  TCB *first;
+  {
+    LockGuard g{p->signal_lock};
+    first = p->leader;
+    p->leader = p->tail = nullptr;
+  }
+  for (TCB *raw = first; raw;) {
     StrongRef<TCB> hold{raw->self};
     raw = raw->next_process;
     hold->anchor = nullptr;
   }
-  p->leader = p->tail = nullptr;
 }
 
 uint64_t PCB::provision_pid()
@@ -187,6 +185,14 @@ sync<StrongRef<PCB>> PCB::fork(const UserContext &ctx) {
         for (int i = 0; i < PCB::NSIG; ++i) child->actions[i] = actions[i];
     }
     child->fd_table.copy_from(fd_table);
+    {
+        LockGuard g{limit_lock};
+        child->stack_soft = stack_soft;
+        child->stack_hard = stack_hard;
+        child->main_stack_base = main_stack_base;
+        child->main_stack_top = main_stack_top;
+        child->dumpable = dumpable;
+    }
     { LockGuard g{pid_lock}; process_table.put(child->pid, WeakRef{child}); }
 
     co_await VMM::copy_address_space(as, child->as);
@@ -203,7 +209,14 @@ sync<StrongRef<PCB>> PCB::fork(const UserContext &ctx) {
     auto *caller = CCB::current()->current_thread;
     thread->blocked_signals = caller->blocked_signals;
     thread->signal_frame = caller->signal_frame;
-    child->leader = child->tail = thread.operator->();
+    thread->no_new_privs = caller->no_new_privs;
+    memcpy(thread->name, caller->name, sizeof(thread->name));
+    thread->stack_base = caller->stack_base;
+    thread->stack_size = caller->stack_size;
+    {
+        LockGuard g{child->signal_lock};
+        child->leader = child->tail = thread.operator->();
+    }
 
     auto alive = co_await child->alive_threads;
     alive.data() = 1;
@@ -218,6 +231,16 @@ void free_strings(char **v) {
 }
 
 sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, char **argv, char **envp) {
+    uint64_t needed = 5 * sizeof(uint64_t) + 15;
+    for (auto **list : {argv, envp})
+        for (auto **s = list; *s; ++s) needed += strlen(*s) + 1 + sizeof(uint64_t);
+    uint64_t allowed;
+    { LockGuard g{limit_lock}; allowed = stack_soft; }
+    if (needed > allowed) {
+        free_strings(argv);
+        free_strings(envp);
+        co_return Syscall::E2BIG;
+    }
     for (TCB *s = leader; s; s = s->next_process) {
         if (s == t || s->zombie) continue;
         co_await s->clear_tid();
@@ -225,19 +248,22 @@ sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, char **argv, char **envp)
         s->exit_code.set(0);
     }
 
-    // no other core may still be running the old address space
+    SignalWait::notify(this);
     co_await DrainDeadMm{as->cr3_phys()};
 
-    for (TCB *s = leader; s;) {
-        TCB *next = s->next_process;
-        if (s != t) {
-            StrongRef<TCB> hold{s->self};
-            s->anchor = nullptr;
+    {
+        LockGuard g{signal_lock};
+        for (TCB *s = leader; s;) {
+            TCB *next = s->next_process;
+            if (s != t) {
+                StrongRef<TCB> hold{s->self};
+                s->anchor = nullptr;
+            }
+            s = next;
         }
-        s = next;
+        leader = tail = t;
+        t->next_process = nullptr;
     }
-    leader = tail = t;
-    t->next_process = nullptr;
     t->clear_tid_addr = 0;
     t->signal_frame = 0;
     {
@@ -252,6 +278,7 @@ sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, char **argv, char **envp)
 
     CCB::current()->current_thread = t;
     co_await VMM::reset(as);
+    { LockGuard g{limit_lock}; main_stack_base = main_stack_top = 0; }
     {
         auto mapping = co_await as->vma_list_lock;
         as->memory_areas = AddressSpace::initial_areas();
@@ -320,8 +347,11 @@ sync<StrongRef<TCB>> PCB::create_thread(uint64_t stack_size)
     if (!co_await t->setup_stack(stack_size)) co_return StrongRef<TCB>{};
     t->anchor = t;
 
-    if (leader == nullptr) leader = tail = t.operator->();
-    else { tail->next_process = t.operator->(); tail = t.operator->(); }
+    {
+        LockGuard g{signal_lock};
+        if (leader == nullptr) leader = tail = t.operator->();
+        else { tail->next_process = t.operator->(); tail = t.operator->(); }
+    }
 
     alive.data() += 1;
 
@@ -377,13 +407,16 @@ int64_t PCB::send_signal(int64_t pid, uint32_t sig, uint32_t sender) {
         target = *p;
     }
     if (target == nullptr) return Syscall::ESRCH;
-    LockGuard g{target->signal_lock};
-    if (target->finished) return Syscall::ESRCH;
-    if (sig && target->actions[sig].handler != 1) {
-        uint64_t bit = 1ull << (sig - 1);
-        if (!(target->pending & bit)) target->signal_sender[sig] = sender;
-        target->pending |= bit;
+    {
+        LockGuard g{target->signal_lock};
+        if (target->finished) return Syscall::ESRCH;
+        if (sig && (sig == 9 || !target->ignores_signal(sig))) {
+            uint64_t bit = 1ull << (sig - 1);
+            if (!(target->pending & bit)) target->signal_sender[sig] = sender;
+            target->pending |= bit;
+        }
     }
+    SignalWait::notify(target.operator->());
     return 0;
 }
 
@@ -394,6 +427,7 @@ void PCB::terminate(uint32_t sig) {
         death_signal = sig;
         for (TCB *t = leader; t; t = t->next_process) t->zombie = true;
     }
+    SignalWait::notify(this);
     finish(0);
 }
 
@@ -412,6 +446,7 @@ struct SignalFrame {
     SignalContext uc;
     alignas(8) uint8_t info[128];
     uint64_t previous;
+    TCB::FutexRestart restart;
     UserContext saved;
     uint8_t fpstate[512 + 15]; // user RSP is 8 mod 16; align the FXSAVE image separately
 };
@@ -434,6 +469,8 @@ bool TCB::deliver_signal(int forced, uintptr_t address, int code) {
     StrongRef<TCB> hold{self}; // termination may concurrently release the process-list pin
     PCB::SignalAction action;
     uint32_t sender = 0;
+    bool directed = false;
+    int asynchronous_code = 0;
     int sig = forced;
     {
         LockGuard g{process->signal_lock};
@@ -444,18 +481,23 @@ bool TCB::deliver_signal(int forced, uintptr_t address, int code) {
             process->signal_sender[14] = 0;
         }
         if (!sig) {
-            uint64_t ready = process->pending & ~blocked_signals;
+            uint64_t ready = (process->pending | thread_pending) & ~blocked_signals;
             while (ready) {
                 sig = __builtin_ctzll(ready) + 1;
-                process->pending &= ~(1ull << (sig-1));
-                if (process->actions[sig].handler != 1) break;
+                uint64_t bit = uint64_t{1} << (sig - 1);
+                directed = thread_pending & bit;
+                if (directed) thread_pending &= ~bit;
+                else process->pending &= ~bit;
+                if (!process->ignores_signal(sig)) break;
                 ready &= ~(1ull << (sig-1));
                 sig = 0;
             }
         }
         if (!sig) return true;
         action = process->actions[sig];
-        sender = process->signal_sender[sig];
+        sender = directed ? thread_sender[sig] : process->signal_sender[sig];
+        asynchronous_code = directed ? thread_code[sig] : sender == 0 ? 128 : 0;
+        if (action.flags & Syscall::SA_RESETHAND) process->actions[sig] = {};
     }
     if (action.handler <= 1 || (forced && (blocked_signals & (1ull<<(sig-1))))) {
         process->terminate(sig);
@@ -472,12 +514,29 @@ bool TCB::deliver_signal(int forced, uintptr_t address, int code) {
     frame.restorer = action.restorer;
     frame.previous = signal_frame;
     frame.saved = context;
-    frame.uc.mask = blocked_signals;
+    frame.restart = futex_restart;
+    if (!forced && syscall_restartable && int64_t(context.rax) == Syscall::EINTR &&
+        (action.flags & Syscall::SA_RESTART)) {
+        if (syscall_number == Syscall::FUTEX && syscall_deadline != UINT64_MAX) {
+            frame.restart = {syscall_deadline, context.rip, context.rdi, context.rsi,
+                             context.rdx, context.r10, context.r9, true};
+        }
+        frame.saved.rax = syscall_number;
+        frame.saved.rip -= 2;
+    }
+    {
+        LockGuard g{process->signal_lock};
+        frame.uc.mask = blocked_signals;
+    }
     frame.uc.fpregs = (sp + offsetof(SignalFrame, fpstate) + 15) & ~15ull;
     memcpy(reinterpret_cast<uint8_t*>(&frame) + frame.uc.fpregs - sp, context.fpu, sizeof(context.fpu));
-    export_regs(frame.uc, context);
+    export_regs(frame.uc, frame.saved);
+    if (forced) {
+        frame.uc.regs[20] = sig == 4 ? 6 : sig == 8 ? 0 : sig == 11 && code == 128 ? 13 : 14;
+        if (sig == 7 || sig == 11) frame.uc.regs[22] = address;
+    }
     auto *info = reinterpret_cast<int32_t*>(frame.info);
-    info[0] = sig; info[2] = forced ? code : sender == 0 ? 128 : 0;
+    info[0] = sig; info[2] = forced ? code : asynchronous_code;
     if (forced) memcpy(frame.info + 16, &address, sizeof(address));
     else info[4] = sender;
     if (VMM::copy_user_((void*)sp, &frame, sizeof(frame))) {
@@ -485,7 +544,11 @@ bool TCB::deliver_signal(int forced, uintptr_t address, int code) {
         return false;
     }
     signal_frame = sp;
-    blocked_signals |= (action.mask | (1ull<<(sig-1))) & PCB::SIGNALS;
+    {
+        LockGuard g{process->signal_lock};
+        blocked_signals |= (action.mask | ((action.flags & Syscall::SA_NODEFER) ? 0 : (1ull << (sig - 1)))) & PCB::SIGNALS;
+    }
+    syscall_restartable = false;
     context.rsp = sp;
     context.rip = action.handler;
     context.rdi = sig;
@@ -502,12 +565,13 @@ bool TCB::restore_signal() {
     if (frame.uc.regs[15] >= VMM::VA_END || frame.uc.regs[16] >= VMM::VA_END ||
         frame.saved.fs_base >= VMM::VA_END || frame.saved.gs_base >= VMM::VA_END) return false;
     context = frame.saved;
+    futex_restart = frame.restart;
     import_regs(context, frame.uc);
     if (frame.uc.fpregs) {
         if (!signal_range(frame.uc.fpregs, sizeof(context.fpu)) ||
             VMM::copy_user_(context.fpu, (void*)frame.uc.fpregs, sizeof(context.fpu))) return false;
     }
-    blocked_signals = frame.uc.mask & PCB::SIGNALS;
+    { LockGuard g{process->signal_lock}; blocked_signals = frame.uc.mask & PCB::SIGNALS; }
     signal_frame = frame.previous;
     // fxrstor rejects reserved MXCSR bits.
     *reinterpret_cast<uint32_t*>(context.fpu + 24) &= 0x0000ffbf;
@@ -532,6 +596,7 @@ bool TCB::restore_signal() {
         bounce_to_yield_();
     }
 
+    syscall_restartable = false;
     wrfsbase(context.fs_base);
     Msr::KernelGSBase().write(context.gs_base);
 

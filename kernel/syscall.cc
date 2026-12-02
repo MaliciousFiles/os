@@ -12,6 +12,7 @@
  */
 
 #include "syscall.h"
+#include "process_info.h"
 
 #include "async/async.h"
 #include "structures/ccb.h"
@@ -204,12 +205,6 @@ struct FutexKey {
   bool operator==(const FutexKey &) const = default;
 };
 
-SpinLock futex_lock;
-struct FutexWait;
-FutexWait *futex_waiters = nullptr;
-
-// Private mappings are keyed by address space + VA even without MAP_PRIVATE.
-// Shared mappings use the physical word, so aliases and fork agree.
 FutexKey futex_key(TCB *t, uintptr_t addr, bool priv) {
   auto as = t->process->as;
   auto *area = VMM::find_vma(as->memory_areas, addr >> LOG_FRAME_SIZE);
@@ -218,45 +213,30 @@ FutexKey futex_key(TCB *t, uintptr_t addr, bool priv) {
   return {as->cr3_phys(), addr};
 }
 
-// The syscall frame owns its waiter; no persistent per-address allocation.
-struct FutexWait {
-  FutexKey key;
-  const uint32_t *word; // pinned by mapping until check + registration finish
+struct FutexWait : impl::SignalWait {
+  const uint32_t *word;
   uint32_t expected;
   BlockingLock::Proof &mapping;
-  impl::coroutine waiting;
-  FutexWait *next = nullptr;
-  int64_t result = Syscall::EAGAIN;
 
-  bool await_ready() { return false; }
+  FutexWait(FutexKey key, const uint32_t *word, uint32_t expected,
+            BlockingLock::Proof &mapping, uint64_t deadline, uint32_t bits)
+      : SignalWait({impl::WaitKey::Futex, key.space, key.address}, deadline, bits),
+        word(word), expected(expected), mapping(mapping) {}
+
   bool await_suspend(std::coroutine_handle<> handle) {
-    LockGuard g{futex_lock};
-    // Compare again here, atomically with respect to WAKE and queue insertion.
-    if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) return false;
-    waiting = impl::make_coroutine(handle);
-    next = futex_waiters;
-    futex_waiters = this;
-    result = 0;
-    mapping.unlock();
-    return true;
+    LockGuard g{lock};
+    if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) {
+      result = Syscall::EAGAIN;
+      return false;
+    }
+    bool suspended = arm(handle);
+    if (suspended) mapping.unlock();
+    return suspended;
   }
-  int64_t await_resume() { return result; }
 };
 
-uint32_t futex_wake(FutexKey key, uint32_t count) {
-  LockGuard g{futex_lock};
-  uint32_t woke = 0;
-  for (auto **link = &futex_waiters; *link && woke < count;) {
-    auto *waiter = *link;
-    if (waiter->key == key) {
-      *link = waiter->next;
-      auto handle = waiter->waiting;
-      // The waiter may be destroyed as soon as it is published: no more access.
-      woke += !handle.current_thread->zombie; // a dead process's waiter is only resumed to free it
-      impl::ready_queue.add(handle);
-    } else link = &waiter->next;
-  }
-  return woke;
+uint32_t futex_wake(FutexKey key, uint32_t count, uint32_t bits = UINT32_MAX) {
+  return impl::SignalWait::wake({impl::WaitKey::Futex, key.space, key.address}, count, bits);
 }
 
 sync<int64_t> spawn_thread(TCB *t, uint64_t flags, uint64_t child_rsp, uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
@@ -274,6 +254,7 @@ sync<int64_t> spawn_thread(TCB *t, uint64_t flags, uint64_t child_rsp, uint64_t 
   child->self = WeakRef{child};
   child->anchor = child;
   child->blocked_signals = t->blocked_signals;
+  child->no_new_privs = t->no_new_privs;
   child->context.rax = 0;
   child->context.rsp = child_rsp;
   if (flags & Syscall::CLONE_SETTLS) child->context.fs_base = tls;
@@ -282,8 +263,16 @@ sync<int64_t> spawn_thread(TCB *t, uint64_t flags, uint64_t child_rsp, uint64_t 
     child->anchor = nullptr;
     co_return Syscall::EFAULT;
   }
-  t->process->tail->next_process = child.operator->();
-  t->process->tail = child.operator->();
+  {
+    LockGuard g{t->process->signal_lock};
+    if (t->process->finished || t->zombie) {
+      child->anchor = nullptr;
+      co_return Syscall::ESRCH;
+    }
+    memcpy(child->name, t->name, sizeof(child->name));
+    t->process->tail->next_process = child.operator->();
+    t->process->tail = child.operator->();
+  }
   alive.data() += 1;
   alive.unlock();
   impl::thread_queue.add(child);
@@ -292,7 +281,29 @@ sync<int64_t> spawn_thread(TCB *t, uint64_t flags, uint64_t child_rsp, uint64_t 
 
 sync<uint64_t> dispatch(TCB *t) {
   UserContext &c = t->context;
+  const auto &retry = t->futex_restart;
+  bool retry_futex = retry.active && c.rax == Syscall::FUTEX && c.rip == retry.instruction &&
+                     c.rdi == retry.address && c.rsi == retry.operation && c.rdx == retry.value &&
+                     c.r10 == retry.timeout && c.r9 == retry.bits;
+  uint64_t retry_deadline = retry.deadline;
+  if (c.rax != Syscall::RT_SIGRETURN) {
+    t->futex_restart.active = false;
+    t->syscall_deadline = UINT64_MAX;
+    t->syscall_number = c.rax;
+    t->syscall_restartable = c.rax == Syscall::READ || c.rax == Syscall::WRITE ||
+                             c.rax == Syscall::FUTEX;
+  }
   switch (c.rax) {
+  case Syscall::UNAME:
+  case Syscall::SYSINFO:
+  case Syscall::GETUID:
+  case Syscall::GETEUID:
+  case Syscall::GETGID:
+  case Syscall::GETEGID:
+  case Syscall::PRCTL:
+  case Syscall::SCHED_GETAFFINITY:
+  case Syscall::PRLIMIT64:
+    co_return co_await process_info(t);
   case Syscall::READ: {
     // read(fd, buf, len): stdin only, one character from the console (COM2),
     // raw: no echo, no line editing.
@@ -337,16 +348,57 @@ sync<uint64_t> dispatch(TCB *t) {
     co_await yield();
     co_return 0;
   }
-  case Syscall::NANOSLEEP: {
+  case Syscall::CLOCK_GETTIME:
+  case Syscall::CLOCK_GETRES: {
+    if (c.rdi != Syscall::CLOCK_REALTIME && c.rdi != Syscall::CLOCK_MONOTONIC &&
+        c.rdi != Syscall::CLOCK_BOOTTIME) co_return Syscall::EINVAL;
+    struct { int64_t sec, nsec; } time{};
+    if (c.rax == Syscall::CLOCK_GETRES) {
+      time.nsec = std::max<uint64_t>(1, (1000000000 + Sys::tsc_hz - 1) / Sys::tsc_hz);
+      if (!c.rsi) co_return 0;
+    } else {
+      uint64_t elapsed = rdtsc() - Sys::start_tsc;
+      time.sec = elapsed / Sys::tsc_hz;
+      time.nsec = (elapsed % Sys::tsc_hz) * 1000000000 / Sys::tsc_hz;
+      if (c.rdi == Syscall::CLOCK_REALTIME) time.sec += Sys::boot_unix_time;
+    }
+    co_return write_user((void*)c.rsi, &time, sizeof(time)) ? 0 : Syscall::EFAULT;
+  }
+  case Syscall::NANOSLEEP:
+  case Syscall::CLOCK_NANOSLEEP: {
+    bool clock_sleep = c.rax == Syscall::CLOCK_NANOSLEEP;
+    uint64_t clock = clock_sleep ? c.rdi : Syscall::CLOCK_MONOTONIC;
+    uint64_t flags = clock_sleep ? c.rsi : 0;
+    uint64_t request = clock_sleep ? c.rdx : c.rdi;
+    uint64_t remaining = clock_sleep ? c.r10 : c.rsi;
+    if ((clock != Syscall::CLOCK_REALTIME && clock != Syscall::CLOCK_MONOTONIC &&
+         clock != Syscall::CLOCK_BOOTTIME) || (flags & ~uint64_t{1})) co_return Syscall::EINVAL;
     struct Timespec { int64_t sec, nsec; } req;
-    if (!read_user(&req, (void*)c.rdi, sizeof(req))) co_return Syscall::EFAULT;
+    if (!read_user(&req, (void*)request, sizeof(req))) co_return Syscall::EFAULT;
     if (req.sec < 0 || req.nsec < 0 || req.nsec >= 1000000000) co_return Syscall::EINVAL;
-    uint64_t ticks;
-    if (__builtin_mul_overflow(uint64_t(req.sec), Sys::tsc_hz, &ticks)) co_return Syscall::EINVAL;
-    uint64_t fraction = (uint64_t(req.nsec)*Sys::tsc_hz + 999999999)/1000000000;
-    uint64_t deadline;
-    if (__builtin_add_overflow(ticks, fraction, &ticks) || __builtin_add_overflow(rdtsc(), ticks, &deadline)) co_return Syscall::EINVAL;
-    co_await impl::sleep_until(deadline);
+    __uint128_t ticks = __uint128_t(req.sec) * Sys::tsc_hz +
+        uint64_t(req.nsec) * (Sys::tsc_hz / 1000000000) +
+        (uint64_t(req.nsec) * (Sys::tsc_hz % 1000000000) + 999999999) / 1000000000;
+    if (flags) {
+      if (clock == Syscall::CLOCK_REALTIME) {
+        __uint128_t boot = __uint128_t(Sys::boot_unix_time) * Sys::tsc_hz;
+        ticks = ticks > boot ? ticks - boot : 0;
+      }
+      ticks += Sys::start_tsc;
+    } else ticks += rdtsc();
+    uint64_t deadline = ticks >= UINT64_MAX ? UINT64_MAX - 1 : uint64_t(ticks);
+    if (deadline <= rdtsc()) co_return 0;
+    int64_t result = co_await impl::sleep_until(deadline);
+    if (result == Syscall::EINTR) {
+      if (remaining && !flags) {
+        uint64_t now = rdtsc(), left = deadline > now ? deadline - now : 0;
+        Timespec rem{int64_t(left / Sys::tsc_hz),
+                     int64_t(((left % Sys::tsc_hz) * 1000000000 + Sys::tsc_hz - 1) / Sys::tsc_hz)};
+        if (rem.nsec == 1000000000) { ++rem.sec; rem.nsec = 0; }
+        if (!write_user((void*)remaining, &rem, sizeof(rem))) co_return Syscall::EFAULT;
+      }
+      co_return result;
+    }
     co_return 0;
   }
   case Syscall::ALARM: {
@@ -359,16 +411,16 @@ sync<uint64_t> dispatch(TCB *t) {
   case Syscall::KILL: {
     int64_t pid = int32_t(c.rdi);
     uint32_t sig = c.rsi;
-    if (pid <= 0 || (sig && (sig >= 16 || !(impl::PCB::SIGNALS & (1ull<<(sig-1)))))) co_return Syscall::EINVAL;
+    if (pid <= 0 || sig > 64) co_return Syscall::EINVAL;
     co_return impl::PCB::send_signal(pid, sig, t->process->pid);
   }
   case Syscall::RT_SIGACTION: {
     uint32_t sig = c.rdi;
-    if (!sig || sig >= 16 || !(impl::PCB::SIGNALS & (1ull<<(sig-1))) || c.r10 != 8) co_return Syscall::EINVAL;
+    if (!sig || sig > 64 || (c.rsi && (sig == 9 || sig == 19)) || c.r10 != 8) co_return Syscall::EINVAL;
     impl::PCB::SignalAction action, old;
     if (c.rsi) {
       if (!read_user(&action, (void*)c.rsi, sizeof(action))) co_return Syscall::EFAULT;
-      if (action.flags & ~(4ull|0x04000000ull|0x10000000ull)) co_return Syscall::EINVAL;
+      if (action.flags & ~(Syscall::SA_SIGINFO | Syscall::SA_RESTORER | Syscall::SA_RESTART | Syscall::SA_NODEFER | Syscall::SA_RESETHAND)) co_return Syscall::EINVAL;
       action.mask &= impl::PCB::SIGNALS;
     }
     {
@@ -382,6 +434,49 @@ sync<uint64_t> dispatch(TCB *t) {
     if (c.rdx && !write_user((void*)c.rdx, &old, sizeof(old))) co_return Syscall::EFAULT;
     co_return 0;
   }
+  case Syscall::RT_SIGPROCMASK: {
+    if (c.r10 != 8) co_return Syscall::EINVAL;
+    uint64_t set = 0, old;
+    if (c.rsi && !read_user(&set, (void*)c.rsi, sizeof(set))) co_return Syscall::EFAULT;
+    {
+      LockGuard g{t->process->signal_lock};
+      old = t->blocked_signals;
+      if (c.rsi) {
+        switch (c.rdi) {
+        case Syscall::SIG_BLOCK: t->blocked_signals |= set; break;
+        case Syscall::SIG_UNBLOCK: t->blocked_signals &= ~set; break;
+        case Syscall::SIG_SETMASK: t->blocked_signals = set; break;
+        default: co_return Syscall::EINVAL;
+        }
+        t->blocked_signals &= impl::PCB::SIGNALS;
+      }
+    }
+    if (c.rdx && !write_user((void*)c.rdx, &old, sizeof(old))) co_return Syscall::EFAULT;
+    co_return 0;
+  }
+  case Syscall::TKILL:
+  case Syscall::TGKILL: {
+    int32_t tid = c.rax == Syscall::TKILL ? c.rdi : c.rsi;
+    int32_t pid = c.rdi;
+    uint32_t sig = c.rax == Syscall::TKILL ? c.rsi : c.rdx;
+    if (tid <= 0 || (c.rax == Syscall::TGKILL && pid <= 0) || sig > 64) co_return Syscall::EINVAL;
+    auto target = impl::PCB::find_thread(tid);
+    if (target == nullptr || (c.rax == Syscall::TGKILL && target->process->pid != uint32_t(pid))) co_return Syscall::ESRCH;
+    {
+      LockGuard g{target->process->signal_lock};
+      if (target->zombie) co_return Syscall::ESRCH;
+      if (sig && (sig == 9 || !target->process->ignores_signal(sig))) {
+        uint64_t bit = uint64_t{1} << (sig - 1);
+        if (!(target->thread_pending & bit)) {
+          target->thread_sender[sig] = t->process->pid;
+          target->thread_code[sig] = -6;
+        }
+        target->thread_pending |= bit;
+      }
+    }
+    impl::SignalWait::notify(target->process.operator->());
+    co_return 0;
+  }
   case Syscall::RT_SIGRETURN:
     if (!t->restore_signal()) { t->process->terminate(11); co_return 0; }
     co_return t->context.rax;
@@ -389,14 +484,38 @@ sync<uint64_t> dispatch(TCB *t) {
     uintptr_t addr = c.rdi;
     uint32_t op = c.rsi;
     bool priv = op & Syscall::FUTEX_PRIVATE_FLAG;
-    op &= ~Syscall::FUTEX_PRIVATE_FLAG;
-    if (op != Syscall::FUTEX_WAIT && op != Syscall::FUTEX_WAKE) co_return Syscall::EINVAL;
-    if (op == Syscall::FUTEX_WAIT && c.r10 != 0) co_return Syscall::EINVAL;
+    bool realtime = op & Syscall::FUTEX_CLOCK_REALTIME;
+    op &= ~(Syscall::FUTEX_PRIVATE_FLAG | Syscall::FUTEX_CLOCK_REALTIME);
+    bool waiting = op == Syscall::FUTEX_WAIT || op == Syscall::FUTEX_WAIT_BITSET;
+    if (!waiting && op != Syscall::FUTEX_WAKE && op != Syscall::FUTEX_WAKE_BITSET) co_return Syscall::ENOSYS;
+    if (realtime && op != Syscall::FUTEX_WAIT_BITSET) co_return Syscall::ENOSYS;
+    uint32_t bits = (op == Syscall::FUTEX_WAIT_BITSET || op == Syscall::FUTEX_WAKE_BITSET) ? uint32_t(c.r9) : UINT32_MAX;
+    if (!bits) co_return Syscall::EINVAL;
+    uint64_t deadline = UINT64_MAX;
+    if (retry_futex) deadline = retry_deadline;
+    else if (waiting && c.r10) {
+      struct { int64_t sec, nsec; } timeout;
+      if (!read_user(&timeout, (void*)c.r10, sizeof(timeout))) co_return Syscall::EFAULT;
+      if (timeout.sec < 0 || timeout.nsec < 0 || timeout.nsec >= 1000000000) co_return Syscall::EINVAL;
+      __uint128_t ticks = __uint128_t(timeout.sec) * Sys::tsc_hz +
+          (uint64_t(timeout.nsec) * (Sys::tsc_hz / 1000000000) +
+           (uint64_t(timeout.nsec) * (Sys::tsc_hz % 1000000000) + 999999999) / 1000000000);
+      if (op == Syscall::FUTEX_WAIT) ticks += rdtsc();
+      else {
+        if (realtime) {
+          __uint128_t boot = __uint128_t(Sys::boot_unix_time) * Sys::tsc_hz;
+          ticks = ticks > boot ? ticks - boot : 0;
+        }
+        ticks += Sys::start_tsc;
+      }
+      deadline = ticks >= UINT64_MAX ? UINT64_MAX - 1 : uint64_t(ticks);
+    }
+    t->syscall_deadline = deadline;
     if (addr % sizeof(uint32_t)) co_return Syscall::EINVAL;
     if (!user_range(addr, sizeof(uint32_t))) co_return Syscall::EFAULT;
-    if (op == Syscall::FUTEX_WAKE && int32_t(c.rdx) < 0) co_return Syscall::EINVAL;
-    if (priv && op == Syscall::FUTEX_WAKE)
-      co_return futex_wake({t->process->as->cr3_phys(), addr}, uint32_t(c.rdx));
+    if (!waiting && int32_t(c.rdx) < 0) co_return Syscall::EINVAL;
+    if (priv && !waiting)
+      co_return futex_wake({t->process->as->cr3_phys(), addr}, uint32_t(c.rdx), bits);
 
     for (;;) {
       auto mapping = co_await t->process->as->vma_list_lock;
@@ -410,8 +529,8 @@ sync<uint64_t> dispatch(TCB *t) {
         continue;
       }
       auto key = futex_key(t, addr, priv);
-      if (op == Syscall::FUTEX_WAKE) co_return futex_wake(key, uint32_t(c.rdx));
-      FutexWait waiter{key, VA{PA{physical}}, uint32_t(c.rdx), mapping, {}};
+      if (!waiting) co_return futex_wake(key, uint32_t(c.rdx), bits);
+      FutexWait waiter{key, VA{PA{physical}}, uint32_t(c.rdx), mapping, deadline, bits};
       co_return co_await waiter;
     }
   }
@@ -433,6 +552,7 @@ sync<uint64_t> dispatch(TCB *t) {
       t->zombie = true;
       proof.data() = 0;
 
+      impl::SignalWait::notify(t->process.operator->());
       t->process->finish(c.rdi);
       co_return 0;
     }
@@ -453,7 +573,7 @@ sync<uint64_t> dispatch(TCB *t) {
     auto *addr = (char*)c.rdi;
     uint64_t length = c.rsi;
     uint64_t prot = c.rdx;
-    uint64_t flags = c.r10;
+    uint64_t flags = c.r10 & ~uint64_t(VMM::MAP_KERNEL_STACK);
     uint64_t fd = c.r8;
     uint64_t offset = c.r9;
 
@@ -755,27 +875,34 @@ sync<void> TCB::clear_tid() {
 }
 
 void TCB::interrupt_wait() {
-  Interruptible *w;
-  {
-    LockGuard g{wait_lock};
-    w = std::exchange(blocked_on, nullptr);
-  }
-  if (w) {
-    w->interrupt(w);
+  LockGuard g{SignalWait::lock};
+  for (auto **p = &SignalWait::head; *p;) {
+    if ((*p)->waiting.current_thread == this) SignalWait::complete(p, Syscall::EINTR);
+    else p = &(*p)->next;
   }
 }
 
 bool TCB::signal_pending() {
   LockGuard g{process->signal_lock};
+  if (process->alarm_deadline && rdtsc() >= process->alarm_deadline) {
+    process->alarm_deadline = 0;
+    process->pending |= 1ull << 13;
+    process->signal_sender[14] = 0;
+  }
   uint64_t ready = (process->pending | thread_pending) & ~blocked_signals;
-  for (int sig = 1; sig <= 64 && ready; ++sig) {
-    uint64_t mask = uint64_t{1} << (sig - 1);
-    if (ready & mask) {
-      if (process->actions[sig].handler != 1) {
-        return true;
+  while (ready) {
+    int sig = __builtin_ctzll(ready) + 1;
+    if (!process->ignores_signal(sig)) {
+      uint64_t bit = uint64_t{1} << (sig - 1);
+      if (!(thread_pending & bit) && (process->pending & bit)) {
+        process->pending &= ~bit;
+        thread_pending |= bit;
+        thread_sender[sig] = process->signal_sender[sig];
+        thread_code[sig] = thread_sender[sig] == 0 ? 128 : 0;
       }
-      ready &= ~mask;
+      return true;
     }
+    ready &= ~(uint64_t{1} << (sig - 1));
   }
   return false;
 }
