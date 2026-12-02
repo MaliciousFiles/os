@@ -94,6 +94,7 @@ constexpr int MAP_SHARED = 0x01;
 constexpr int MAP_PRIVATE = 0x02;
 constexpr int MAP_FIXED = 0x10;
 constexpr int MAP_ANONYMOUS = 0x20;
+constexpr int MAP_KERNEL_STACK = 0x40000000;
 
 const static VA VA_START = VA{VPN{1}};
 constexpr uint64_t VA_END = uint64_t(1) << 47; // not a canonical VA

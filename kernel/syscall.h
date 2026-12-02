@@ -134,6 +134,7 @@ constexpr uint64_t CLONE_PARENT_SETTID = 0x100000;
 constexpr uint64_t CLONE_CHILD_CLEARTID = 0x200000;
 
 // error results
+constexpr int64_t E2BIG = -7;
 constexpr int64_t ENOENT = -2;
 constexpr int64_t ESRCH = -3;
 constexpr int64_t EBADF = -9;
@@ -155,11 +156,6 @@ constexpr int64_t ENAMETOOLONG = -36;
 constexpr int64_t ENOSYS = -38;
 constexpr int64_t ELOOP = -40;
 constexpr int64_t EOVERFLOW = -75;
-
-// kernel internal, never reaches user mode
-// a blocking syscall a signal interrupted returns it
-// deliver_signal turns it into a restart or EINTR
-constexpr int64_t ERESTARTSYS = -512;
 
 constexpr uint64_t RUSAGE_STRUCT_SIZE = 152;
 

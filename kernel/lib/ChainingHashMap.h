@@ -55,6 +55,13 @@ void rehash()
 }
 
 public:
+    uint64_t size() const { return items; }
+
+    template<typename F> void each(F visit) const {
+        for (uint64_t i = 0; i < buckets; ++i)
+            for (auto *p = table[i]; p; p = p->next) visit(p->item);
+    }
+
     explicit ChainingHashMap(uint64_t default_size)
     {
         buckets = default_size;

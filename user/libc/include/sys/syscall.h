@@ -37,6 +37,7 @@
 #define SYS_kill 62
 #define SYS_getcwd 79
 #define SYS_chdir 80
+#define SYS_gettimeofday 96
 #define SYS_exit_group 231 // ends the process, every thread
 #define SYS_getppid 110
 #define SYS_rt_sigpending 127
@@ -54,3 +55,15 @@
 #define SYS_pipe2 293
 #define SYS_execveat 322
 #define SYS_clone3 435
+
+#define SYS_uname 63
+#define SYS_sysinfo 99
+#define SYS_getuid 102
+#define SYS_getgid 104
+#define SYS_geteuid 107
+#define SYS_getegid 108
+#define SYS_prctl 157
+#define SYS_sched_getaffinity 204
+#define SYS_clock_getres 229
+#define SYS_clock_nanosleep 230
+#define SYS_prlimit64 302

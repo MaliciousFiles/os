@@ -113,6 +113,7 @@ public:
 
   // How many frames are allocated right now (e.g. to look for leaks)
   uint64_t allocated();
+  void statistics(uint64_t &total, uint64_t &available);
 };
 
 extern PhysMem physMem;

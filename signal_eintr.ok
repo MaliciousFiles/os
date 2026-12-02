@@ -1,0 +1,6 @@
+futex sleep pipe EINTR ok
+blocked ignored signals ok
+multiple pipe readers ok
+SA_RESTART ok
+futex timeout bitsets races ok
+alarm EINTR ok

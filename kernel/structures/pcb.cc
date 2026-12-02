@@ -33,42 +33,35 @@ bool current_thread_dead() {
     auto *t = CCB::current()->current_thread;
     return t && t->zombie;
 }
-namespace {
-SpinLock sleep_lock;
-struct Sleeper {
-    uint64_t deadline;
-    coroutine waiter;
-    Sleeper *next = nullptr;
-    static Sleeper *sleepers;
-    bool await_ready() { return rdtsc() >= deadline; }
-    void await_suspend(std::coroutine_handle<> h) {
-        LockGuard g{sleep_lock};
-        waiter = make_coroutine(h);
-        auto **p = &sleepers;
-        while (*p && (*p)->deadline <= deadline) p = &(*p)->next;
-        next = *p;
-        *p = this;
-    }
-    void await_resume() {}
-};
-Sleeper *Sleeper::sleepers = nullptr;
-}
-sync<void> sleep_until(uint64_t deadline) { co_await Sleeper{deadline, {}}; }
-void poll_sleepers() {
-    LockGuard g{sleep_lock};
-    uint64_t now = rdtsc();
-    while (Sleeper::sleepers && Sleeper::sleepers->deadline <= now) {
-        auto *s = Sleeper::sleepers;
-        Sleeper::sleepers = s->next;
-        auto waiter = s->waiter;
-        ready_queue.add(waiter);
-    }
-}
 
 ChainingHashMap<WeakRef<PCB>> PCB::process_table{1024};
 uint64_t PCB::current_pid = 1;
 bool PCB::has_rolled_over = false;
 SpinLock PCB::pid_lock{};
+
+StrongRef<PCB> PCB::find_process(uint64_t pid) {
+    LockGuard g{pid_lock};
+    auto p = process_table.get(pid);
+    return p.has_value() ? StrongRef<PCB>{*p} : StrongRef<PCB>{};
+}
+
+StrongRef<TCB> PCB::find_thread(uint64_t tid) {
+    LockGuard g{pid_lock};
+    StrongRef<TCB> found;
+    process_table.each([&](const WeakRef<PCB> &weak) {
+        StrongRef<PCB> p{weak};
+        if (p == nullptr || found != nullptr) return;
+        LockGuard guard{p->signal_lock};
+        for (auto *t = p->leader; t; t = t->next_process)
+            if (t->tid == tid && !t->zombie) { found = StrongRef<TCB>{t->self}; break; }
+    });
+    return found;
+}
+
+uint64_t PCB::process_count() {
+    LockGuard g{pid_lock};
+    return process_table.size();
+}
 
 void drop_to_kernel_cr3() {
   CCB *ccb = CCB::current();
@@ -137,12 +130,17 @@ static async<void> free_mm(StrongRef<PCB> p) {
   co_await DrainDeadMm{p->as->cr3_phys()};
   co_await VMM::destroy(p->as);
 
-  for (TCB *raw = p->leader; raw;) {
+  TCB *first;
+  {
+    LockGuard g{p->signal_lock};
+    first = p->leader;
+    p->leader = p->tail = nullptr;
+  }
+  for (TCB *raw = first; raw;) {
     StrongRef<TCB> hold{raw->self};
     raw = raw->next_process;
     hold->anchor = nullptr;
   }
-  p->leader = p->tail = nullptr;
 }
 
 uint64_t PCB::provision_pid()
@@ -187,6 +185,14 @@ sync<StrongRef<PCB>> PCB::fork(const UserContext &ctx) {
         for (int i = 0; i < PCB::NSIG; ++i) child->actions[i] = actions[i];
     }
     child->fd_table.copy_from(fd_table);
+    {
+        LockGuard g{limit_lock};
+        child->stack_soft = stack_soft;
+        child->stack_hard = stack_hard;
+        child->main_stack_base = main_stack_base;
+        child->main_stack_top = main_stack_top;
+        child->dumpable = dumpable;
+    }
     { LockGuard g{pid_lock}; process_table.put(child->pid, WeakRef{child}); }
 
     co_await VMM::copy_address_space(as, child->as);
@@ -204,7 +210,14 @@ sync<StrongRef<PCB>> PCB::fork(const UserContext &ctx) {
     thread->blocked_signals = caller->blocked_signals;
     thread->signal_frame = caller->signal_frame;
     thread->altstack = caller->altstack; // fork keeps it, a new thread (clone) does not
-    child->leader = child->tail = thread.operator->();
+    thread->no_new_privs = caller->no_new_privs;
+    memcpy(thread->name, caller->name, sizeof(thread->name));
+    thread->stack_base = caller->stack_base;
+    thread->stack_size = caller->stack_size;
+    {
+        LockGuard g{child->signal_lock};
+        child->leader = child->tail = thread.operator->();
+    }
 
     auto alive = co_await child->alive_threads;
     alive.data() = 1;
@@ -219,6 +232,16 @@ void free_strings(char **v) {
 }
 
 sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, char **argv, char **envp) {
+    uint64_t needed = 5 * sizeof(uint64_t) + 15;
+    for (auto **list : {argv, envp})
+        for (auto **s = list; *s; ++s) needed += strlen(*s) + 1 + sizeof(uint64_t);
+    uint64_t allowed;
+    { LockGuard g{limit_lock}; allowed = stack_soft; }
+    if (needed > allowed) {
+        free_strings(argv);
+        free_strings(envp);
+        co_return Syscall::E2BIG;
+    }
     for (TCB *s = leader; s; s = s->next_process) {
         if (s == t || s->zombie) continue;
         co_await s->clear_tid();
@@ -226,19 +249,22 @@ sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, char **argv, char **envp)
         s->exit_code.set(0);
     }
 
-    // no other core may still be running the old address space
+    SignalWait::notify(this);
     co_await DrainDeadMm{as->cr3_phys()};
 
-    for (TCB *s = leader; s;) {
-        TCB *next = s->next_process;
-        if (s != t) {
-            StrongRef<TCB> hold{s->self};
-            s->anchor = nullptr;
+    {
+        LockGuard g{signal_lock};
+        for (TCB *s = leader; s;) {
+            TCB *next = s->next_process;
+            if (s != t) {
+                StrongRef<TCB> hold{s->self};
+                s->anchor = nullptr;
+            }
+            s = next;
         }
-        s = next;
+        leader = tail = t;
+        t->next_process = nullptr;
     }
-    leader = tail = t;
-    t->next_process = nullptr;
     t->clear_tid_addr = 0;
     t->signal_frame = 0;
     t->altstack = {};
@@ -254,6 +280,7 @@ sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, char **argv, char **envp)
 
     CCB::current()->current_thread = t;
     co_await VMM::reset(as);
+    { LockGuard g{limit_lock}; main_stack_base = main_stack_top = 0; }
     {
         auto mapping = co_await as->vma_list_lock;
         as->memory_areas = AddressSpace::initial_areas();
@@ -322,8 +349,11 @@ sync<StrongRef<TCB>> PCB::create_thread(uint64_t stack_size)
     if (!co_await t->setup_stack(stack_size)) co_return StrongRef<TCB>{};
     t->anchor = t;
 
-    if (leader == nullptr) leader = tail = t.operator->();
-    else { tail->next_process = t.operator->(); tail = t.operator->(); }
+    {
+        LockGuard g{signal_lock};
+        if (leader == nullptr) leader = tail = t.operator->();
+        else { tail->next_process = t.operator->(); tail = t.operator->(); }
+    }
 
     alive.data() += 1;
 
@@ -379,26 +409,15 @@ int64_t PCB::send_signal(int64_t pid, uint32_t sig, uint32_t sender) {
         target = *p;
     }
     if (target == nullptr) return Syscall::ESRCH;
-
-    // a thread that can take the signal, woken if it's blocked in a syscall
-    StrongRef<TCB> wake;
     {
-        // signal_lock while walking the thread list, as terminate does
         LockGuard g{target->signal_lock};
         if (target->finished) return Syscall::ESRCH;
         if (!sig || target->ignores(sig)) return 0;
         // queue the signal
         queue_signal(target->pending, target->signal_source, target->signal_rt_queue, sig, {sender, SI_USER});
-        // find a thread that can take the signal
-        for (TCB *t = target->leader; t; t = t->next_process) {
-            if (!t->zombie && !(t->blocked_signals & sig_bit(sig))) {
-                wake = StrongRef<TCB>{t->self};
-                break;
-            }
-        }
     }
-    // wake the thread if found
-    if (wake != nullptr) wake->interrupt_wait();
+    // ends the blocking syscall of one thread that doesn't block it (signal_pending claims it)
+    SignalWait::notify(target.operator->());
     return 0;
 }
 
@@ -434,8 +453,9 @@ int64_t PCB::send_thread_signal(int64_t tgid, int64_t tid, uint32_t sig, uint32_
         if (!sig || target->ignores(sig)) return 0;
         queue_signal(thread->thread_pending, thread->thread_source, thread->thread_rt_queue, sig, {sender, SI_TKILL});
     }
-    // delivered when it next returns to user mode; this ends a blocking syscall first
-    thread->interrupt_wait();
+    // delivered when it next returns to user mode; this ends a blocking syscall
+    // first, unless the thread blocks the signal
+    SignalWait::notify(target.operator->());
     return 0;
 }
 
@@ -474,6 +494,7 @@ void PCB::terminate(uint32_t sig) {
         death_signal = sig;
         for (TCB *t = leader; t; t = t->next_process) t->zombie = true;
     }
+    SignalWait::notify(this);
     finish(0);
 }
 
@@ -499,6 +520,7 @@ struct SignalFrame {
     SignalContext uc;
     alignas(8) uint8_t info[128];
     uint64_t previous;
+    TCB::FutexRestart restart;
     UserContext saved;
     uint8_t fpstate[512 + 15]; // user RSP is 8 mod 16; align the FXSAVE image separately
 };
@@ -531,20 +553,6 @@ bool TCB::deliver_signal(const FaultInfo &fault) {
     const bool forced = fault.sig != 0;
     int sig = fault.sig;
 
-    // finish a syscall that returned ERESTARTSYS
-    // EINTR if a handler without SA_RESTART runs, otherwise restart it
-    auto finish_interrupted = [&](bool handler_runs, uint64_t flags) {
-        if (!std::exchange(syscall_interrupted, false)) return;
-
-        if (handler_runs && !(flags & Syscall::SA_RESTART)) {
-            context.rax = Syscall::EINTR;
-        } else {
-            context.rax = syscall_nr;
-            context.rip -= 2;
-        }
-
-    };
-
     {
         LockGuard g{process->signal_lock};
         if (zombie) return false;
@@ -554,10 +562,7 @@ bool TCB::deliver_signal(const FaultInfo &fault) {
                 PCB::queue_signal(process->pending, process->signal_source, process->signal_rt_queue, 14, {0, PCB::SI_KERNEL});
         }
         if (!sig) sig = take_pending(source);
-        if (!sig) {
-            finish_interrupted(false, 0);
-            return true;
-        }
+        if (!sig) return true;
         action = process->actions[sig];
         if (action.handler > PCB::SIG_IGN && (action.flags & Syscall::SA_RESETHAND)) process->actions[sig] = {};
     }
@@ -565,7 +570,6 @@ bool TCB::deliver_signal(const FaultInfo &fault) {
         process->terminate(sig);
         return false;
     }
-    finish_interrupted(true, action.flags);
     // preserve the ABI red zone; handler entry has RSP == 8 (mod 16)
     // SA_ONSTACK switches to the alternate stack unless it's already on it
     const uint32_t stack_flags = altstack_flags(context.rsp);
@@ -586,14 +590,32 @@ bool TCB::deliver_signal(const FaultInfo &fault) {
     frame.restorer = action.restorer;
     frame.previous = signal_frame;
     frame.saved = context;
+    // an interrupted read, write or futex (EINTR) restarts after an SA_RESTART
+    // handler: the saved context goes back to the syscall instruction
+    frame.restart = futex_restart;
+    if (!forced && syscall_restartable && int64_t(context.rax) == Syscall::EINTR &&
+        (action.flags & Syscall::SA_RESTART)) {
+        if (syscall_number == Syscall::FUTEX && syscall_deadline != UINT64_MAX) {
+            frame.restart = {syscall_deadline, context.rip, context.rdi, context.rsi,
+                             context.rdx, context.r10, context.r9, true};
+        }
+        frame.saved.rax = syscall_number;
+        frame.saved.rip -= 2;
+    }
+    uint64_t old_mask;
+    {
+        LockGuard g{process->signal_lock};
+        old_mask = blocked_signals;
+    }
     frame.uc.flags = UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS;
     frame.uc.stack[0] = altstack.sp;
     frame.uc.stack[1] = stack_flags;
     frame.uc.stack[2] = altstack.size;
-    frame.uc.mask = blocked_signals;
+    frame.uc.mask = old_mask;
     frame.uc.fpregs = (sp + offsetof(SignalFrame, fpstate) + 15) & ~15ull;
     memcpy(reinterpret_cast<uint8_t*>(&frame) + frame.uc.fpregs - sp, context.fpu, sizeof(context.fpu));
-    export_regs(frame.uc, context, fault, blocked_signals);
+    // the ucontext is what rt_sigreturn restores, so it has the restart applied
+    export_regs(frame.uc, frame.saved, fault, old_mask);
 
     // fill in the siginfo, byte offsets:
     // 0 si_signo, 8 si_code
@@ -609,7 +631,11 @@ bool TCB::deliver_signal(const FaultInfo &fault) {
     }
     signal_frame = sp;
     uint64_t self_bit = (action.flags & Syscall::SA_NODEFER) ? 0 : PCB::sig_bit(sig);
-    blocked_signals |= (action.mask | self_bit) & PCB::BLOCKABLE;
+    {
+        LockGuard g{process->signal_lock};
+        blocked_signals |= (action.mask | self_bit) & PCB::BLOCKABLE;
+    }
+    syscall_restartable = false;
     context.rsp = sp;
     context.rip = action.handler;
     context.rdi = sig;
@@ -631,6 +657,7 @@ bool TCB::restore_signal() {
     // FS/GS bases stay as they are now: a handler may have set them (TLS)
     uint64_t fs_base = context.fs_base, gs_base = context.gs_base;
     context = frame.saved;
+    futex_restart = frame.restart;
     import_regs(context, frame.uc);
     context.fs_base = fs_base;
     context.gs_base = gs_base;
@@ -638,7 +665,7 @@ bool TCB::restore_signal() {
         if (!signal_range(frame.uc.fpregs, sizeof(context.fpu)) ||
             VMM::copy_user_(context.fpu, (void*)frame.uc.fpregs, sizeof(context.fpu))) return false;
     }
-    blocked_signals = frame.uc.mask & PCB::BLOCKABLE;
+    { LockGuard g{process->signal_lock}; blocked_signals = frame.uc.mask & PCB::BLOCKABLE; }
     signal_frame = frame.previous;
     // fxrstor rejects reserved MXCSR bits.
     *reinterpret_cast<uint32_t*>(context.fpu + 24) &= 0x0000ffbf;
@@ -663,6 +690,7 @@ bool TCB::restore_signal() {
         bounce_to_yield_();
     }
 
+    syscall_restartable = false;
     wrfsbase(context.fs_base);
     Msr::KernelGSBase().write(context.gs_base);
 
