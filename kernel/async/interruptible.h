@@ -33,6 +33,7 @@ struct SignalWait {
     bool arm(std::coroutine_handle<> handle);
     bool await_suspend(std::coroutine_handle<> handle);
     int64_t await_resume();
+    // Caller holds lock; unlink before publishing the continuation.
     static void complete(SignalWait **link, int64_t result);
     static uint32_t wake(WaitKey key, uint32_t count = UINT32_MAX, uint32_t bits = UINT32_MAX);
     static void notify(PCB *process);

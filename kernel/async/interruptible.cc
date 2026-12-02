@@ -42,6 +42,7 @@ void SignalWait::complete(SignalWait **link, int64_t result) {
     *link = w->next;
     w->result = result;
     auto saved = w->waiting;
+    // Another core can resume and destroy w immediately after this enqueue.
     ready_queue.add(saved);
 }
 
