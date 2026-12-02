@@ -37,17 +37,20 @@ Route route(Ipv4Addr dst) {
   }
   // 0.0.0.0 means this host, like Linux
   if (is_loopback(dst) || dst == IPV4_ANY) return {&loopback(), dst, IPV4_LOOPBACK};
-  // multicast and broadcast go out on the first real interface, to themselves
+  // multicast and broadcast go out on the first real interface, to
+  // themselves. With none (no driver yet), they stay on this host, so local
+  // multicast (LAN discovery between two programs here) still works.
   if (is_multicast(dst) || dst == IPV4_BROADCAST) {
     if (first_up) return {first_up, dst, first_up->addr};
-    return {nullptr, 0, 0};
+    return {&loopback(), dst, IPV4_LOOPBACK};
   }
   if (gateway) return {gateway, gateway->gateway, gateway->addr};
   return {nullptr, 0, 0};
 }
 
-int64_t ip_output(UniqueRef<Packet> packet, Ipv4Addr src, Ipv4Addr dst, uint8_t protocol, uint8_t ttl) {
-  Route r = route(dst);
+int64_t ip_output(UniqueRef<Packet> packet, Ipv4Addr src, Ipv4Addr dst, uint8_t protocol, uint8_t ttl,
+                  NetIf *via) {
+  Route r = via ? Route{via, dst, via->addr} : route(dst);
   if (r.netif == nullptr) return Syscall::ENETUNREACH;
   if (packet->length() + sizeof(Ipv4Header) > r.netif->mtu) return Syscall::EMSGSIZE;
 

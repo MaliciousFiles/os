@@ -73,6 +73,7 @@ int *__errno_location(void);
 #define ENETUNREACH 101
 #define ECONNABORTED 103
 #define ECONNRESET 104
+#define ENOBUFS 105
 #define EISCONN 106
 #define ENOTCONN 107
 #define ETIMEDOUT 110
