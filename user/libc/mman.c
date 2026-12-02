@@ -33,6 +33,10 @@ int mincore(void *addr, size_t length, unsigned char *vec) {
   return syscall(SYS_mincore, (long)addr, length, (long)vec, 0, 0, 0);
 }
 
+int madvise(void *addr, size_t length, int advice) {
+  return (int)syscall(SYS_madvise, (long)addr, (long)length, advice, 0, 0, 0);
+}
+
 int brk(void *addr) {
   long actual = __syscall(SYS_brk, (long)addr, 0, 0, 0, 0, 0);
   if ((void*)actual == addr) return 0;

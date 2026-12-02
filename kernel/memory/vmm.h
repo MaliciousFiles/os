@@ -97,6 +97,11 @@ constexpr int MAP_PRIVATE = 0x02;
 constexpr int MAP_FIXED_NOREPLACE = 0x100000;
 constexpr int MAP_FIXED = 0x10;
 constexpr int MAP_ANONYMOUS = 0x20;
+// Course-kernel extension for private anonymous mappings, with 4 KiB fallback.
+constexpr int MAP_HUGE_HINT = 0x10000000;
+constexpr uint64_t HUGE_PAGE_FRAMES = uint64_t{1} << PhysMem::MAX_ORDER;
+constexpr uint64_t HUGE_PAGE_SIZE = HUGE_PAGE_FRAMES * FRAME_SIZE;
+constexpr int MADV_DONTNEED = 4;
 
 const static VA VA_START = VA{VPN{1}};
 constexpr uint64_t VA_END = uint64_t(1) << 47; // not a canonical VA
@@ -140,6 +145,8 @@ struct VirtualMemoryArea
   uint64_t max_free = 0; // pages in the longest free hole in this subtree
 };
 
+struct HugeMapping; // Lives in its reserved split table.
+
 } // namespace VMM
 
 namespace impl { class AddressSpace; }
@@ -176,7 +183,7 @@ bool vma_alive(impl::AddressSpace *as);
 // Is [base, base + frames) inside one free hole?
 bool range_is_free(impl::AddressSpace *as, uint64_t base, uint64_t frames);
 // Lowest base >= hint where frames free pages fit, 0 if none.
-uint64_t find_free(impl::AddressSpace *as, uint64_t frames, uint64_t hint);
+uint64_t find_free(impl::AddressSpace *as, uint64_t frames, uint64_t hint, uint64_t alignment = 1);
 // Splits a free hole so [base, base + frames) is a VMA of its own and returns
 // it, still free: the caller fills in free = false, prot, flags, ... .
 // Requires range_is_free(as, base, frames).
@@ -237,6 +244,7 @@ public:
     return area;
   }
   VMM::VirtualMemoryArea *memory_areas = initial_areas(); // tree root / list head
+  VMM::HugeMapping *huge_mappings = nullptr; // Protected by vma_list_lock.
   uintptr_t heap_start = 0, heap_break = 0;
   BlockingLock heap_lock{};
   BlockingLock vma_list_lock{};
@@ -259,9 +267,13 @@ struct PageTableEntry
   bool present : 1;
   bool write : 1;
   bool user : 1;
-  uint16_t unused_1 : 3;
+  uint16_t unused_1 : 2;
+  bool accessed : 1;
   bool dirty : 1;
-  uint16_t unused_3 : 5;
+  bool large_page : 1; // Directory size bit. At the 4 KiB level this bit is PAT.
+  bool global : 1;
+  bool retained : 1; // Nonpresent, resident PROT_NONE mapping.
+  uint16_t unused_3 : 2;
   uint64_t ppn : 36;
   uint16_t unused_2 : 15;
   bool no_execute : 1;
@@ -283,12 +295,19 @@ extern sync<int> mincore(uintptr_t addr, size_t length, unsigned char *vec);
 /* read the munmap spec for details on corner cases */
 extern sync<int> mprotect(uintptr_t addr, std::size_t length, int prot);
 extern sync<int> munmap(void *addr, std::size_t length);
+extern sync<int> madvise(uintptr_t addr, std::size_t length, int advice);
 extern sync<void> truncate_file(StrongRef<Node> file, uint32_t length);
 // Returns the number of bytes not copied on a user-memory fault (zero on success).
 extern "C" std::size_t copy_user_(void *dst, const void *src, std::size_t length);
 extern "C" std::size_t store_user32_(uint32_t *dst, uint32_t value);
 
+struct MappingInfo {
+  uint64_t physical; // Includes the byte offset into the mapping.
+  uint64_t page_size;
+};
+
 // Current address space; hold vma_list_lock to keep the mapping stable.
+extern MappingInfo lookup_mapping(uintptr_t addr);
 // Returns zero if the page is not resident.
 extern uint64_t physical_address(uintptr_t addr);
 

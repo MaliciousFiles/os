@@ -25,6 +25,10 @@
 
 SpinBarrier *impl::start_barrier;
 
+#ifdef VM_ALLOC_BENCHMARK
+void benchmark_physical_memory();
+#endif
+
 [[noreturn]] void impl::core_main(limine_mp_info *info) {
 
   // The part of Limine's stack below core_main's frame, everything after
@@ -66,6 +70,10 @@ SpinBarrier *impl::start_barrier;
          Dec(info->lapic_id));
 
   impl::start_barrier->sync();
+
+#ifdef VM_ALLOC_BENCHMARK
+  benchmark_physical_memory();
+#endif
 
   if (info->lapic_id == 0) {
     /* run the async kernel_main */

@@ -419,6 +419,9 @@ sync<uint64_t> dispatch(TCB *t) {
   }
   case Syscall::BRK: co_return co_await VMM::brk(c.rdi);
   case Syscall::MINCORE: co_return co_await VMM::mincore(c.rdi, c.rsi, (unsigned char*)c.rdx);
+  case Syscall::MADVISE:
+    if (!user_range(c.rdi, c.rsi)) co_return Syscall::ENOMEM;
+    co_return co_await VMM::madvise(c.rdi, c.rsi, c.rdx);
   case Syscall::MMAP: {
     // mmap(addr, length, prot, flags, fd, offset), anonymous only
     auto *addr = (char*)c.rdi;

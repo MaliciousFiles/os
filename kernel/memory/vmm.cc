@@ -22,6 +22,7 @@
 #include "physmem.h"
 #include "lib/print.h"
 #include "lib/shared.h"
+#include <bit>
 #include <cstdint>
 #include <bits/ranges_base.h>
 
@@ -103,9 +104,15 @@ impl::AddressSpace::~AddressSpace() {
 
 namespace VMM
 {
+struct HugeMapping {
+  HugeMapping *next;
+  uint64_t vpn;
+  uint64_t table_ppn;
+};
+
 class DeferredFreeList
 {
-  struct DeferredFree { DeferredFree *next; uint64_t ppn; };
+  struct DeferredFree { DeferredFree *next; uint64_t ppn; unsigned order; };
 
   DeferredFree *deferred_frees = nullptr;
   DeferredFree *anonymous_releases = nullptr;
@@ -117,8 +124,8 @@ private:
   FileRelease *file_releases = nullptr;
 
 public:
-  void defer(uint64_t ppn) { deferred_frees = new DeferredFree{deferred_frees, ppn}; }
-  void drop(uint64_t ppn) { anonymous_releases = new DeferredFree{anonymous_releases, ppn}; }
+  void defer(uint64_t ppn, unsigned order = 0) { deferred_frees = new DeferredFree{deferred_frees, ppn, order}; }
+  void drop(uint64_t ppn) { anonymous_releases = new DeferredFree{anonymous_releases, ppn, 0}; }
   DeferredFree *take_anonymous() { auto *r = anonymous_releases; anonymous_releases = nullptr; return r; }
   void release(StrongRef<Node> file, uint64_t offset, uint64_t ppn, bool dirty) { file_releases = new FileRelease{file_releases, file, offset, ppn, dirty}; }
   FileRelease *take_releases() { auto *r = file_releases; file_releases = nullptr; return r; }
@@ -130,7 +137,7 @@ public:
       auto *p = deferred_frees;
       deferred_frees = p->next;
 
-      physMem.free(PPN{p->ppn});
+      physMem.free(PPN{p->ppn}, p->order);
 
       delete p;
     }
@@ -143,6 +150,7 @@ public:
  */
 static sync<int> munmap_impl(void *addr, std::size_t length,
                              const VMM::VirtualMemoryArea *replacement = nullptr);
+static sync<void> split_huge_range(impl::AddressSpace &as, uint64_t start, uint64_t end, bool partial_only);
 static void *reserve_area(impl::AddressSpace *as, void *addr, uint64_t frames,
                          int prot, int flags, StrongRef<Node> file, uint64_t offset,
                          StrongRef<VMM::SharedAnonymous> anonymous);
@@ -202,9 +210,10 @@ VirtualMemoryArea *VMM::vma_next(impl::AddressSpace *, VirtualMemoryArea *area) 
   return area->next;
 }
 
-uint64_t VMM::find_free(impl::AddressSpace *as, uint64_t frames, uint64_t hint) {
+uint64_t VMM::find_free(impl::AddressSpace *as, uint64_t frames, uint64_t hint, uint64_t alignment) {
   for (VirtualMemoryArea *area = vma_find(as, hint); area; area = area->next) {
     uint64_t base = area->base < hint ? hint : area->base;
+    base = (base + alignment - 1) & ~(alignment - 1);
     if (area->free && base < area->base + area->length &&
         area->base + area->length - base >= frames) return base;
   }
@@ -345,15 +354,15 @@ static VirtualMemoryArea *unlink_next(impl::AddressSpace *as, VirtualMemoryArea 
   return next;
 }
 
-static uint64_t tree_find_free(VirtualMemoryArea *n, uint64_t frames, uint64_t hint) {
+static uint64_t tree_find_free(VirtualMemoryArea *n, uint64_t frames, uint64_t hint, uint64_t alignment) {
   if (n == nullptr || n->max_free < frames) return 0;
   // if n ends at or before hint, so does all of its left
   if (n->base + n->length > hint) {
-    if (uint64_t base = tree_find_free(n->left, frames, hint)) return base;
-    uint64_t base = max(n->base, hint);
-    if (n->free && n->base + n->length - base >= frames) return base;
+    if (uint64_t base = tree_find_free(n->left, frames, hint, alignment)) return base;
+    uint64_t base = (max(n->base, hint) + alignment - 1) & ~(alignment - 1);
+    if (n->free && base < n->base + n->length && n->base + n->length - base >= frames) return base;
   }
-  return tree_find_free(n->right, frames, hint);
+  return tree_find_free(n->right, frames, hint, alignment);
 }
 
 static void tree_delete(VirtualMemoryArea *n) {
@@ -398,8 +407,8 @@ VirtualMemoryArea *VMM::vma_next(impl::AddressSpace *as, VirtualMemoryArea *area
   return best;
 }
 
-uint64_t VMM::find_free(impl::AddressSpace *as, uint64_t frames, uint64_t hint) {
-  return tree_find_free(as->memory_areas, frames, hint);
+uint64_t VMM::find_free(impl::AddressSpace *as, uint64_t frames, uint64_t hint, uint64_t alignment) {
+  return tree_find_free(as->memory_areas, frames, hint, alignment);
 }
 
 void VMM::vma_clear(impl::AddressSpace *as) {
@@ -534,6 +543,8 @@ sync<void*> VMM::mmap(void *addr, std::size_t length, int prot, int flags, Stron
   StrongRef<impl::PCB> process = t->process;
 
   if (!(bool(flags & MAP_SHARED) ^ bool(flags & MAP_PRIVATE))) co_return MAP_FAILED;
+  if ((flags & MAP_HUGE_HINT) && (flags & (MAP_PRIVATE | MAP_ANONYMOUS)) != (MAP_PRIVATE | MAP_ANONYMOUS))
+    co_return MAP_FAILED;
   if (file != nullptr && offset % FRAME_SIZE != 0) co_return MAP_FAILED;
   if (bool(flags & MAP_ANONYMOUS) != (file == nullptr)) co_return MAP_FAILED;
   if (length == 0 || length > VA_END - FRAME_SIZE) co_return MAP_FAILED;
@@ -570,15 +581,17 @@ static void *reserve_area(impl::AddressSpace *as, void *addr, uint64_t frames,
                          StrongRef<VMM::SharedAnonymous> anonymous) {
   using namespace VMM;
 
+  bool fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE);
+  uint64_t alignment = (flags & MAP_HUGE_HINT) && !fixed && frames >= HUGE_PAGE_FRAMES ? HUGE_PAGE_FRAMES : 1;
   uint64_t base = 0;
-  if (addr != nullptr)
-  {
-    const uint64_t req = VA((uint64_t)addr).vpn().vpn();
+  if (addr != nullptr) {
+    uint64_t req = VA(uint64_t(addr)).vpn().vpn();
+    req = (req + alignment - 1) & ~(alignment - 1);
     if (range_is_free(as, req, frames)) base = req;
-    else if (flags & MAP_FIXED) return MAP_FAILED;
-    // otherwise, the addr hint failed so we get to ignore it
+    else if (fixed) return MAP_FAILED;
   }
-  if (base == 0) base = find_free(as, frames, VA_START.vpn().vpn());
+  if (base == 0) base = find_free(as, frames, VA_START.vpn().vpn(), alignment);
+  if (base == 0 && alignment != 1) base = find_free(as, frames, VA_START.vpn().vpn());
   if (base == 0)
   {
     for (VirtualMemoryArea *area = vma_first(as); area; area = vma_next(as, area))
@@ -612,6 +625,155 @@ static uint64_t PTE_ppn(VMM::PageTableEntry *layer)
 static uint16_t &pte_count(uint64_t ppn) { return VMM::present_ptes[physMem.ppn_index(ppn)]; }
 static uint16_t &frame_ref(uint64_t ppn) { return VMM::frame_refs[physMem.ppn_index(ppn)]; }
 static bool drop_ref(uint64_t ppn) { LockGuard g(page_table_lock); return --frame_ref(ppn) == 0; }
+
+namespace {
+using VMM::PageTableEntry;
+constexpr uint64_t PTE_PER_PAGE = FRAME_SIZE / sizeof(PageTableEntry);
+static_assert(PTE_PER_PAGE == VMM::HUGE_PAGE_FRAMES);
+
+uint64_t page_index(uint64_t vpn, unsigned level) {
+  return (vpn >> (9 * (3 - level))) & (PTE_PER_PAGE - 1);
+}
+
+PageTableEntry *page_table(uint64_t ppn) { return VA(PPN{ppn}); }
+
+struct PageLeaf {
+  PageTableEntry *entry;
+  unsigned order; // For a hole, its page-table level's order.
+};
+
+PageLeaf find_leaf_locked(uint64_t vpn, PageTableEntry *table) {
+  for (unsigned level = 0; level < 3; ++level) {
+    auto *entry = table + page_index(vpn, level);
+    unsigned order = 9 * (3 - level);
+    if (!entry->present) return {nullptr, order};
+    if (entry->large_page) {
+      ASSERT(level == 2);
+      return {entry, order};
+    }
+    table = page_table(entry->ppn);
+  }
+  auto *entry = table + page_index(vpn, 3);
+  return {entry->present || entry->retained ? entry : nullptr, 0};
+}
+
+PageLeaf find_leaf(VPN vpn, PageTableEntry *root = nullptr) {
+  LockGuard guard(page_table_lock);
+  return find_leaf_locked(vpn.vpn(), root ? root : base_page_table());
+}
+
+uint64_t *entry_bits(PageTableEntry *entry) { return reinterpret_cast<uint64_t *>(entry); }
+
+void publish_entry(PageTableEntry *entry, PageTableEntry value) {
+  __atomic_store_n(entry_bits(entry), std::bit_cast<uint64_t>(value), __ATOMIC_RELEASE);
+}
+
+PageTableEntry table_entry(uint64_t ppn) {
+  return {.present = true, .write = true, .user = true, .ppn = ppn};
+}
+
+uint64_t take_split_table(impl::AddressSpace &as, uint64_t vpn) {
+  auto **link = &as.huge_mappings;
+  while (*link && (*link)->vpn != vpn) link = &(*link)->next;
+  ASSERT(*link);
+  auto *mapping = *link;
+  *link = mapping->next;
+  return mapping->table_ppn;
+}
+
+bool try_map_huge(impl::AddressSpace &as, uint64_t vpn, int prot) {
+  auto *pml4e = reinterpret_cast<PageTableEntry *>(as.cr3) + page_index(vpn, 0);
+  PageTableEntry *pdpte;
+  bool need_pd;
+  {
+    LockGuard guard(page_table_lock);
+    pdpte = pml4e->present ? page_table(pml4e->ppn) + page_index(vpn, 1) : nullptr;
+    need_pd = !pdpte || !pdpte->present;
+    if (!need_pd && page_table(pdpte->ppn)[page_index(vpn, 2)].present) return false;
+  }
+
+  auto data = physMem.try_alloc(PhysMem::MAX_ORDER);
+  if (!data) return false;
+
+  // Reserve a split table at fault time. Partial operations and fork can then
+  // split under memory pressure without failing partway through a change.
+  unsigned count = 1 + unsigned(!pdpte) + unsigned(need_pd);
+  std::optional<PPN> pages[3];
+  for (unsigned i = 0; i < count; ++i) {
+    pages[i] = physMem.try_alloc();
+    if (!pages[i]) {
+      while (i) physMem.free(*pages[--i]);
+      physMem.free(*data, PhysMem::MAX_ORDER);
+      return false;
+    }
+  }
+
+  LockGuard guard(page_table_lock); // The VMA lock kept this address space stable while allocating.
+  if (!pdpte) {
+    publish_entry(pml4e, table_entry(pages[2]->ppn()));
+    pdpte = page_table(pages[2]->ppn()) + page_index(vpn, 1);
+  }
+  if (need_pd) {
+    publish_entry(pdpte, table_entry(pages[1]->ppn()));
+    ++pte_count(pml4e->ppn);
+  }
+  auto *pd = page_table(pdpte->ppn);
+  auto *pde = pd + page_index(vpn, 2);
+  auto table_ppn = pages[0]->ppn();
+  as.huge_mappings = new (page_table(table_ppn)) VMM::HugeMapping{as.huge_mappings, vpn, table_ppn};
+  publish_entry(pde, {.present = true, .write = bool(prot & VMM::PROT_WRITE),
+                      .user = true, .large_page = true, .ppn = data->ppn(),
+                      .no_execute = !(prot & VMM::PROT_EXEC)});
+  ++pte_count(pdpte->ppn);
+  impl::invlpg(VA{VPN{vpn}});
+  return true;
+}
+} // namespace
+
+// The caller owns the address-space lock throughout the break-before-make
+// sequence. The TLB acknowledgement path does not acquire that lock.
+static sync<void> split_huge_page(impl::AddressSpace &as, uint64_t vpn, uint64_t table_ppn) {
+  PageTableEntry *pde;
+  PageTableEntry old;
+  {
+    LockGuard guard(page_table_lock);
+    auto leaf = find_leaf_locked(vpn, reinterpret_cast<PageTableEntry *>(as.cr3));
+    ASSERT(leaf.entry && leaf.order == PhysMem::MAX_ORDER);
+    pde = leaf.entry;
+    old = std::bit_cast<PageTableEntry>(__atomic_exchange_n(entry_bits(pde), 0, __ATOMIC_SEQ_CST));
+  }
+
+  sti();
+  co_await TLB::Shootdown{VPN{vpn}, VPN{vpn + VMM::HUGE_PAGE_FRAMES}};
+
+  LockGuard guard(page_table_lock);
+  physMem.split_allocation(PPN{old.ppn}, PhysMem::MAX_ORDER);
+  auto *table = page_table(table_ppn);
+  for (uint64_t i = 0; i < PTE_PER_PAGE; ++i) {
+    uint64_t ppn = old.ppn + i;
+    frame_ref(ppn) = 1;
+    table[i] = {.present = true, .write = old.write, .user = old.user,
+                .accessed = old.accessed, .dirty = old.dirty, .ppn = ppn,
+                .no_execute = old.no_execute};
+  }
+  pte_count(table_ppn) = PTE_PER_PAGE;
+  publish_entry(pde, table_entry(table_ppn));
+}
+
+static sync<void> split_huge_range(impl::AddressSpace &as, uint64_t start, uint64_t end, bool partial_only) {
+  for (auto **link = &as.huge_mappings; *link;) {
+    auto *mapping = *link;
+    uint64_t base = mapping->vpn;
+    uint64_t limit = base + VMM::HUGE_PAGE_FRAMES;
+    if (start < limit && base < end && (!partial_only || start > base || end < limit)) {
+      uint64_t table_ppn = mapping->table_ppn;
+      *link = mapping->next;
+      co_await split_huge_page(as, base, table_ppn);
+    } else {
+      link = &mapping->next;
+    }
+  }
+}
 
 VMM::SharedAnonymous::Range::Range(StrongRef<SharedAnonymous> backing, uint64_t offset, uint64_t length)
     : backing(backing), offset(offset), length(length) {
@@ -647,7 +809,6 @@ VMM::SharedAnonymous::~SharedAnonymous() {
   }
 }
 
-constexpr uint64_t PTE_PER_PAGE = FRAME_SIZE/sizeof(VMM::PageTableEntry); // 512
 
 static uint64_t min(uint64_t a, uint64_t b) { return b < a ? b : a; }
 
@@ -703,7 +864,7 @@ static constexpr uint64_t PTE_WRITE = 1ull << 1;
 static constexpr uint64_t PTE_PROT_NONE = 1ull << 9;
 static constexpr uint64_t PTE_NX = 1ull << 63;
 
-static uint64_t unmap(VMM::PageTableEntry *layer, uint8_t layer_idx, uint64_t base,
+static uint64_t unmap(impl::AddressSpace &as, VMM::PageTableEntry *layer, uint8_t layer_idx, uint64_t base,
                       uint64_t frames, StrongRef<Node> &file, uint64_t file_offset, VMM::DeferredFreeList* list)
 {
   uint64_t mask = (PTE_PER_PAGE-1) << 27;
@@ -754,7 +915,19 @@ static uint64_t unmap(VMM::PageTableEntry *layer, uint8_t layer_idx, uint64_t ba
       continue;
     }
 
-    uint64_t to_free = unmap((VMM::PageTableEntry *)VA(PPN(entry->ppn)).va(), layer_idx + 1,
+    if (layer_idx == 2 && entry->large_page) {
+      ASSERT(file == nullptr && want == VMM::HUGE_PAGE_FRAMES && offset_in_entry == 0);
+      auto old = std::bit_cast<PageTableEntry>(__atomic_exchange_n(entry_bits(entry), 0, __ATOMIC_SEQ_CST));
+      list->defer(old.ppn, PhysMem::MAX_ORDER);
+      list->defer(take_split_table(as, base >> (9 * layer_idx)));
+      --pte_count(PTE_ppn(layer));
+      covered += want;
+      base += want << (9 * layer_idx);
+      index = (base & mask) >> 27;
+      continue;
+    }
+
+    uint64_t to_free = unmap(as, (VMM::PageTableEntry *)VA(PPN(entry->ppn)).va(), layer_idx + 1,
                              base << 9, want, file, file_offset + covered * FRAME_SIZE, list);
     if (pte_count(entry->ppn) == 0)
     {
@@ -771,10 +944,11 @@ static uint64_t unmap(VMM::PageTableEntry *layer, uint8_t layer_idx, uint64_t ba
   return covered;
 }
 
-static void unmap(VPN base, uint64_t frames, StrongRef<Node> file, uint64_t offset, VMM::DeferredFreeList* list)
+static void unmap(impl::AddressSpace &as, VPN base, uint64_t frames, StrongRef<Node> file,
+                  uint64_t offset, VMM::DeferredFreeList* list)
 {
   LockGuard g(page_table_lock);
-  unmap(base_page_table(), 0, base.vpn(), frames, file, offset, list);
+  unmap(as, reinterpret_cast<PageTableEntry *>(as.cr3), 0, base.vpn(), frames, file, offset, list);
 }
 
 static sync<void> write_back(VPN base, uint64_t frames, StrongRef<Node> file, uint64_t offset,
@@ -820,6 +994,7 @@ static sync<int> munmap_impl(void *addr, std::size_t length,
   auto proof = co_await process->as->vma_list_lock;
 
   impl::AddressSpace *as = process->as.operator->();
+  co_await split_huge_range(*as, o_base, o_base + o_frames, true);
 
   VirtualMemoryArea *area = vma_find(as, base);
 
@@ -889,7 +1064,7 @@ static sync<int> munmap_impl(void *addr, std::size_t length,
   for (auto *r = actually_freed; r;)
   {
     auto *next = r->next;
-    unmap(VA(r->base).vpn(), r->length, r->file, r->offset, list);
+    unmap(*as, VA(r->base).vpn(), r->length, r->file, r->offset, list);
     delete r;
     r = next;
   }
@@ -918,35 +1093,15 @@ sync<int> VMM::munmap(void *addr, std::size_t length) {
   co_return co_await munmap_impl(addr, length);
 }
 
-static VMM::PageTableEntry* find_entry(VPN vpn, VMM::PageTableEntry *root = nullptr)
-{
-  LockGuard g(page_table_lock);
-  auto* layer = root ? root : base_page_table();
-
-  uint64_t mask = (PTE_PER_PAGE - 1) << 27;
-  uint64_t index = vpn.vpn();
-
-  for (int i = 0; i < 3; i++)
-  {
-    VMM::PageTableEntry *entry = layer + ((index & mask) >> 27);
-    if (!entry->present) return nullptr;
-
-    layer = (VMM::PageTableEntry*) VA(PPN(entry->ppn)).va();
-    index <<= 9;
-  }
-
-  VMM::PageTableEntry *entry = layer + ((index & mask) >> 27);
-  if (__atomic_load_n((uint64_t*)(void*)entry, __ATOMIC_RELAXED) & PTE_PROT_NONE)
-    return entry;
-  if (!entry->present) return nullptr;
-  return entry;
+static VMM::PageTableEntry *find_entry(VPN vpn, VMM::PageTableEntry *root = nullptr) {
+  return find_leaf(vpn, root).entry;
 }
 
 bool VMM::page_present(impl::AddressSpace *as, uint64_t vpn) {
   return find_entry(VPN{vpn}, (VMM::PageTableEntry*)as->cr3) != nullptr;
 }
 
-static void update_prot(VMM::PageTableEntry *entry, int prot, bool shared) {
+static void update_prot(VMM::PageTableEntry *entry, int prot, bool shared, bool exclusive_huge = false) {
   LockGuard lock(page_table_lock);
   auto *word = (uint64_t*)(void*)entry;
   uint64_t old = __atomic_load_n(word, __ATOMIC_RELAXED);
@@ -960,7 +1115,7 @@ static void update_prot(VMM::PageTableEntry *entry, int prot, bool shared) {
     bool was_writable = (old & PTE_WRITE) != 0;
 
     if (wants_write) {
-      if (shared || was_writable)
+      if (shared || was_writable || exclusive_huge)
         updated |= PTE_WRITE;
     }
     saved = __atomic_compare_exchange_n(word, &old, updated, false,
@@ -990,6 +1145,7 @@ sync<int> VMM::mprotect(uintptr_t addr, std::size_t length, int prot) {
     area = vma_next(as.operator->(), area);
   }
 
+  co_await split_huge_range(*as.operator->(), first, end, prot != PROT_NONE);
   area = first_area;
   while (area && area->base < end) {
     if (area->prot != prot) {
@@ -998,10 +1154,11 @@ sync<int> VMM::mprotect(uintptr_t addr, std::size_t length, int prot) {
       if (end < area->base + area->length)
         vma_split(as.operator->(), end);
       area->prot = prot;
-      for (uint64_t vpn = area->base; vpn < area->base + area->length; ++vpn) {
-        auto *entry = find_entry(VPN{vpn}, (PageTableEntry*)as->cr3);
-        if (entry)
-          update_prot(entry, prot, area->flags & MAP_SHARED);
+      for (uint64_t vpn = area->base; vpn < area->base + area->length;) {
+        auto leaf = find_leaf(VPN{vpn}, reinterpret_cast<PageTableEntry *>(as->cr3));
+        if (leaf.entry) update_prot(leaf.entry, prot, area->flags & MAP_SHARED, leaf.order != 0);
+        uint64_t span = uint64_t{1} << leaf.order;
+        vpn = (vpn & ~(span - 1)) + span;
       }
     }
     area = vma_next(as.operator->(), area);
@@ -1019,9 +1176,41 @@ sync<int> VMM::mprotect(uintptr_t addr, std::size_t length, int prot) {
   co_return 0;
 }
 
+VMM::MappingInfo VMM::lookup_mapping(uintptr_t addr) {
+  LockGuard guard(page_table_lock);
+  auto leaf = find_leaf_locked(addr >> LOG_FRAME_SIZE, base_page_table());
+  if (!leaf.entry) return {};
+  uint64_t size = FRAME_SIZE << leaf.order;
+  return {(leaf.entry->ppn << LOG_FRAME_SIZE) + (addr & (size - 1)), size};
+}
+
 uint64_t VMM::physical_address(uintptr_t addr) {
-  auto *pte = find_entry(VA{addr}.vpn());
-  return pte ? (pte->ppn << LOG_FRAME_SIZE) + (addr % FRAME_SIZE) : 0;
+  return lookup_mapping(addr).physical;
+}
+
+sync<int> VMM::madvise(uintptr_t addr, std::size_t length, int advice) {
+  if (addr % FRAME_SIZE || advice != MADV_DONTNEED) co_return Syscall::EINVAL;
+  if (length == 0) co_return 0;
+  uint64_t start = addr >> LOG_FRAME_SIZE;
+  uint64_t frames = (length + FRAME_SIZE - 1) / FRAME_SIZE;
+  auto as = impl::CCB::current()->current_thread->process->as;
+  auto *space = as.operator->();
+  auto proof = co_await as->vma_list_lock;
+  if (!vma_alive(space)) co_return Syscall::ENOMEM;
+  for (auto *area = vma_find(space, start); area && area->base < start + frames; area = vma_next(space, area)) {
+    if (area->free) co_return Syscall::ENOMEM;
+    if ((area->flags & (MAP_PRIVATE | MAP_ANONYMOUS)) != (MAP_PRIVATE | MAP_ANONYMOUS))
+      co_return Syscall::EINVAL;
+  }
+  co_await split_huge_range(*space, start, start + frames, true);
+  DeferredFreeList list;
+  unmap(*space, VPN{start}, frames, {}, 0, &list);
+  proof.unlock();
+  sti();
+  co_await TLB::Shootdown{VPN{start}, VPN{start + frames}};
+  co_await release_pages(&list);
+  list.flush();
+  co_return 0;
 }
 
 sync<uintptr_t> VMM::brk(uintptr_t requested) {
@@ -1116,6 +1305,7 @@ sync<void> VMM::copy_address_space(StrongRef<impl::AddressSpace> src, StrongRef<
   ShootRange *shoots = nullptr;
 
   auto proof = co_await src->vma_list_lock;
+  co_await split_huge_range(*src.operator->(), 0, VA_END >> LOG_FRAME_SIZE, false);
 
   vma_clone(dst.operator->(), src.operator->());
   vma_check(dst.operator->());
@@ -1234,7 +1424,7 @@ sync<void> VMM::truncate_file(StrongRef<Node> file, uint32_t length) {
         uint64_t skip = first_removed > start ? min(a->length, first_removed - start) : 0;
         if (skip < a->length) {
           LockGuard g(page_table_lock);
-          unmap(root, 0, a->base + skip, a->length - skip, file,
+          unmap(*s->as.operator->(), root, 0, a->base + skip, a->length - skip, file,
                 a->offset + skip * FRAME_SIZE, list);
         }
         // The surviving last page keeps its prefix (including private COW data).
@@ -1296,6 +1486,7 @@ void impl::map(VPN vpn, PPN ppn, bool user, bool write, bool no_execute, uint64_
       if (i != 0) pte_count(PTE_ppn(layer))++;
     }
 
+    ASSERT(!entry->large_page);
     layer = (VMM::PageTableEntry*) VA(PPN(entry->ppn)).va();
     index <<= 9;
   }
@@ -1356,6 +1547,16 @@ static sync<void> pageFault(uintptr_t cr2, impl::PageFaultTrapFrame *trap_frame,
     co_return;
   }
 
+  auto leaf = find_leaf(vpn, root);
+  if (leaf.entry && leaf.order != 0) {
+    impl::invlpg(VA{vpn});
+    co_return;
+  }
+  uint64_t huge_base = vpn.vpn() & ~(VMM::HUGE_PAGE_FRAMES - 1);
+  if (!leaf.entry && (area->flags & VMM::MAP_HUGE_HINT) && huge_base >= area->base &&
+      huge_base + VMM::HUGE_PAGE_FRAMES <= area->base + area->length &&
+      try_map_huge(*as.operator->(), huge_base, area->prot)) co_return;
+
   fault_table_lock.lock();
   int8_t first_free = -1;
   for (int8_t i = 0; i < FAULT_TABLE_SIZE; i++)
@@ -1375,7 +1576,7 @@ static sync<void> pageFault(uintptr_t cr2, impl::PageFaultTrapFrame *trap_frame,
       co_return;
     }
   }
-  if (auto pte = find_entry(vpn, root); pte)
+  if (auto *pte = leaf.entry; pte)
   {
     fault_table_lock.unlock();
 
@@ -1445,7 +1646,10 @@ static sync<void> pageFault(uintptr_t cr2, impl::PageFaultTrapFrame *trap_frame,
           physMem.free(PPN{oldPpn});
       }
     }
-    else vma_lock.unlock();
+    else {
+      impl::invlpg(VA{vpn});
+      vma_lock.unlock();
+    }
 
     co_return;
   }
@@ -1594,15 +1798,21 @@ sync<void> VMM::reset(StrongRef<impl::AddressSpace> as) {
   auto *list = new DeferredFreeList();
 
   auto proof = co_await as->vma_list_lock;
+  bool had_huge = as->huge_mappings != nullptr;
   if (vma_alive(as.operator->())) {
     for (VirtualMemoryArea *a = vma_first(as.operator->()); a; a = vma_next(as.operator->(), a)) {
       if (a->free) continue;
       if (a->file != nullptr && (a->flags & MAP_SHARED)) co_await write_back(VPN{a->base}, a->length, a->file, a->offset, root);
       LockGuard g(page_table_lock);
-      unmap(root, 0, a->base, a->length, a->file, a->offset, list);
+      unmap(*as.operator->(), root, 0, a->base, a->length, a->file, a->offset, list);
     }
   }
   vma_clear(as.operator->());
+  ASSERT(!as->huge_mappings);
+  if (had_huge) {
+    sti();
+    co_await TLB::Shootdown{VA_START.vpn(), VPN{VA_END >> LOG_FRAME_SIZE}};
+  }
   co_await release_pages(list);
   proof.unlock();
 

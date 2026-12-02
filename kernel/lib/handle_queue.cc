@@ -16,6 +16,7 @@
 #include "structures/ccb.h"
 #include "debug.h"
 #include "machine/machine.h"
+#include "memory/physmem.h"
 #include "structures/pcb.h"
 #include "print.h"
 #include "structures/tlb.h"
@@ -146,6 +147,7 @@ namespace impl {
       }
       drop_to_kernel_cr3();
       TLB::poll();
+      physMem.zero_cached_frame();
       pause();
     }
 

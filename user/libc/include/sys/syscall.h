@@ -23,6 +23,7 @@
 #define SYS_mmap 9
 #define SYS_brk 12
 #define SYS_mincore 27
+#define SYS_madvise 28
 #define SYS_munmap 11
 #define SYS_rt_sigaction 13
 #define SYS_rt_sigreturn 15

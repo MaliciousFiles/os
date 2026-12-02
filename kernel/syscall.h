@@ -39,6 +39,7 @@ constexpr uint64_t MMAP = 9;         // mmap(addr, length, prot, flags, fd,
 constexpr uint64_t MUNMAP = 11;      // munmap(addr, length)
 constexpr uint64_t BRK = 12;
 constexpr uint64_t MINCORE = 27;
+constexpr uint64_t MADVISE = 28;
 constexpr uint64_t RT_SIGACTION = 13;
 constexpr uint64_t RT_SIGRETURN = 15;
 constexpr uint64_t NANOSLEEP = 35;

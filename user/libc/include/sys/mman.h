@@ -27,6 +27,10 @@
 #define MAP_FIXED_NOREPLACE 0x100000
 #define MAP_FIXED 0x10
 #define MAP_ANONYMOUS 0x20
+// Course-kernel extension for private anonymous mappings with 4 KiB fallback.
+#define MAP_HUGE_HINT 0x10000000
+
+#define MADV_DONTNEED 4
 
 #define MAP_FAILED ((void *)-1)
 
@@ -39,4 +43,5 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd,
 // Linux, a range with nothing mapped in it is fine.
 int mincore(void *addr, size_t length, unsigned char *vec);
 int mprotect(void *addr, size_t length, int prot);
+int madvise(void *addr, size_t length, int advice);
 int munmap(void *addr, size_t length);
