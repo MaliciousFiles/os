@@ -38,4 +38,5 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd,
 // EINVAL for a bad range (unaligned, empty, outside user memory). Like on
 // Linux, a range with nothing mapped in it is fine.
 int mincore(void *addr, size_t length, unsigned char *vec);
+int mprotect(void *addr, size_t length, int prot);
 int munmap(void *addr, size_t length);

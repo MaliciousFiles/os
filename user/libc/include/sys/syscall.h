@@ -47,3 +47,4 @@
 #define SYS_pipe2 293
 #define SYS_execveat 322
 #define SYS_clone3 435
+#define SYS_mprotect 10
