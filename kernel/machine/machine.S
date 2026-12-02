@@ -362,7 +362,6 @@ tlbHandler_:
 
 	.global ac97Handler_
 ac97Handler_:
-        // from user mode (CS RPL 3): switch to the kernel's GS
         testb $3, 8(%rsp)
         jz 1f
         swapgs
@@ -378,16 +377,13 @@ ac97Handler_:
         push %r11
         push %rbx
 
-        // fxsave needs a 512 byte, 16-byte aligned area, this also leaves
-        // %rsp aligned for the call
-        mov %rsp, %rbx    // callee-saved, survives the call
+        mov %rsp, %rbx
         sub $512, %rsp
         and $-16, %rsp
         fxsave64 (%rsp)
-        // the kernel's x87/SSE control settings, not the interrupted code's
         fninit
         ldmxcsr kernel_mxcsr(%rip)
-        cld                     // C++ ABI requires DF clear; iretq restores it
+        cld
         call ac97Handler
         fxrstor64 (%rsp)
         mov %rbx, %rsp

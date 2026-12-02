@@ -247,8 +247,6 @@ static_assert(HEAP_BYTES % (UINT64_C(1) << 30) == 0);
 static_assert(((DEVICE_START_VAL + DEVICE_BYTES - 1) >> 39) ==
               (HEAP_START_VAL >> 39));
 
-// Maps device memory at pa and returns where. Uncached mappings require PAT3=UC.
-//   Q: Does anything ever unmap it?
 extern VA map_device(PA pa, uint64_t bytes, bool uncached = false);
 
 } // namespace VMM

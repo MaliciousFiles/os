@@ -69,8 +69,7 @@ constexpr uint32_t PCI_COMMAND = 0x4;
 AC97Driver::AC97Driver() : device(PCI::find(AC97_VENDOR_ID, AC97_DEVICE_ID)) {}
 
 AC97Driver::~AC97Driver() {
-    // This is a global device, not a per-open object. Never destroy a live
-    // interrupt target, even though its DMA frames are deliberately pinned.
+
     ASSERT(!registersReady || (!initialized && safelyStopped));
 }
 
@@ -97,10 +96,9 @@ sync<bool> AC97Driver::initialize() {
         if (initialized) co_return true;
     }
 
-    // Only lifecycle operations change registersReady. Do not reprobe BARs
-    // or rewrite port bases once IRQs can be in flight on another CPU.
+
     if (!registersReady) {
-        // io_bar() asserts for non-I/O BARs, so reject them first.
+
         if ((device->read(0x10) & 1u) == 0 || (device->read(0x14) & 1u) == 0) {
             co_return false;
         }
@@ -114,8 +112,7 @@ sync<bool> AC97Driver::initialize() {
         command &= ~(1u << 10);
         device->write(PCI_COMMAND, command | COMMAND_IO | COMMAND_BUS_MASTER);
 
-        // Board-specific routing, NOT general PCI INTx discovery: q35 with
-        // -device AC97,addr=0x5 uses INTA -> GSI 21, IDT vector 0x40.
+
         IOAPIC::routePciMasked(21, 0x40, impl::CCB::current()->apic_id);
         LockGuard guard{queueLock};
         mixerBase = mixer.port;
@@ -132,8 +129,7 @@ sync<bool> AC97Driver::initialize() {
 
     {
         LockGuard guard{queueLock};
-        // IRQs can still be in flight despite masking. Publish/reset all
-        // software state under the same lock as the handler, after halt.
+
         if (failed) co_return false;
         allocatePlaybackMemory();
         write16(PO_SR, SR_ACK);
@@ -192,7 +188,7 @@ sync<bool> AC97Driver::resetPcmOutput() {
 }
 
 void AC97Driver::failLocked() {
-    failed = true; // Permanent: initialize() must never republish these pages.
+    failed = true;
     initialized = false;
     stopping = true;
     if (registersReady) write8(PO_CR, 0);
@@ -203,7 +199,7 @@ sync<bool> AC97Driver::haltPcmOutput() {
         LockGuard guard{queueLock};
         if (!registersReady) co_return true;
         initialized = false;
-        stopping = true; // Explicit halt is NOT final-descriptor completion.
+        stopping = true;
         write8(PO_CR, 0);
     }
     IOAPIC::setMasked(21, true);
@@ -216,7 +212,7 @@ sync<bool> AC97Driver::haltPcmOutput() {
                 write16(PO_SR, SR_ACK);
                 started = false;
                 safelyStopped = true;
-                head = tail = queued = 0; // Only after DMA is known halted.
+                head = tail = queued = 0;
                 co_return true;
             }
             if (rdtsc() >= deadline) {
@@ -243,7 +239,7 @@ void AC97Driver::reclaimCompletedLocked() {
     const uint32_t snapshot = read32(PO_CIV);
     const unsigned civ = snapshot & 31u;
     const uint16_t status = uint16_t(snapshot >> 16);
-    // Polling must detect FIFO errors too, including when an IRQ was lost.
+
     if (status & SR_FIFO_ERROR) {
         fifoErrors++;
         failLocked();
@@ -290,8 +286,7 @@ bool AC97Driver::handleInterrupt() {
     } else {
         reclaimCompletedLocked();
     }
-    // Queue waiters use bounded sleeping polls; failure is visible on their
-    // next poll (at most one scheduler tick), without an IRQ-only wakeup race.
+
     return true;
 }
 
@@ -342,8 +337,7 @@ sync<bool> AC97Driver::submitAudio(const int16_t* interleaved, size_t frameCount
 }
 
 sync<bool> AC97Driver::waitForQueue(bool empty) {
-    // At 48 kHz the entire 31 x 1024-frame ring lasts less than 0.7 s.
-    // Two seconds bounds a lost IRQ/device stall without spinning a CPU.
+
     const uint64_t deadline = rdtsc() + 2 * Sys::tsc_hz;
     for (;;) {
         {
@@ -366,7 +360,6 @@ sync<bool> AC97Driver::drainDMA() {
     co_return co_await waitForQueue(true);
 }
 
-//codec stuff
 
 bool AC97Driver::acquireCodec() {
     return waitFor([this] {
@@ -434,7 +427,6 @@ bool AC97Driver::initializeCodec() {
 
 }
 
-//interrupt thingy
 
 extern "C" void ac97Handler() {
     if (impl::ac97 != nullptr) {

@@ -12,8 +12,7 @@ struct BufferDescriptor {
 };
 static_assert(sizeof(BufferDescriptor) == 8);
 
-// AC97 owns these frames for the lifetime of the system. In particular, even
-// destroying a failed driver must not return possibly DMA-active memory.
+
 struct DMARegion {
     VA virtualAddress;
     PA dmaAddress;
@@ -48,8 +47,7 @@ private:
     bool registersReady = false;
     bool safelyStopped = false;
 
-    // Lock order: lifecycleLock -> queueLock. IRQs take only queueLock.
-    // No spin lock may be held across a sleep or codec/halt/reset wait.
+
     BlockingLock lifecycleLock{};
     SpinLock queueLock{};
     uint64_t irqCount = 0;
@@ -70,7 +68,7 @@ private:
     bool initializeCodec();
     void allocatePlaybackMemory();
 
-    // Caller owns lifecycleLock; these never recursively acquire it.
+
     sync<bool> haltPcmOutput();
     sync<bool> resetPcmOutput();
     sync<bool> waitForQueue(bool empty);
@@ -81,7 +79,7 @@ public:
     AC97Driver();
     AC97Driver(const AC97Driver&) = delete;
     AC97Driver& operator=(const AC97Driver&) = delete;
-    // Global lifetime: the interrupt handler's owner must outlive all IRQs.
+
     ~AC97Driver();
 
     sync<bool> initialize();

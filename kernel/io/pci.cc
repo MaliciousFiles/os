@@ -91,7 +91,7 @@ IoBar Function::io_bar(uint32_t n) const {
 
   LockGuard g{config_lock};
 
-  //helped functions that assume you have the lock
+
   auto read_config = [&](uint32_t off) -> uint32_t {
     outl(CONFIG_ADDRESS, address | off);
     return inl(CONFIG_DATA);

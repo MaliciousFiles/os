@@ -143,7 +143,7 @@ PPN PhysMem::alloc() {
   return PPN{pa};
 }
 
-PPN PhysMem::allocBelow4G() { //technically this works, it might be too slow though
+PPN PhysMem::allocBelow4G() {
 
   constexpr uint64_t maxBase = (UINT64_C(1) << 32) - FRAME_SIZE;
 

@@ -1172,8 +1172,6 @@ VA VMM::map_device(PA pa, uint64_t bytes, bool uncached) {
   ASSERT(pa.pa() % FRAME_SIZE == 0 && bytes % FRAME_SIZE == 0);
 
   if (uncached) {
-    // With the leaf PAT bit clear, PCD=PWT=1 selects PAT entry 3.
-    // UC is encoded as zero; do not assume the firmware kept the reset PAT.
     ASSERT(((rdmsr(0x277) >> 24) & 0xFFu) == 0);
   }
 
