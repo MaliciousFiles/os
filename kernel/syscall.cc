@@ -70,12 +70,12 @@ bool user_range(uintptr_t start, uint64_t len) {
 
 // Caller holds vma_list_lock (used only for the futex physical-page pin).
 bool readable_range(TCB *t, uintptr_t addr, uint64_t len) {
-  if (!t->process->as->memory_areas) return false;
+  if (!VMM::vma_alive(t->process->as.operator->())) return false;
   uint64_t start = addr >> LOG_FRAME_SIZE;
   uint64_t end = (addr + len - 1) >> LOG_FRAME_SIZE;
 
   for (uint64_t vpn = start; vpn <= end; vpn++) {
-    auto *vma = VMM::find_vma(t->process->as->memory_areas, vpn);
+    auto *vma = VMM::vma_find(t->process->as.operator->(), vpn);
     if (vma->free || vpn >= vma->base + vma->length ||
            !(vma->prot & VMM::PROT_READ)) return false;
   }
@@ -212,7 +212,7 @@ FutexWait *futex_waiters = nullptr;
 // Shared mappings use the physical word, so aliases and fork agree.
 FutexKey futex_key(TCB *t, uintptr_t addr, bool priv) {
   auto as = t->process->as;
-  auto *area = VMM::find_vma(as->memory_areas, addr >> LOG_FRAME_SIZE);
+  auto *area = VMM::vma_find(as.operator->(), addr >> LOG_FRAME_SIZE);
   if (!priv && (area->flags & VMM::MAP_SHARED))
     return {0, VMM::physical_address(addr)};
   return {as->cr3_phys(), addr};
@@ -732,7 +732,7 @@ sync<void> TCB::clear_tid() {
 
   if (!addr || !store_tid(addr, 0) || addr % sizeof(uint32_t)) co_return;
   auto mapping = co_await process->as->vma_list_lock;
-  if (process->as->memory_areas) futex_wake(futex_key(this, addr, false), 1);
+  if (VMM::vma_alive(process->as.operator->())) futex_wake(futex_key(this, addr, false), 1);
 }
 
 void Syscall::init_core() {

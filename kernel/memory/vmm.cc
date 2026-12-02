@@ -151,6 +151,123 @@ static StrongRef<VMM::SharedAnonymous::Range> coverage(StrongRef<VMM::SharedAnon
       : StrongRef<VMM::SharedAnonymous::Range>::make(backing, offset, frames);
 }
 
+/*
+ * The VMA set (see vmm.h), on the sorted list as->memory_areas.
+ */
+VMM::VirtualMemoryArea *VMM::vma_find(impl::AddressSpace *as, uint64_t vpn) {
+  VirtualMemoryArea *area = as->memory_areas;
+  while (area->next != nullptr && area->next->base <= vpn)
+    area = area->next;
+  return area;
+}
+
+VMM::VirtualMemoryArea *VMM::vma_first(impl::AddressSpace *as) { return as->memory_areas; }
+
+VMM::VirtualMemoryArea *VMM::vma_next(impl::AddressSpace *, VirtualMemoryArea *area) {
+  return area->next;
+}
+
+bool VMM::vma_alive(impl::AddressSpace *as) { return as->memory_areas != nullptr; }
+
+bool VMM::range_is_free(impl::AddressSpace *as, uint64_t base, uint64_t frames) {
+  VirtualMemoryArea *area = vma_find(as, base);
+  return area->free && base >= area->base && area->length - (base - area->base) >= frames;
+}
+
+uint64_t VMM::find_free(impl::AddressSpace *as, uint64_t frames, uint64_t hint) {
+  for (VirtualMemoryArea *area = vma_find(as, hint); area; area = area->next) {
+    uint64_t base = area->base < hint ? hint : area->base;
+    if (area->free && base < area->base + area->length &&
+        area->base + area->length - base >= frames) return base;
+  }
+  return 0;
+}
+
+VMM::VirtualMemoryArea *VMM::carve(impl::AddressSpace *as, uint64_t base, uint64_t frames) {
+  ASSERT(range_is_free(as, base, frames));
+  VirtualMemoryArea *area = vma_split(as, base);
+  vma_split(as, base + frames);
+  return area;
+}
+
+VMM::VirtualMemoryArea *VMM::vma_split(impl::AddressSpace *as, uint64_t vpn) {
+  if (vpn < VA_START.vpn().vpn() || vpn >= (VA_END >> LOG_FRAME_SIZE)) return nullptr;
+  VirtualMemoryArea *area = vma_find(as, vpn);
+  if (area->base == vpn) return area;
+
+  uint64_t before = vpn - area->base;
+  uint64_t offset = area->free ? 0 : area->offset + before * FRAME_SIZE;
+  // The second half's coverage exists before the first half's shrinks: a
+  // shared anonymous page is freed the moment no Range covers it.
+  area->next = new VirtualMemoryArea{
+    area->next, area->free, vpn, area->length - before, area->prot, area->flags, area->file,
+    offset, area->anonymous, coverage(area->anonymous, offset, area->length - before)
+  };
+  area->length = before;
+  area->coverage = coverage(area->anonymous, area->offset, before);
+  return area->next;
+}
+
+bool VMM::vma_mergeable(const VirtualMemoryArea *a, const VirtualMemoryArea *b) {
+  return a->free && b->free;
+}
+
+VMM::VirtualMemoryArea *VMM::vma_merge(impl::AddressSpace *as, VirtualMemoryArea *area) {
+  if (area->base > VA_START.vpn().vpn()) {
+    VirtualMemoryArea *prev = vma_find(as, area->base - 1);
+    if (vma_mergeable(prev, area)) area = prev;
+  }
+  while (area->next && vma_mergeable(area, area->next)) {
+    VirtualMemoryArea *next = area->next;
+    area->length += next->length;
+    area->next = next->next;
+    delete next;
+  }
+  return area;
+}
+
+void VMM::vma_init(impl::AddressSpace *as) {
+  ASSERT(as->memory_areas == nullptr);
+  as->memory_areas = impl::AddressSpace::initial_areas();
+}
+
+void VMM::vma_clear(impl::AddressSpace *as) {
+  for (VirtualMemoryArea *a = as->memory_areas; a;) {
+    VirtualMemoryArea *next = a->next;
+    delete a;
+    a = next;
+  }
+  as->memory_areas = nullptr;
+}
+
+void VMM::vma_clone(impl::AddressSpace *dst, impl::AddressSpace *src) {
+  vma_clear(dst);
+  VirtualMemoryArea **link = &dst->memory_areas;
+  for (VirtualMemoryArea *a = src->memory_areas; a; a = a->next)
+  {
+    *link = new VirtualMemoryArea{nullptr, a->free, a->base, a->length, a->prot, a->flags, a->file, a->offset, a->anonymous, a->coverage};
+    link = &(*link)->next;
+  }
+}
+
+void VMM::vma_check([[maybe_unused]] impl::AddressSpace *as) {
+#ifdef VMA_CHECK
+  if (!vma_alive(as)) return;
+  uint64_t expect = VA_START.vpn().vpn();
+  bool prev_free = false;
+  for (VirtualMemoryArea *a = vma_first(as); a; a = vma_next(as, a)) {
+    if (a->base != expect || a->length == 0 || a->length > (VA_END >> LOG_FRAME_SIZE) - a->base)
+      KPANIC("vma_check: VMA at ? (? pages), expected base ?\n", a->base, Dec(a->length), expect);
+    if (a->free && prev_free) KPANIC("vma_check: two free holes meet at ?\n", a->base);
+    if (a->free && (a->file != nullptr || a->anonymous != nullptr || a->coverage != nullptr))
+      KPANIC("vma_check: free hole at ? still holds a file or backing\n", a->base);
+    prev_free = a->free;
+    expect = a->base + a->length;
+  }
+  if (expect != (VA_END >> LOG_FRAME_SIZE)) KPANIC("vma_check: VMAs stop at ?\n", expect);
+#endif
+}
+
 sync<void*> VMM::mmap(void *addr, std::size_t length, int prot, int flags, StrongRef<Node> file, uint64_t offset)
 {
   auto *t = impl::CCB::current()->current_thread;
@@ -179,92 +296,42 @@ sync<void*> VMM::mmap(void *addr, std::size_t length, int prot, int flags, Stron
   }
 
   auto proof = co_await process->as->vma_list_lock;
-  co_return reserve_area(process->as.operator->(), addr, frames, prot, flags, file, offset, anonymous);
+  void *result = reserve_area(process->as.operator->(), addr, frames, prot, flags, file, offset, anonymous);
+  vma_check(process->as.operator->());
+  co_return result;
 }
 
 static void *reserve_area(impl::AddressSpace *as, void *addr, uint64_t frames,
                          int prot, int flags, StrongRef<Node> file, uint64_t offset,
                          StrongRef<VMM::SharedAnonymous> anonymous) {
   using namespace VMM;
-  VirtualMemoryArea **memory_areas = &as->memory_areas;
 
-  VirtualMemoryArea **prev = memory_areas;
-  VirtualMemoryArea *area = *memory_areas;
+  uint64_t base = 0;
   if (addr != nullptr)
   {
     const uint64_t req = VA((uint64_t)addr).vpn().vpn();
-
-    while (area->next != nullptr && area->next->base <= req)
-    {
-      prev = &area->next;
-      area = area->next;
-    }
-
-    const bool fits = area->free && req >= area->base &&
-                      area->length - (req - area->base) >= frames;
-
-    if (!fits)
-    {
-      if (flags & MAP_FIXED) return MAP_FAILED;
-
-      // otherwise, the addr hint failed so we get to ignore it
-      prev = memory_areas;
-      area = *memory_areas;
-    }
-    else
-    {
-      // carve [area->base, req) back off so the allocation starts at req
-      const uint64_t lead = req - area->base;
-      if (lead > 0)
-      {
-        *prev = new VirtualMemoryArea{
-          area, true, area->base, lead, PROT_NONE, 0, StrongRef<Node>{}, 0
-        };
-        prev = &(*prev)->next;
-        area->base = req;
-        area->length -= lead;
-      }
-    }
+    if (range_is_free(as, req, frames)) base = req;
+    else if (flags & MAP_FIXED) return MAP_FAILED;
+    // otherwise, the addr hint failed so we get to ignore it
+  }
+  if (base == 0) base = find_free(as, frames, VA_START.vpn().vpn());
+  if (base == 0)
+  {
+    for (VirtualMemoryArea *area = vma_first(as); area; area = vma_next(as, area))
+      KPRINT("\t0x?: ? frames (?)\n", area->base, Dec(area->length), area->free ? "free" : "allocated");
+    KPRINT("!!! Insufficient memory to allocate ? frames !!!!\n", Dec(frames));
+    return MAP_FAILED;
   }
 
-  while (!area->free || area->length < frames)
-  {
-    prev = &area->next;
-    area = area->next;
-    if (area == nullptr)
-    {
-      area = *memory_areas;
-      while (area != nullptr)
-      {
-        KPRINT("\t0x?: ? frames (?)\n", area->base, Dec(area->length), area->free ? "free" : "allocated");
-        area = area->next;
-      }
-      KPRINT("!!! Insufficient memory to allocate ? frames !!!!\n", Dec(frames));
-      return MAP_FAILED;
-    }
-  }
-
-  void* ptr = VA(area->base << LOG_FRAME_SIZE);
-
-  if (area->length == frames)
-  {
-    area->free = false;
-    area->prot = prot;
-    area->flags = flags;
-    area->file = file;
-    area->offset = offset;
-    area->anonymous = anonymous;
-    area->coverage = coverage(anonymous, offset, frames);
-  } else
-  {
-    *prev = new VirtualMemoryArea{
-      area, false, area->base, frames, prot, flags, file, offset, anonymous, coverage(anonymous, offset, frames)
-    };
-    area->base += frames;
-    area->length -= frames;
-  }
-
-  return ptr;
+  VirtualMemoryArea *area = carve(as, base, frames);
+  area->free = false;
+  area->prot = prot;
+  area->flags = flags;
+  area->file = file;
+  area->offset = offset;
+  area->anonymous = anonymous;
+  area->coverage = coverage(anonymous, offset, frames);
+  return VA(base << LOG_FRAME_SIZE);
 }
 
 static SpinLock page_table_lock;
@@ -469,14 +536,21 @@ static sync<int> munmap_impl(void *addr, std::size_t length,
     frames -= 1; // already "freed" the first page
     if (frames == 0) co_return 0; // was only trying to free the null page apparently
   }
+  // Refuse before changing anything: failing halfway would leave VMAs free
+  // whose pages are still mapped.
+  if (base >= (VA_END >> LOG_FRAME_SIZE) || frames > (VA_END >> LOG_FRAME_SIZE) - base)
+  {
+    KPRINT("!!! Attempted to free beyond end of memory !!!\n");
+    co_return -1;
+  }
   uint64_t o_base = base;
   uint64_t o_frames = frames;
 
   auto proof = co_await process->as->vma_list_lock;
 
-  VirtualMemoryArea *memory_areas = process->as->memory_areas;
+  impl::AddressSpace *as = process->as.operator->();
 
-  VirtualMemoryArea *area = find_vma(memory_areas, base);
+  VirtualMemoryArea *area = vma_find(as, base);
 
   // when munmapping VMA, keep data to pass to PTE logic
   struct UnmapRange {
@@ -495,7 +569,7 @@ static sync<int> munmap_impl(void *addr, std::size_t length,
     {
       frames -= area->length - (base - area->base);
       base = area->base + area->length;
-      area = area->next;
+      area = vma_next(as, area);
 
       if (area == nullptr)
       {
@@ -505,28 +579,10 @@ static sync<int> munmap_impl(void *addr, std::size_t length,
       if (area->free) continue; // we assume not free below
     }
 
-    uint64_t before = base - area->base;
     bool contained = area->base+area->length >= base + frames;
-    uint64_t after = (area->base+area->length) - (base+frames);
 
-    if (before > 0) {
-      area->next = new VirtualMemoryArea{
-        area->next, false, area->base+before, area->length-before, area->prot, area->flags, area->file, area->offset+before*FRAME_SIZE, area->anonymous,
-        coverage(area->anonymous, area->offset+before*FRAME_SIZE, area->length-before)
-      };
-      area->length = before;
-      area->coverage = coverage(area->anonymous, area->offset, before);
-      area = area->next;
-    }
-
-    if (contained && after > 0)
-    {
-      area->next = new VirtualMemoryArea{
-        area->next, false, area->base+frames, after, area->prot, area->flags, area->file, area->offset+frames*FRAME_SIZE, area->anonymous,
-        coverage(area->anonymous, area->offset+frames*FRAME_SIZE, after)
-      };
-      area->length = frames;
-    }
+    if (base > area->base) area = vma_split(as, base);
+    if (contained && area->base+area->length > base + frames) vma_split(as, base + frames);
 
     actually_freed = new UnmapRange{actually_freed, area->base << LOG_FRAME_SIZE,
                                     area->length, area->file, area->offset, area->flags};
@@ -537,28 +593,21 @@ static sync<int> munmap_impl(void *addr, std::size_t length,
 
     if (!contained)
     {
-      base = area->next->base;
       frames -= area->length;
-      area = area->next;
+      area = vma_next(as, area);
 
       if (area == nullptr)
       {
         KPRINT("!!! Attempted to free beyond end of memory !!!\n");
         co_return -1;
       }
+      base = area->base;
     }
   }
 
-  for (auto *a = memory_areas; a && a->next;)
-  {
-    if (a->free && a->next->free)
-    {
-      a->length += a->next->length;
-      auto *n = a->next->next;
-      delete a->next;
-      a->next = n;
-    } else a = a->next;
-  }
+  // Only the holes just made can touch another hole: merge around them.
+  for (auto *a = vma_find(as, o_base); a && a->base < o_base + o_frames; a = vma_next(as, a))
+    a = vma_merge(as, a);
 
   for (auto *r = actually_freed; r; r = r->next)
   {
@@ -577,9 +626,10 @@ static sync<int> munmap_impl(void *addr, std::size_t length,
   // mapper nor a fault may observe the temporary hole.
   if (replacement) {
     auto *r = replacement;
-    ASSERT(reserve_area(process->as.operator->(), addr, r->length, r->prot,
+    ASSERT(reserve_area(as, addr, r->length, r->prot,
                         r->flags, r->file, r->offset, r->anonymous) == addr);
   }
+  vma_check(as);
   // drop the VMA lock before sleeping on shootdown so other cores can fault
   proof.unlock();
   // IF=0 from syscall/page-fault gates; other cores need us to ack their
@@ -617,6 +667,10 @@ static VMM::PageTableEntry* find_entry(VPN vpn, VMM::PageTableEntry *root = null
   VMM::PageTableEntry *entry = layer + ((index & mask) >> 27);
   if (!entry->present) return nullptr;
   return entry;
+}
+
+bool VMM::page_present(impl::AddressSpace *as, uint64_t vpn) {
+  return find_entry(VPN{vpn}, (VMM::PageTableEntry*)as->cr3) != nullptr;
 }
 
 uint64_t VMM::physical_address(uintptr_t addr) {
@@ -658,16 +712,11 @@ sync<void> VMM::copy_address_space(StrongRef<impl::AddressSpace> src, StrongRef<
 
   auto proof = co_await src->vma_list_lock;
 
-  delete dst->memory_areas;
-  VirtualMemoryArea **link = &dst->memory_areas;
-  for (VirtualMemoryArea *a = src->memory_areas; a; a = a->next)
-  {
-    *link = new VirtualMemoryArea{nullptr, a->free, a->base, a->length, a->prot, a->flags, a->file, a->offset, a->anonymous, a->coverage};
-    link = &(*link)->next;
-  }
+  vma_clone(dst.operator->(), src.operator->());
+  vma_check(dst.operator->());
 
   // the parent's cr3 is active here, so gather what the child needs in one pass
-  for (VirtualMemoryArea *a = src->memory_areas; a; a = a->next)
+  for (VirtualMemoryArea *a = vma_first(src.operator->()); a; a = vma_next(src.operator->(), a))
   {
     if (a->free) continue;
 
@@ -766,7 +815,7 @@ sync<void> VMM::truncate_file(StrongRef<Node> file, uint32_t length) {
     for (auto *s = spaces; s; s = s->next) {
       // reset() leaves no VMAs before destroy() frees the page-table root.
       auto *root = (PageTableEntry*)s->as->cr3;
-      for (auto *a = s->as->memory_areas; a; a = a->next) {
+      for (auto *a = vma_first(s->as.operator->()); a; a = vma_next(s->as.operator->(), a)) {
         if (a->free || a->file != file) continue;
         uint64_t start = a->offset / FRAME_SIZE;
         uint64_t skip = first_removed > start ? min(a->length, first_removed - start) : 0;
@@ -873,8 +922,8 @@ static sync<void> pageFault(uintptr_t cr2, impl::PageFaultTrapFrame *trap_frame,
 
   auto vma_lock = co_await as->vma_list_lock;
 
-  VMM::VirtualMemoryArea *area = as->memory_areas && cr2 >= VMM::VA_START.va() && cr2 < VMM::VA_END
-      ? VMM::find_vma(as->memory_areas, vpn.vpn()) : nullptr;
+  VMM::VirtualMemoryArea *area = VMM::vma_alive(as.operator->()) && cr2 >= VMM::VA_START.va() && cr2 < VMM::VA_END
+      ? VMM::vma_find(as.operator->(), vpn.vpn()) : nullptr;
   if (!area || area->free || vpn.vpn() < area->base || vpn.vpn() >= area->base + area->length)
   {
     signal = 11; code = 1;
@@ -1127,18 +1176,15 @@ sync<void> VMM::reset(StrongRef<impl::AddressSpace> as) {
   auto *list = new DeferredFreeList();
 
   auto proof = co_await as->vma_list_lock;
-  for (VirtualMemoryArea *a = as->memory_areas; a;) {
-    VirtualMemoryArea *next = a->next;
-    if (!a->free)
-    {
+  if (vma_alive(as.operator->())) {
+    for (VirtualMemoryArea *a = vma_first(as.operator->()); a; a = vma_next(as.operator->(), a)) {
+      if (a->free) continue;
       if (a->file != nullptr && (a->flags & MAP_SHARED)) co_await write_back(VPN{a->base}, a->length, a->file, a->offset, root);
       LockGuard g(page_table_lock);
       unmap(root, 0, a->base, a->length, a->file, a->offset, list);
     }
-    delete a;
-    a = next;
   }
-  as->memory_areas = nullptr;
+  vma_clear(as.operator->());
   co_await release_pages(list);
   proof.unlock();
 

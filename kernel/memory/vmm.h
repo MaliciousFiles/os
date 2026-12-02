@@ -132,12 +132,59 @@ struct VirtualMemoryArea
   StrongRef<SharedAnonymous::Range> coverage{};
 };
 
-// Last VMA with base <= vpn (allocated region or free hole).
-inline VirtualMemoryArea *find_vma(VirtualMemoryArea *area, uint64_t vpn) {
-  while (area->next != nullptr && area->next->base <= vpn)
-    area = area->next;
-  return area;
-}
+} // namespace VMM
+
+namespace impl { class AddressSpace; }
+
+/*
+ * The VMA set: every way of reading or changing an address space's VMAs.
+ *
+ * The VMAs cover [VA_START, VA_END) exactly, in base order, with free holes as
+ * nodes of their own and never two free holes next to each other. Nothing
+ * outside these functions should depend on how they're stored (a sorted list
+ * today, a tree later).
+ *
+ * The caller holds as->vma_list_lock. None of these suspend, so they're safe
+ * to call between co_awaits without the set changing under you. Failure is
+ * nullptr (or 0 for find_free).
+ */
+namespace VMM {
+// Last VMA with base <= vpn (allocated region or free hole); the first VMA if
+// vpn is below VA_START. The VMA contains vpn iff vpn < base + length.
+VirtualMemoryArea *vma_find(impl::AddressSpace *as, uint64_t vpn);
+// In base order; vma_next is nullptr after the last one.
+VirtualMemoryArea *vma_first(impl::AddressSpace *as);
+VirtualMemoryArea *vma_next(impl::AddressSpace *as, VirtualMemoryArea *area);
+// false once reset() tore the address space down (until vma_init).
+bool vma_alive(impl::AddressSpace *as);
+// Is [base, base + frames) inside one free hole?
+bool range_is_free(impl::AddressSpace *as, uint64_t base, uint64_t frames);
+// Lowest base >= hint where frames free pages fit, 0 if none.
+uint64_t find_free(impl::AddressSpace *as, uint64_t frames, uint64_t hint);
+// Splits a free hole so [base, base + frames) is a VMA of its own and returns
+// it, still free: the caller fills in free = false, prot, flags, ... .
+// Requires range_is_free(as, base, frames).
+VirtualMemoryArea *carve(impl::AddressSpace *as, uint64_t base, uint64_t frames);
+// Makes a VMA boundary at vpn and returns the VMA that starts there. The second
+// half keeps everything, with its file/anonymous offset moved forward, and
+// each half of a shared anonymous mapping gets its own coverage. nullptr if
+// vpn is outside [VA_START, VA_END) (those boundaries always exist).
+VirtualMemoryArea *vma_split(impl::AddressSpace *as, uint64_t vpn);
+// Can b, the VMA right after a, be folded into a? Only two free holes, for now.
+bool vma_mergeable(const VirtualMemoryArea *a, const VirtualMemoryArea *b);
+// Folds area into the VMA before it and the VMAs after it while they're
+// mergeable; returns the VMA that now holds area (area itself may be deleted).
+VirtualMemoryArea *vma_merge(impl::AddressSpace *as, VirtualMemoryArea *area);
+// One free hole covering everything / no VMAs at all (vma_alive is false).
+void vma_init(impl::AddressSpace *as);
+void vma_clear(impl::AddressSpace *as);
+// dst's VMAs become a copy of src's (fork). dst must be empty or vma_init'd.
+void vma_clone(impl::AddressSpace *dst, impl::AddressSpace *src);
+// Does as's page table map vpn? Works whichever address space is loaded.
+bool page_present(impl::AddressSpace *as, uint64_t vpn);
+// Panics unless the invariants above hold. Called after every mmap, munmap
+// and fork when built with -DVMA_CHECK (make clean; make UTCS_OPTS=-DVMA_CHECK).
+void vma_check(impl::AddressSpace *as);
 } // namespace VMM
 
 namespace impl {
