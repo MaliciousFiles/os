@@ -36,4 +36,5 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd,
 // Unmaps the pages in [addr, addr + length). Returns 0, or -1 with errno
 // EINVAL for a bad range (unaligned, empty, outside user memory). Like on
 // Linux, a range with nothing mapped in it is fine.
+int mprotect(void *addr, size_t length, int prot);
 int munmap(void *addr, size_t length);

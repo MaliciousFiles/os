@@ -66,6 +66,7 @@ constexpr uint64_t PIPE2 = 293;      // pipe2(pipefd[2], flags)
 constexpr uint64_t EXECVEAT = 322;   // execveat(dirfd, path, argv, envp,
                                      //      flags)
 constexpr uint64_t CLONE3 = 435;     // clone3(args, size), threads only
+constexpr uint64_t MPROTECT = 10;
 
 // open/openat's flags (Linux's values). Ignores permissions and write to
 // files.
@@ -116,6 +117,7 @@ constexpr int64_t ESRCH = -3;
 constexpr int64_t EBADF = -9;
 constexpr int64_t ECHILD = -10;
 constexpr int64_t EAGAIN = -11;
+constexpr int64_t ENOMEM = -12;
 constexpr int64_t EACCES = -13;
 constexpr int64_t EFAULT = -14;
 constexpr int64_t EEXIST = -17;

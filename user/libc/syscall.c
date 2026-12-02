@@ -138,6 +138,10 @@ int reboot(int magic1, int magic2, int command, void *argument) {
 
 int sched_yield(void) { return (int)syscall(SYS_sched_yield, 0, 0, 0, 0, 0, 0); }
 
+int mprotect(void *addr, size_t length, int prot) {
+  return (int)syscall(SYS_mprotect, (long)addr, (long)length, prot, 0, 0, 0);
+}
+
 void _exit(int status) {
   __syscall(SYS_exit_group, status, 0, 0, 0, 0, 0);
   __builtin_unreachable();

@@ -90,6 +90,8 @@ constexpr int PROT_READ = 1;
 constexpr int PROT_WRITE = 2;
 constexpr int PROT_EXEC = 4;
 
+constexpr int VMA_DENY_WRITE = 1 << 29;
+
 constexpr int MAP_SHARED = 0x01;
 constexpr int MAP_PRIVATE = 0x02;
 constexpr int MAP_FIXED = 0x10;
@@ -210,6 +212,7 @@ extern sync<void *> mmap(void *addr, std::size_t length,
                          uint64_t offset);
 
 /* read the munmap spec for details on corner cases */
+extern sync<int> mprotect(uintptr_t addr, std::size_t length, int prot);
 extern sync<int> munmap(void *addr, std::size_t length);
 extern sync<void> truncate_file(StrongRef<Node> file, uint32_t length);
 // Returns the number of bytes not copied on a user-memory fault (zero on success).
