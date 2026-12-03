@@ -284,7 +284,6 @@ struct PacketQueue {
   }
 };
 
-
 constexpr uint32_t NET_HEADER_BYTES = 12;
 
 struct Mac {
@@ -306,7 +305,7 @@ struct [[gnu::packed]] ArpPacket {
   uint16_t protocol_type; // ETHERTYPE_IPV4
   uint8_t hardware_len;
   uint8_t protocol_len;
-  uint16_t op;            // ARP_REQUEST or ARP_REPLY
+  uint16_t op; // ARP_REQUEST or ARP_REPLY
   Mac sender_mac;
   uint32_t sender_ip;
   Mac target_mac;
@@ -406,7 +405,7 @@ private:
     UniqueRef<Packet> packet; // empty = free slot
   };
 
-   // packets waiting for an ARP reply
+  // packets waiting for an ARP reply
 
   Waiting waiting[8];
   // adds the Ethernet and virtio headers and gives the frame to the card
@@ -468,7 +467,7 @@ private:
   }
 };
 
-//check for received frames each ms, sleeps if not 
+// check for received frames each ms, sleeps if not
 async<void> rx_task(VirtioNet *nic) {
   while (true) {
     nic->poll_rx();
