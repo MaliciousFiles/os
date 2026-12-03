@@ -52,6 +52,7 @@ constexpr int IPPROTO_TCP = 6;
 constexpr int IPPROTO_UDP = 17;
 
 // send/recv flags
+constexpr int MSG_OOB = 0x1;
 constexpr int MSG_PEEK = 0x2;
 constexpr int MSG_TRUNC = 0x20;
 constexpr int MSG_DONTWAIT = 0x40;
@@ -201,6 +202,7 @@ public:
   void set_error(int64_t error) { __atomic_store_n(&pending_error, error, __ATOMIC_RELEASE); }
   int64_t take_error() { return __atomic_exchange_n(&pending_error, 0, __ATOMIC_ACQ_REL); }
   [[nodiscard]] bool has_error() const { return __atomic_load_n(&pending_error, __ATOMIC_ACQUIRE) != 0; }
+  static void signal_pipe(int flags);
 
 protected:
   // The SOL_SOCKET options this layer only stores (and reports back). A

@@ -86,6 +86,7 @@ public:
         }
     };
 private:
+    struct SegOptions { uint16_t mss = 0; int8_t wscale = -1; };
     enum State { ESTABLISHED, SYN_SENT, SYN_RECV, FIN_WAIT1, FIN_WAIT2, TIME_WAIT, CLOSE, CLOSE_WAIT, LAST_ACK, LISTEN, CLOSING };
 
     State state = CLOSE;
@@ -134,7 +135,26 @@ private:
     uint32_t snd_una = 0; // oldest unacknowledged sequence number
     uint32_t snd_nxt = 0; // next sequence number to send
     uint32_t snd_wnd = 0; // peer's advertised window
+    uint32_t snd_wl1 = 0, snd_wl2 = 0;
     uint32_t rcv_nxt = 0; // next sequence number we expect
+    uint8_t rcv_scale = 7, snd_scale = 0; // up to 4 MiB receive buffers
+    bool scale_offered = false, scale_enabled = false, peer_syn_seen = false;
+
+    bool snd_urgent = false;
+    uint32_t snd_urg_end = 0; // BSD/Linux: pointer is one byte past the urgent byte
+    bool urg_valid = false, urg_ready = false, urg_consumed = false;
+    uint32_t urg_seq = 0, read_seq = 0;
+    uint8_t urg_byte = 0;
+    struct UrgSkip { uint32_t seq; UrgSkip *next; };
+    UrgSkip *urg_skips = nullptr; // bytes already consumed through MSG_OOB
+    uint32_t urg_skip_count = 0;
+    void clear_urgent();
+    void note_urgent(const TcpHeader &h);
+    void capture_urgent(Packet &packet, uint32_t seq);
+    bool oob_inline();
+    uint64_t normal_available();
+    uint64_t read_normal(IoBuffer &data, uint64_t at, uint64_t n, bool peek, bool &boundary);
+    void negotiate_scale(const SegOptions &opts);
 
     // congestion control (NewReno, RFC 5681/6582), bytes
     uint32_t snd_max = 0;       // highest snd_nxt sent; RTO rewinds snd_nxt to snd_una
@@ -218,7 +238,6 @@ private:
     uint32_t payload_mss(); // peer MSS, route MTU, IP options, packet capacity
 
     // 0 = absent
-    struct SegOptions { uint16_t mss = 0; };
     static bool parse_options(const uint8_t *p, uint32_t len, SegOptions &out);
 
     // listener side, aq_lock
@@ -290,7 +309,7 @@ private:
     }
 
     // caller holds tcb_lock
-    uint16_t compute_rcv_wnd() {
+    uint16_t compute_rcv_wnd(bool syn = false) {
         uint32_t free_space = rcv_free_space();
         {
             LockGuard g{tcp_options_lock};
@@ -303,13 +322,10 @@ private:
 
         // never move the right edge backward
         uint32_t old_wnd = ((int32_t)(buf_right_edge - rcv_nxt) > 0) ? (buf_right_edge - rcv_nxt) : 0;
-        uint32_t wnd = std::min(std::max(free_space, old_wnd), MAX_WIRE_WND);
-
-        // update right edge
-        auto wire_wnd = (uint16_t)wnd;
-        if ((int32_t)((buf_right_edge + wire_wnd) - rcv_nxt) > 0) {
-            buf_right_edge = rcv_nxt + wire_wnd;
-        }
+        uint8_t shift = !syn && scale_enabled ? rcv_scale : 0;
+        uint32_t wnd = std::min(std::max(free_space, old_wnd), MAX_WIRE_WND << shift);
+        auto wire_wnd = uint16_t(wnd >> shift);
+        buf_right_edge = rcv_nxt + (uint32_t(wire_wnd) << shift); // scaling can round down < one quantum
 
         return wire_wnd;
     }
@@ -345,7 +361,8 @@ private:
     UniqueRef<Packet> prepare_packet_at(uint32_t seq, uint8_t flags, UniqueRef<Packet> payload = {}, uint16_t mss = 0);
     static UniqueRef<Packet> build_segment(Ipv4Addr src_ip, uint16_t src_port, Ipv4Addr dst_ip, uint16_t dst_port,
                                            uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
-                                           UniqueRef<Packet> payload = {}, uint16_t mss = 0);
+                                           UniqueRef<Packet> payload = {}, uint16_t mss = 0, int wscale = -1,
+                                           uint16_t urg_ptr = 0);
     static void send_rst(const TcpHeader &h, uint32_t data_len, const Ipv4Info &info);
 
     void handle_packet(UniqueRef<Packet> packet, TcpHeader header, const SegOptions &opts, const Ipv4Info &info);
@@ -397,6 +414,7 @@ private:
     uint32_t mask_locked();
 public:
     ~TcpSocketFile() override {
+        clear_urgent();
         while (ooo_head) {
             auto *next = ooo_head->next;
             delete ooo_head;

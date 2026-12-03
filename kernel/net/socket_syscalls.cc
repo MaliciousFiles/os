@@ -80,6 +80,7 @@ sync<int64_t> send(SocketFile *socket, const char *buf, uint64_t len, int flags,
     uint64_t copied = data.copy_from_user(buf + total, n);
     if (copied == 0 && n > 0) co_return total ? int64_t(total) : Syscall::EFAULT;
     int64_t sent = co_await socket->sendto(data, copied, flags, dest);
+    if (sent == Syscall::EPIPE) SocketFile::signal_pipe(flags);
     if (sent < 0) co_return total ? int64_t(total) : sent;
     total += uint64_t(sent);
     if (uint64_t(sent) < n) break; // short (would block, or a fault part way)

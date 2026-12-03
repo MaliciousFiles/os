@@ -5,7 +5,6 @@
 #include "net/byte_order.h"
 
 // TODO: impl all sockopts
-// TODO: window scale shift factor?
 // TODO: other TCP options?
 namespace Net {
 constexpr uint32_t PORTS = 65536;
@@ -107,6 +106,9 @@ bool TcpSocketFile::parse_options(const uint8_t *p, uint32_t len, SegOptions &ou
         if (kind == 2) { // MSS
             if (olen != 4) return false;
             out.mss = (uint16_t)((p[i + 2] << 8) | p[i + 3]);
+        } else if (kind == 3) {
+            if (olen != 3) return false;
+            out.wscale = std::min<uint8_t>(p[i + 2], 14);
         }
         i += olen;
     }
@@ -115,10 +117,10 @@ bool TcpSocketFile::parse_options(const uint8_t *p, uint32_t len, SegOptions &ou
 
 UniqueRef<Packet> TcpSocketFile::build_segment(Ipv4Addr src_ip, uint16_t src_port, Ipv4Addr dst_ip, uint16_t dst_port,
                                                uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
-                                               UniqueRef<Packet> payload, uint16_t mss) {
+                                               UniqueRef<Packet> payload, uint16_t mss, int wscale, uint16_t urg_ptr) {
     UniqueRef<Packet> packet = payload == nullptr ? UniqueRef{new Packet} : payload;
 
-    uint32_t opt_len = mss ? 4 : 0;
+    uint32_t opt_len = (mss ? 4 : 0) + (wscale >= 0 ? 4 : 0);
     auto *h = (TcpHeader*)packet->prepend(sizeof(TcpHeader) + opt_len);
 
     h->src_port = hton16(src_port);
@@ -136,10 +138,17 @@ UniqueRef<Packet> TcpSocketFile::build_segment(Ipv4Addr src_ip, uint16_t src_por
         o[2] = mss >> 8;
         o[3] = mss & 0xFF;
     }
+    if (wscale >= 0) {
+        auto *o = (uint8_t*)(h + 1) + (mss ? 4 : 0);
+        o[0] = 1; // NOP, window scale
+        o[1] = 3;
+        o[2] = 3;
+        o[3] = wscale;
+    }
 
     h->cwr = flags & CWR;
     h->ece = flags & ECE;
-    h->urg = flags & URG;
+    h->urg = urg_ptr != 0;
     h->ack = flags & ACK;
     h->psh = flags & PSH;
     h->rst = flags & RST;
@@ -147,13 +156,19 @@ UniqueRef<Packet> TcpSocketFile::build_segment(Ipv4Addr src_ip, uint16_t src_por
     h->fin = flags & FIN;
 
     h->window = hton16(window);
-    h->urg_ptr = 0; // todo?
+    h->urg_ptr = hton16(urg_ptr);
 
     h->checksum = 0;
     uint16_t tcp_length = packet->length();
     h->checksum = checksum_finish(checksum_add(h, tcp_length, pseudo_header_sum(src_ip, dst_ip, PROTO_TCP, tcp_length)));
 
     return packet;
+}
+
+void TcpSocketFile::negotiate_scale(const SegOptions &opts) {
+    peer_syn_seen = true;
+    scale_enabled = scale_offered && opts.wscale >= 0;
+    snd_scale = scale_enabled ? opts.wscale : 0;
 }
 
 // need to RST a segment that doesn't have a socket. h is host-order
@@ -236,6 +251,97 @@ uint32_t TcpSocketFile::send_room() {
     return unsent >= lowat ? 0 : std::min(snd_free_space(), lowat - unsent);
 }
 
+bool TcpSocketFile::oob_inline() {
+    LockGuard g{options_lock};
+    return options.oobinline;
+}
+
+uint64_t TcpSocketFile::normal_available() {
+    uint64_t count = rcv_queue.size();
+    for (auto *s = urg_skips; s; s = s->next) {
+        if (seq_ge(s->seq, read_seq) && s->seq - read_seq < rcv_queue.size()) --count;
+    }
+    if (urg_valid && !urg_consumed && !oob_inline() && seq_ge(urg_seq, read_seq)
+        && urg_seq - read_seq < rcv_queue.size()) --count;
+    return count;
+}
+
+void TcpSocketFile::clear_urgent() {
+    while (urg_skips) {
+        auto *s = urg_skips;
+        urg_skips = s->next;
+        delete s;
+    }
+    urg_skip_count = 0;
+    snd_urgent = urg_valid = urg_ready = urg_consumed = false;
+    snd_urg_end = urg_seq = read_seq = 0;
+}
+
+void TcpSocketFile::note_urgent(const TcpHeader &h) {
+    if (!h.urg || !h.urg_ptr || rd_shut || rcv_fin) return;
+    uint32_t seq = h.seq_num + h.urg_ptr - 1;
+    if (seq_lt(seq, read_seq) || (urg_valid && !seq_lt(urg_seq, seq))) return;
+    urg_seq = seq;
+    urg_valid = true;
+    urg_ready = urg_consumed = false;
+    uint32_t offset = seq - read_seq;
+    if (offset < rcv_queue.size()) {
+        rcv_queue.peek(offset, 1, [this](const char *p, uint64_t) { urg_byte = *p; });
+        urg_ready = true;
+    }
+    for (auto *s = ooo_head; s; s = s->next) capture_urgent(*s->packet.operator->(), s->seq);
+    has_data.trigger();
+    poll_queue.notify(mask_locked());
+}
+
+void TcpSocketFile::capture_urgent(Packet &packet, uint32_t seq) {
+    if (!urg_valid || urg_ready || seq_lt(urg_seq, seq) || urg_seq - seq >= packet.length()) return;
+    urg_byte = packet.data()[urg_seq - seq];
+    urg_ready = true;
+    has_data.trigger();
+    poll_queue.notify(mask_locked());
+}
+
+// Keep sequence offsets intact in ByteQueue; OOB reads leave a bounded skip marker.
+uint64_t TcpSocketFile::read_normal(IoBuffer &data, uint64_t at, uint64_t n, bool peek, bool &boundary) {
+    bool inlined = oob_inline();
+    uint64_t skip = 0;
+    while (skip < rcv_queue.size()) {
+        uint32_t seq = read_seq + skip;
+        bool omit = urg_valid && urg_seq == seq && !inlined;
+        for (auto *s = urg_skips; s; s = s->next) if (s->seq == seq) omit = true;
+        if (!omit) break;
+        ++skip;
+    }
+
+    uint32_t start = read_seq + skip;
+    n = std::min(n, rcv_queue.size() - skip);
+    auto stop_at = [&](uint32_t seq) {
+        if (seq_lt(start, seq) && seq - start <= n) { n = seq - start; boundary = true; }
+    };
+    if (urg_valid) stop_at(urg_seq);
+    for (auto *s = urg_skips; s; s = s->next) stop_at(s->seq);
+    uint64_t copied = rcv_queue.peek(skip, n, [&data, &at](const char *p, uint64_t count) {
+        data.write(at, p, count);
+        at += count;
+    });
+    if (!peek) {
+        rcv_queue.discard(skip + copied);
+        read_seq += skip + copied;
+        if (urg_valid && seq_lt(urg_seq, read_seq)) urg_valid = urg_ready = false;
+        auto **p = &urg_skips;
+        while (*p) {
+            if (seq_lt((*p)->seq, read_seq)) {
+                auto *old = *p;
+                *p = old->next;
+                delete old;
+                --urg_skip_count;
+            } else p = &(*p)->next;
+        }
+    }
+    return copied;
+}
+
 // dest ignored, like Linux
 sync<int64_t> TcpSocketFile::sendto(const IoBuffer &data, uint64_t len, int flags, const SockAddr *) {
     uint64_t sent = 0;
@@ -270,7 +376,11 @@ sync<int64_t> TcpSocketFile::sendto(const IoBuffer &data, uint64_t len, int flag
             data.read(sent, dst, count);
             sent += count;
         });
-        try_send();
+        if (flags & MSG_OOB) {
+            snd_urgent = true;
+            snd_urg_end = snd_una + snd_queue.size();
+        }
+        try_send(flags & MSG_OOB);
     }
 }
 
@@ -281,19 +391,31 @@ sync<int64_t> TcpSocketFile::recvfrom(IoBuffer &data, uint64_t len, int flags, S
     TimedWait wait{*this, false};
 
     LockGuard g{tcb_lock};
+    if (flags & MSG_OOB) {
+        if (oob_inline() || !urg_valid || urg_consumed) co_return Syscall::EINVAL;
+        if (!urg_ready) co_return Syscall::EAGAIN;
+        if (!(flags & MSG_PEEK)) {
+            if (urg_skip_count >= 64) co_return Syscall::EAGAIN; // drain normal data before more OOB reads
+            urg_skips = new UrgSkip{urg_seq, urg_skips};
+            ++urg_skip_count;
+            urg_consumed = true;
+        }
+        data.write(0, &urg_byte, 1);
+        if (src) *src = from_inet(dst_ip, dst_port);
+        poll_queue.notify(mask_locked());
+        co_return 1;
+    }
     uint64_t target = waitall ? len : std::min<uint64_t>(len, read_lowat());
     if (flags & MSG_DONTWAIT) target = 1;
     while (true) {
-        bool peek_wait = (flags & MSG_PEEK) && rcv_queue.size() < target
+        bool peek_wait = (flags & MSG_PEEK) && normal_available() < target
                          && !has_error() && !rcv_fin && !rd_shut && !wait.expired();
         if (!rcv_queue.empty() && !peek_wait) {
-            uint64_t n = rcv_queue.peek(0, len - got, [&data, &got](const char *bytes, uint64_t count) mutable {
-                data.write(got, bytes, count);
-                got += count;
-            });
-            if (flags & MSG_PEEK) break;
-            rcv_queue.discard(n);
-            maybe_send_window_update();
+            bool boundary = false;
+            uint64_t n = read_normal(data, got, len - got, flags & MSG_PEEK, boundary);
+            got += n;
+            if ((boundary && got) || ((flags & MSG_PEEK) && n)) break;
+            if (!(flags & MSG_PEEK)) maybe_send_window_update();
         }
         if (got >= target) break;
 
@@ -330,7 +452,8 @@ uint32_t TcpSocketFile::poll_mask() {
 uint32_t TcpSocketFile::mask_locked() {
     uint32_t mask = 0;
     if (has_error()) mask |= Poll::ERR;
-    if (rcv_queue.size() >= read_lowat() || rcv_fin || rd_shut) mask |= Poll::IN | Poll::RDNORM;
+    if (urg_valid && urg_ready && !urg_consumed) mask |= Poll::PRI;
+    if (normal_available() >= read_lowat() || rcv_fin || rd_shut) mask |= Poll::IN | Poll::RDNORM;
     if (rcv_fin) mask |= Poll::RDHUP;
     if ((rcv_fin && fin_pending) || (state == CLOSE && was_connected)) mask |= Poll::HUP;
 
@@ -559,6 +682,11 @@ sync<int64_t> TcpSocketFile::connect(const SockAddr &addr, bool nonblock) {
     fin_pending = fin_sent = fin_ever = rcv_fin = rd_shut = false;
     was_connected = false;
     rcv_nxt = buf_right_edge = 0;
+    clear_urgent();
+    snd_wl1 = snd_wl2 = 0;
+    snd_scale = 0;
+    scale_offered = true;
+    scale_enabled = peer_syn_seen = false;
     rto = ms_to_tsc(1000);
     rto_retries = 0;
     rtt_timing = has_rtt = false;
@@ -629,6 +757,10 @@ void TcpSocketFile::disconnect() {
     rto = ms_to_tsc(1000);
     rto_due = close_due = linger_due = dack_due = ka_due = defer_due = 0;
     peer_mss = snd_mss = rcv_mss = DEFAULT_MSS;
+    clear_urgent();
+    snd_wl1 = snd_wl2 = 0;
+    snd_scale = 0;
+    scale_offered = scale_enabled = peer_syn_seen = false;
     cur_route = {};
     dst_ip = dst_port = 0;
     if (!explicit_bind || !explicit_key.src_port) {
@@ -656,6 +788,8 @@ int64_t TcpSocketFile::shutdown(int how) {
     if (how != SHUT_WR) {
         rd_shut = true;
         rcv_queue.clear();
+        read_seq = rcv_nxt;
+        urg_valid = urg_ready = false;
         has_data.trigger();
         maybe_send_window_update();
     }
@@ -743,8 +877,13 @@ int64_t TcpSocketFile::send_syn_ack(const Route &r, const TcpHeader &header, con
 
     init_iss();
     rcv_nxt = header.seq_num + 1;
+    read_seq = rcv_nxt;
     buf_right_edge = rcv_nxt;
     snd_wnd = header.window;
+    snd_wl1 = header.seq_num;
+    snd_wl2 = 0;
+    scale_offered = opts.wscale >= 0;
+    negotiate_scale(opts);
     rcv_mss = route_mss();
     peer_mss = opts.mss ? opts.mss : DEFAULT_MSS;
     snd_mss = std::min<uint32_t>(peer_mss, rcv_mss);
@@ -948,8 +1087,12 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
         }
         if (header.syn) {
             rcv_nxt = header.seq_num + 1;
+            read_seq = rcv_nxt;
             buf_right_edge = rcv_nxt;
             snd_wnd = header.window;
+            snd_wl1 = header.seq_num;
+            snd_wl2 = header.ack ? header.ack_num : 0;
+            negotiate_scale(opts);
             peer_mss = opts.mss ? opts.mss : DEFAULT_MSS;
             snd_mss = std::min<uint32_t>(peer_mss, rcv_mss);
             save_syn_payload(packet, header, info);
@@ -1000,12 +1143,14 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
                 return;
             }
 
+            snd_wnd = uint32_t(header.window) << (!header.syn && scale_enabled ? snd_scale : 0);
+            snd_wl1 = header.seq_num;
+            snd_wl2 = header.ack_num;
             if (child && defer_due && rdtsc() < defer_due && !packet->length() && !header.fin && syn_payload == nullptr) {
                 defer_acked = true;
                 arm_timer();
                 return;
             }
-            snd_wnd = header.window;
             if (!child) {
                 snd_una = header.ack_num;
                 establish();
@@ -1016,7 +1161,11 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
                     transmit(prepare_packet(ACK));
                 } else process_segment(packet, header, info);
             } else if (complete_passive_open()) {
-                if (header.syn) { header.syn = false; ++header.seq_num; }
+                if (header.syn) {
+                    header.syn = false;
+                    ++header.seq_num;
+                    if (header.urg && header.urg_ptr) --header.urg_ptr;
+                }
                 process_segment(packet, header, info);
             }
         }
@@ -1038,9 +1187,10 @@ void TcpSocketFile::deliver_syn_payload() {
     TcpHeader header = syn_header;
     header.syn = false;
     ++header.seq_num; // SYN's sequence number precedes its payload
+    if (header.urg && header.urg_ptr) --header.urg_ptr;
     header.ack = true;
     header.ack_num = snd_una; // already validated by the handshake
-    header.window = snd_wnd;
+    header.window = snd_wnd >> (scale_enabled ? snd_scale : 0);
     process_segment(packet, header, syn_info);
 }
 
@@ -1116,6 +1266,7 @@ void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &
         uint32_t acked = h.ack_num - snd_una;
         snd_queue.discard(std::min<uint64_t>(acked, snd_queue.size())); // FIN has no byte
         snd_una = h.ack_num;
+        if (snd_urgent && seq_ge(snd_una, snd_urg_end)) snd_urgent = false;
         if (seq_lt(snd_nxt, snd_una)) { // originals got through after an RTO rewind
             snd_nxt = snd_una;
             if (fin_ever && snd_nxt == snd_max) fin_sent = true;
@@ -1148,17 +1299,21 @@ void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &
     }
     if (state == TIME_WAIT) return; // nothing new can arrive
     // RFC 5681 duplicate ACK: nothing new, data outstanding, same window
+    uint32_t window = uint32_t(h.window) << (scale_enabled ? snd_scale : 0);
     if (!advanced && h.ack_num == snd_una && snd_una != snd_max && packet->length() == 0 && !h.fin
-        && h.window == snd_wnd) {
+        && window == snd_wnd) {
         cc_on_dupack();
     }
-    if (seq_le(snd_una, h.ack_num)) {
-        snd_wnd = h.window; // TODO: SND.WL1/WL2
+    if (seq_le(snd_una, h.ack_num)
+        && (seq_lt(snd_wl1, h.seq_num) || (snd_wl1 == h.seq_num && seq_le(snd_wl2, h.ack_num)))) {
+        snd_wnd = window;
+        snd_wl1 = h.seq_num;
+        snd_wl2 = h.ack_num;
         if (snd_wnd == 0) rto_retries = 0; // answered a zero-window probe: peer's alive
     }
     try_send(); // window may have opened / Nagle released
 
-    // TODO: URG
+    note_urgent(h);
 
     // 6. data, 7. FIN
     uint32_t len = packet->length();
@@ -1186,6 +1341,8 @@ void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &
         packet->truncate(room);
         fin = false;
     }
+
+    capture_urgent(*packet.operator->(), seq);
 
     if (!seq_eq(seq, rcv_nxt)) {
         queue_ooo(seq, packet, fin);
@@ -1216,6 +1373,7 @@ void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &
 void TcpSocketFile::append_in_order(Packet &packet) {
     if (rd_shut) { // SHUT_RD: ack and discard
         rcv_nxt += packet.length();
+        read_seq = rcv_nxt;
         return;
     }
     const uint8_t *src = packet.data();
@@ -1269,7 +1427,7 @@ bool TcpSocketFile::drain_ooo() {
 void TcpSocketFile::maybe_send_window_update() {
     if (rcv_fin || (state != ESTABLISHED && state != FIN_WAIT1 && state != FIN_WAIT2)) return;
 
-    uint32_t new_edge = rcv_nxt + std::min(rcv_free_space(), MAX_WIRE_WND);
+    uint32_t new_edge = rcv_nxt + std::min(rcv_free_space(), MAX_WIRE_WND << (scale_enabled ? rcv_scale : 0));
     uint32_t thresh = std::min<uint32_t>(rcv_mss, buf_limit / 2); // SWS
     if (seq_lt(buf_right_edge, new_edge) && new_edge - buf_right_edge >= thresh) {
         transmit(prepare_packet(ACK));
@@ -1588,6 +1746,8 @@ int64_t TcpSocketFile::get_tcp_info(uint8_t *value, uint32_t &len) {
     info.tcpi_retransmits = std::min<uint32_t>(rto_retries, 255);
     info.tcpi_probes = std::min<uint32_t>(ka_probes, 255);
     info.tcpi_backoff = std::min<uint32_t>(rto_retries, 255);
+    info.tcpi_options = scale_enabled ? 4 : 0;
+    info.tcpi_wscale = scale_enabled ? snd_scale | (rcv_scale << 4) : 0;
     auto usec = [](uint64_t ticks) -> uint32_t {
         return std::min<uint64_t>(ticks / std::max<uint64_t>(Sys::tsc_hz / 1000000, 1), ~0u);
     };
@@ -1653,6 +1813,13 @@ UniqueRef<Packet> TcpSocketFile::prepare_packet_at(uint32_t seq, uint8_t flags, 
     unacked_bytes = 0;
     dack_due = 0;
     if (payload != nullptr && payload->length()) last_send = rdtsc();
-    return build_segment(src_ip, src_port, dst_ip, dst_port, seq, rcv_nxt, flags, compute_rcv_wnd(), payload, mss);
+    bool syn = flags & SYN;
+    int scale = syn && scale_offered && (!peer_syn_seen || scale_enabled) ? rcv_scale : -1;
+    uint16_t urg_ptr = 0;
+    if (!(flags & (SYN | RST)) && snd_urgent && seq_lt(seq, snd_urg_end) && snd_urg_end - seq <= 65535) {
+        urg_ptr = snd_urg_end - seq;
+    }
+    return build_segment(src_ip, src_port, dst_ip, dst_port, seq, rcv_nxt, flags, compute_rcv_wnd(syn), payload, mss,
+                         scale, urg_ptr);
 }
 }

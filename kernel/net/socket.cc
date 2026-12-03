@@ -149,11 +149,19 @@ sync<uint64_t> SocketFile::read(char *buf, uint64_t len) {
   co_return uint64_t(n);
 }
 
+void SocketFile::signal_pipe(int flags) {
+  if (flags & MSG_NOSIGNAL) return;
+  auto *t = impl::CCB::current()->current_thread;
+  if (t && t->process != nullptr) impl::PCB::send_signal(t->process->pid, 13, t->process->pid);
+}
+
 sync<uint64_t> SocketFile::write(char *buf, uint64_t len) {
   if (len > IoBuffer::MAX) len = IoBuffer::MAX;
   IoBuffer data{len};
   data.write(0, buf, len);
-  co_return uint64_t(co_await sendto(data, len, is_nonblocking() ? MSG_DONTWAIT : 0, nullptr));
+  int64_t result = co_await sendto(data, len, is_nonblocking() ? MSG_DONTWAIT : 0, nullptr);
+  if (result == Syscall::EPIPE) signal_pipe(0);
+  co_return uint64_t(result);
 }
 
 void register_socket_type(int domain, int type, CreateSocket create, CreateSocketPair create_pair) {
