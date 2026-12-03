@@ -1,1 +1,10 @@
 .idea/
+build/
+*.cycles
+*.debug
+*.diff
+*.failure
+*.out
+*.result
+*.time
+MINECRAFT.md
