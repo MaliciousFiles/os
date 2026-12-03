@@ -633,7 +633,7 @@ sync<uint64_t> dispatch(TCB *t) {
     int64_t result = t->process->fd_table.open_pair(readFile, writeFile, flags & Syscall::O_CLOEXEC, fds);
     if (result) co_return result;
     if (!write_user(pipefd, fds, sizeof(fds))) {
-      t->process->fd_table.close(fds[0]); t->process->fd_table.close(fds[1]);
+      co_await t->process->fd_table.close(fds[0]); co_await t->process->fd_table.close(fds[1]);
       co_return Syscall::EFAULT;
     }
     co_return 0;
@@ -642,7 +642,7 @@ sync<uint64_t> dispatch(TCB *t) {
     // close(fd)
     uint64_t fd = c.rdi;
 
-    co_return t->process->fd_table.close(fd) ? 0 : Syscall::EBADF;
+    co_return (co_await t->process->fd_table.close(fd)) ? 0 : Syscall::EBADF;
   }
   case Syscall::POLL: {
     // copied from man page

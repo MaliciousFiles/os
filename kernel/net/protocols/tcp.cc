@@ -16,6 +16,7 @@ constexpr uint64_t MIN_RTO_MS = 200;
 constexpr uint64_t CLOCK_G_MS = 10;
 constexpr uint32_t MAX_RETRIES = 15;    // Linux tcp_retries2
 constexpr uint32_t SYNACK_RETRIES = 5; // Linux tcp_synack_retries
+constexpr uint64_t TIME_WAIT_MS = 60000; // 2MSL, fixed like Linux
 
 // one per port, then the buckets are just each IP double-bound to that port
 SpinLock listening_lock;
@@ -179,10 +180,10 @@ sync<int64_t> TcpSocketFile::sendto(const IoBuffer &data, uint64_t len, int flag
             if (sent) co_return int64_t(sent);
             co_return was_connected ? Syscall::EPIPE : Syscall::ENOTCONN;
         }
-        // TODO: EPIPE after shutdown(SHUT_WR)
+        if (fin_pending) co_return sent ? int64_t(sent) : Syscall::EPIPE;
         if (sent == len) co_return int64_t(sent);
 
-        if (state != ESTABLISHED) { // handshake
+        if (state == SYN_SENT || state == SYN_RECV) { // handshake
             if (flags & MSG_DONTWAIT) co_return sent ? int64_t(sent) : Syscall::EAGAIN;
             co_await state_change.wait(tcb_lock);
             if (impl::current_thread_dead()) co_return sent ? int64_t(sent) : Syscall::EINTR;
@@ -228,11 +229,11 @@ sync<int64_t> TcpSocketFile::recvfrom(IoBuffer &data, uint64_t len, int flags, S
             if (got) break;
             co_return take_error();
         }
+        if (rcv_fin || rd_shut) break; // EOF
         if (state == CLOSE || state == LISTEN) {
             if (got || was_connected) break; // EOF after a reported reset
             co_return Syscall::ENOTCONN;
         }
-        // TODO: FIN received -> break (EOF)
         if (flags & MSG_DONTWAIT) {
             if (got) break;
             co_return Syscall::EAGAIN;
@@ -256,22 +257,17 @@ uint32_t TcpSocketFile::poll_mask() {
 uint32_t TcpSocketFile::mask_locked() {
     uint32_t mask = 0;
     if (has_error()) mask |= Poll::ERR;
-    if (!rcv_queue.empty()) mask |= Poll::IN | Poll::RDNORM;
+    if (!rcv_queue.empty() || rcv_fin || rd_shut) mask |= Poll::IN | Poll::RDNORM; // EOF is readable
+    if (rcv_fin) mask |= Poll::RDHUP;
+    if ((rcv_fin && fin_pending) || (state == CLOSE && was_connected)) mask |= Poll::HUP;
 
-    switch (state) {
-        case LISTEN: {
-            LockGuard g{aq_lock};
-            if (aq_head != nullptr) mask |= Poll::IN | Poll::RDNORM;
-            break;
-        }
-        case ESTABLISHED:
-            if (snd_free_space() >= (uint32_t)snd_limit / 3) mask |= Poll::OUT | Poll::WRNORM;
-            break;
-        case CLOSE:
-            if (was_connected) mask |= Poll::HUP;
-            break;
-        default:
-            break;
+    if (state == LISTEN) {
+        LockGuard g{aq_lock};
+        if (aq_head != nullptr) mask |= Poll::IN | Poll::RDNORM;
+    }
+    if ((state == ESTABLISHED || state == CLOSE_WAIT) && !fin_pending
+        && snd_free_space() >= (uint32_t)snd_limit / 3) {
+        mask |= Poll::OUT | Poll::WRNORM;
     }
     return mask;
 }
@@ -320,6 +316,7 @@ int64_t TcpSocketFile::bind_locked(const SockAddr &addr) {
 
     bound_key = two_hash();
     bindings.put(bound_key, StrongRef{self});
+    bound = true;
     return 0;
 }
 
@@ -338,6 +335,7 @@ int64_t TcpSocketFile::listen(int backlog) {
 
     LockGuard g2{aq_lock};
     backlog_length = backlog;
+    accepting = true;
     return 0;
 }
 
@@ -348,6 +346,7 @@ sync<int64_t> TcpSocketFile::accept(StrongRef<OpenFile> &out, SockAddr *peer, bo
         LockGuard g{aq_lock};
 
         if (aq_head == nullptr) {
+            if (state != LISTEN) co_return Syscall::EINVAL; // closed while waiting
             if (nonblock) co_return Syscall::EAGAIN;
             co_await aq_push.wait(aq_lock);
             continue;
@@ -369,11 +368,13 @@ sync<int64_t> TcpSocketFile::accept(StrongRef<OpenFile> &out, SockAddr *peer, bo
 }
 
 // called on the listener by a child that just reached ESTABLISHED
-void TcpSocketFile::enqueue_accept(StrongRef<OpenFile> sock) {
+// false: the listener was closed
+bool TcpSocketFile::enqueue_accept(StrongRef<OpenFile> sock) {
     auto *s = (TcpSocketFile*)sock.operator->();
 
     LockGuard g{aq_lock};
     syn_queue_len -= 1;
+    if (!accepting) return false;
     accept_queue_len += 1;
 
     if (aq_tail) aq_tail->aq_next = sock;
@@ -383,6 +384,7 @@ void TcpSocketFile::enqueue_accept(StrongRef<OpenFile> sock) {
     aq_push.trigger();
     // no mask_locked(): would invert lock order
     poll_queue.notify(Poll::IN | Poll::RDNORM);
+    return true;
 }
 
 // called on a child that dies in SYN_RECV, to free its slot in the listener's backlog
@@ -456,7 +458,84 @@ sync<int64_t> TcpSocketFile::connect(const SockAddr &addr, bool nonblock) {
 }
 
 int64_t TcpSocketFile::shutdown(int how) {
-    // TODO
+    if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) return Syscall::EINVAL;
+
+    LockGuard g{tcb_lock};
+    if (state == CLOSE || state == LISTEN || state == SYN_SENT || state == SYN_RECV) return Syscall::ENOTCONN;
+
+    if (how != SHUT_WR) {
+        rd_shut = true;
+        rcv_queue.clear();
+        has_data.trigger();
+        maybe_send_window_update();
+    }
+    if (how != SHUT_RD && (state == ESTABLISHED || state == CLOSE_WAIT)) start_close();
+    poll_queue.notify(mask_locked());
+    return 0;
+}
+
+// close() of the last fd
+sync<void> TcpSocketFile::close_cleanup() {
+    bool linger_on;
+    int linger_s;
+    {
+        LockGuard g{options_lock};
+        linger_on = options.linger.on;
+        linger_s = options.linger.seconds;
+    }
+
+    LockGuard g{tcb_lock};
+    orphaned = true;
+
+    switch (state) {
+        case CLOSE:
+            release_binding();
+            co_return;
+        case LISTEN:
+            close_listener();
+            co_return;
+        case SYN_SENT:
+            finish(); // peer has no state: no RST
+            co_return;
+        case ESTABLISHED:
+        case CLOSE_WAIT:
+            // unread data, or SO_LINGER with 0 timeout: reset (RFC 2525)
+            if (!rcv_queue.empty() || (linger_on && linger_s == 0)) {
+                reset_and_finish();
+                co_return;
+            }
+            start_close();
+            break;
+        case FIN_WAIT2:
+            break;
+        default:
+            break; // already closing
+    }
+
+    if (state == FIN_WAIT2 && !close_due) { // now orphaned: don't wait forever for their FIN
+        int linger2;
+        {
+            LockGuard g2{tcp_options_lock};
+            linger2 = tcp_options.linger2;
+        }
+        close_due = rdtsc() + ms_to_tsc(1000 * (uint64_t)std::max(linger2, 0));
+        arm_timer();
+    }
+
+    // SO_LINGER > 0: block until our FIN is acked, or reset on timeout
+    if (linger_on && linger_s > 0) {
+        linger_due = rdtsc() + ms_to_tsc(1000 * (uint64_t)linger_s);
+        arm_timer();
+        while (state != CLOSE && state != FIN_WAIT2 && state != TIME_WAIT) {
+            co_await state_change.wait(tcb_lock);
+            if (impl::current_thread_dead()) break;
+            if (linger_due == 0) { // timed out
+                if (state != CLOSE) reset_and_finish();
+                break;
+            }
+        }
+        linger_due = 0;
+    }
 }
 
 int64_t TcpSocketFile::send_syn_ack(const Route &r, const TcpHeader &header, const SegOptions &opts, const Ipv4Info &info) {
@@ -488,25 +567,98 @@ int64_t TcpSocketFile::send_syn_ack(const Route &r, const TcpHeader &header, con
     return 0;
 }
 
-void TcpSocketFile::abort(int64_t errno, bool unbind) {
-    state = CLOSE;
+void TcpSocketFile::abort(int64_t errno) {
+    set_error(errno);
+    finish();
+}
 
+// -> CLOSE: out of connections, timers off, everyone woken. port stays bound until close
+void TcpSocketFile::finish() {
+    state = CLOSE;
     {
         LockGuard g{connection_lock};
         connections.remove(four_hash());
     }
-
-    if (unbind) { // TODO: maybe just if state was SYN_SENT?
-        LockGuard g{binding_lock};
-        bindings.remove(bound_key);
-    }
-
-    set_error(errno);
-    rto_due = 0; // lazy cancel
+    rto_due = close_due = 0; // lazy cancel (linger_due belongs to close_cleanup)
+    if (orphaned) release_binding();
 
     state_change.trigger();
     has_data.trigger();
     has_space.trigger();
+    poll_queue.notify(mask_locked());
+}
+
+void TcpSocketFile::release_binding() {
+    if (!bound) return;
+    bound = false;
+    LockGuard g{binding_lock};
+    bindings.remove(bound_key);
+}
+
+void TcpSocketFile::reset_and_finish() {
+    transmit(prepare_packet_at(snd_nxt, RST | ACK));
+    finish();
+}
+
+// close()/SHUT_WR: FIN after the queued data
+void TcpSocketFile::start_close() {
+    if (fin_pending) return;
+    fin_pending = true;
+    state = state == CLOSE_WAIT ? LAST_ACK : FIN_WAIT1;
+    state_change.trigger();
+    poll_queue.notify(mask_locked());
+    try_send();
+}
+
+// their FIN, in order
+void TcpSocketFile::receive_fin() {
+    rcv_nxt += 1;
+    rcv_fin = true;
+    if (state == ESTABLISHED) state = CLOSE_WAIT;
+    else if (state == FIN_WAIT1) state = CLOSING; // simultaneous close
+    else if (state == FIN_WAIT2) enter_time_wait();
+    state_change.trigger();
+    has_data.trigger();
+    poll_queue.notify(mask_locked());
+}
+
+void TcpSocketFile::enter_time_wait() {
+    state = TIME_WAIT;
+    rto_due = 0;
+    close_due = rdtsc() + ms_to_tsc(TIME_WAIT_MS);
+    arm_timer();
+    state_change.trigger();
+}
+
+// listener's last fd: RST the children nobody will accept
+void TcpSocketFile::close_listener() {
+    {
+        LockGuard g{listening_lock};
+        listening.remove(two_hash());
+    }
+    state = CLOSE;
+
+    StrongRef<OpenFile> head;
+    {
+        LockGuard g{aq_lock};
+        head = aq_head;
+        aq_head = nullptr;
+        aq_tail = nullptr;
+        accept_queue_len = 0;
+        accepting = false;
+        aq_push.trigger(); // blocked accept()s see state != LISTEN
+    }
+    while (head != nullptr) {
+        auto *c = (TcpSocketFile*)head.operator->();
+        LockGuard g{c->tcb_lock}; // lock order: listener -> child
+        StrongRef<OpenFile> next = c->aq_next;
+        c->aq_next = nullptr;
+        c->orphaned = true;
+        if (c->state != CLOSE) c->reset_and_finish();
+        head = next;
+    }
+
+    release_binding();
     poll_queue.notify(mask_locked());
 }
 
@@ -549,7 +701,7 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
         }
         if (header.rst) {
             if (header.ack) { // refused
-                abort(Syscall::ECONNREFUSED, true);
+                abort(Syscall::ECONNREFUSED);
             }
             return;
         }
@@ -564,7 +716,7 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
             was_connected = true;
 
             if (auto errno = transmit(prepare_packet(ACK))) {
-                abort(errno, true);
+                abort(errno);
                 return;
             }
             state_change.trigger();
@@ -576,7 +728,7 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
         if (header.rst) {
             if (seq_in_win(header.seq_num)) {
                 leave_syn_queue();
-                abort(Syscall::ECONNREFUSED, false);
+                abort(Syscall::ECONNREFUSED);
             }
             return;
         }
@@ -594,7 +746,7 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
             StrongRef p{parent};
             if (p == nullptr) { // listener gone
                 transmit(prepare_packet(RST));
-                abort(Syscall::ECONNABORTED, false);
+                abort(Syscall::ECONNABORTED);
                 return;
             }
 
@@ -608,9 +760,12 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
             // final ACK may carry data
             process_segment(packet, header, info);
 
-            ((TcpSocketFile*)p.operator->())->enqueue_accept(StrongRef{self});
+            if (!((TcpSocketFile*)p.operator->())->enqueue_accept(StrongRef{self})) {
+                orphaned = true; // listener closed: nobody will accept us
+                reset_and_finish();
+            }
         }
-    } else if (state == ESTABLISHED) {
+    } else if (state != CLOSE) { // ESTABLISHED and the closing states
         process_segment(packet, header, info);
     }
 }
@@ -624,13 +779,18 @@ void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &
     else acceptable = rcv_wnd != 0 && (seq_in_win(h.seq_num) || seq_in_win(h.seq_num + seg_len - 1));
     if (!acceptable) {
         if (!h.rst) transmit(prepare_packet(ACK));
+        if (state == TIME_WAIT && h.fin) { // retransmitted FIN: our ACK was lost
+            close_due = rdtsc() + ms_to_tsc(TIME_WAIT_MS);
+            arm_timer();
+        }
         return;
     }
 
     // 2. RST (RFC 5961): exact = reset, else challenge ACK
     if (h.rst) {
-        if (seq_eq(h.seq_num, rcv_nxt)) abort(Syscall::ECONNRESET, !child);
-        else transmit(prepare_packet(ACK));
+        if (!seq_eq(h.seq_num, rcv_nxt)) transmit(prepare_packet(ACK));
+        else if (state == CLOSING || state == LAST_ACK || state == TIME_WAIT) finish(); // we were done sending
+        else abort(Syscall::ECONNRESET);
         return;
     }
 
@@ -649,12 +809,34 @@ void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &
         return;
     }
     if (seq_lt(snd_una, h.ack_num)) {
-        snd_queue.discard(h.ack_num - snd_una);
+        snd_queue.discard(std::min<uint64_t>(h.ack_num - snd_una, snd_queue.size())); // FIN has no byte
         snd_una = h.ack_num;
         ack_advanced();
         has_space.trigger();
         poll_queue.notify(mask_locked());
+
+        if (fin_sent && snd_una == snd_nxt) { // our FIN is acked
+            if (state == FIN_WAIT1) {
+                state = FIN_WAIT2;
+                if (orphaned) {
+                    int linger2;
+                    {
+                        LockGuard g{tcp_options_lock};
+                        linger2 = tcp_options.linger2;
+                    }
+                    close_due = rdtsc() + ms_to_tsc(1000 * (uint64_t)std::max(linger2, 0));
+                    arm_timer();
+                }
+                state_change.trigger();
+            } else if (state == CLOSING) {
+                enter_time_wait();
+            } else if (state == LAST_ACK) {
+                finish();
+                return;
+            }
+        }
     }
+    if (state == TIME_WAIT) return; // nothing new can arrive
     if (seq_le(snd_una, h.ack_num)) {
         snd_wnd = h.window; // TODO: SND.WL1/WL2
         if (snd_wnd == 0) rto_retries = 0; // answered a zero-window probe: peer's alive
@@ -663,37 +845,51 @@ void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &
 
     // TODO: URG
 
-    // 6. data
+    // 6. data, 7. FIN
     uint32_t len = packet->length();
-    if (len == 0) return; // never ACK a pure ACK
+    bool fin = h.fin;
+    if (len == 0 && !fin) return; // never ACK a pure ACK
+    if (rcv_fin) return;          // they already finished
+
+    if (len > 0 && orphaned) { // nobody will read it (RFC 2525)
+        reset_and_finish();
+        return;
+    }
 
     uint32_t seq = h.seq_num;
     if (seq_lt(seq, rcv_nxt)) {
         uint32_t dup = rcv_nxt - seq;
-        if (dup >= len) { // all old
+        if (dup >= len + fin) { // all old
             transmit(prepare_packet(ACK));
             return;
         }
-        packet->strip(dup);
+        packet->strip(std::min(dup, len));
         seq = rcv_nxt;
     }
-    packet->truncate(buf_right_edge - seq);
+    uint32_t room = buf_right_edge - seq;
+    if (packet->length() >= room) { // past the window: cut, FIN included
+        packet->truncate(room);
+        fin = false;
+    }
 
     if (seq_eq(seq, rcv_nxt)) {
         append_in_order(*packet.operator->());
-        drain_ooo();
+        if (fin) receive_fin();
+        else drain_ooo();
         has_data.trigger();
         poll_queue.notify(mask_locked());
     } else {
-        queue_ooo(seq, packet); // ACK below is a dup ACK
+        queue_ooo(seq, packet, fin); // ACK below is a dup ACK
     }
-
-    // TODO: FIN (teardown)
 
     transmit(prepare_packet(ACK)); // TODO: delayed ACK
 }
 
 void TcpSocketFile::append_in_order(Packet &packet) {
+    if (rd_shut) { // SHUT_RD: ack and discard
+        rcv_nxt += packet.length();
+        return;
+    }
     const uint8_t *src = packet.data();
     uint64_t n = rcv_queue.append(packet.length(), [&src](char *dst, uint64_t count) {
         memcpy(dst, src, count);
@@ -702,7 +898,7 @@ void TcpSocketFile::append_in_order(Packet &packet) {
     rcv_nxt += n;
 }
 
-void TcpSocketFile::queue_ooo(uint32_t seq, UniqueRef<Packet> &packet) {
+void TcpSocketFile::queue_ooo(uint32_t seq, UniqueRef<Packet> &packet, bool fin) {
     // charge whole frames
     if ((uint64_t)(ooo_count + 1) * FRAME_SIZE > (uint64_t)buf_limit) return;
 
@@ -711,7 +907,7 @@ void TcpSocketFile::queue_ooo(uint32_t seq, UniqueRef<Packet> &packet) {
     // duplicate
     if (*at && seq_eq((*at)->seq, seq) && (*at)->packet->length() >= packet->length()) return;
 
-    *at = new OooSegment{*at, seq, packet}; // takes ownership
+    *at = new OooSegment{*at, seq, packet, fin}; // takes ownership
     ooo_count += 1;
 }
 
@@ -723,17 +919,23 @@ void TcpSocketFile::drain_ooo() {
         ooo_count -= 1;
 
         uint32_t dup = rcv_nxt - s->seq;
-        if (dup < s->packet->length()) {
+        uint32_t len = s->packet->length();
+        if (dup < len) {
             s->packet->strip(dup);
             append_in_order(*s->packet.operator->());
         }
+        bool fin = s->fin && dup <= len;
         delete s;
+        if (fin) {
+            receive_fin();
+            break; // nothing comes after a FIN
+        }
     }
 }
 
 // window update after a read
 void TcpSocketFile::maybe_send_window_update() {
-    if (state != ESTABLISHED) return; // TODO: CLOSE_WAIT etc.
+    if (rcv_fin || (state != ESTABLISHED && state != FIN_WAIT1 && state != FIN_WAIT2)) return;
 
     uint32_t new_edge = rcv_nxt + std::min(rcv_free_space(), MAX_WIRE_WND);
     uint32_t thresh = std::min<uint32_t>(rcv_mss, buf_limit / 2); // SWS
@@ -752,8 +954,15 @@ void TcpSocketFile::try_send() {
     }
 
     while (true) {
-        uint32_t in_flight = snd_nxt - snd_una;
+        uint32_t in_flight = data_in_flight();
         uint64_t unsent = snd_queue.size() - in_flight;
+        if (unsent == 0) {
+            if (fin_pending && !fin_sent) { // nothing left to carry it: bare FIN
+                fin_sent = true;
+                transmit(prepare_packet(ACK | FIN));
+            }
+            break;
+        }
         uint32_t room = snd_wnd > in_flight ? snd_wnd - in_flight : 0;
         uint32_t n = std::min<uint64_t>({unsent, snd_mss, room});
         if (n == 0) {
@@ -766,13 +975,17 @@ void TcpSocketFile::try_send() {
             break;
         }
 
-        // not enough data for a full segment
-        if (unsent < snd_mss) {
+        // not enough data for a full segment (closing flushes)
+        if (unsent < snd_mss && !fin_pending) {
             if (cork) break;
             if (!nodelay && in_flight > 0) break; // Nagle
         }
 
-        transmit(prepare_packet(ACK | (n == unsent ? PSH : 0), queue_payload(in_flight, n)));
+        bool last = n == unsent;
+        bool fin = last && fin_pending;
+        if (fin) fin_sent = true;
+        transmit(prepare_packet(ACK | (last ? PSH : 0) | (fin ? FIN : 0), queue_payload(in_flight, n)));
+        if (fin) break;
     }
 }
 
@@ -849,6 +1062,11 @@ async<void> TcpSocketFile::run_timer(StrongRef<OpenFile> ref) {
 void TcpSocketFile::on_timer() {
     uint64_t now = rdtsc();
     if (rto_due && rto_due <= now) on_rto(now);
+    if (close_due && close_due <= now) finish(); // TIME_WAIT over / orphaned FIN_WAIT2 gave up
+    if (linger_due && linger_due <= now) {
+        linger_due = 0; // close_cleanup sees the timeout
+        state_change.trigger();
+    }
     arm_timer(); // whatever is still due
 }
 
@@ -867,7 +1085,7 @@ void TcpSocketFile::on_rto(uint64_t now) {
                      && now - rto_first >= ms_to_tsc(user_timeout);
     if (rto_retries >= limit || timed_out) {
         if (state == SYN_RECV) leave_syn_queue();
-        abort(Syscall::ETIMEDOUT, !child);
+        abort(Syscall::ETIMEDOUT);
         return;
     }
     rto_retries += 1;
@@ -877,18 +1095,22 @@ void TcpSocketFile::on_rto(uint64_t now) {
         transmit(prepare_packet_at(snd_una, SYN, {}, rcv_mss));
     } else if (state == SYN_RECV) {
         transmit(prepare_packet_at(snd_una, SYN | ACK, {}, rcv_mss));
-    } else if (state == ESTABLISHED) {
-        uint32_t in_flight = snd_nxt - snd_una;
-        if (in_flight > 0) { // oldest segment only, until congestion control
-            uint32_t n = std::min(snd_mss, in_flight);
-            transmit(prepare_packet_at(snd_una, ACK | (n == in_flight ? PSH : 0), queue_payload(0, n)));
+    } else if (state == ESTABLISHED || state == CLOSE_WAIT || state == FIN_WAIT1
+               || state == CLOSING || state == LAST_ACK) {
+        uint32_t data = data_in_flight();
+        if (data > 0) { // oldest segment only, until congestion control
+            uint32_t n = std::min(snd_mss, data);
+            bool fin = fin_sent && n == data;
+            transmit(prepare_packet_at(snd_una, ACK | (n == data ? PSH : 0) | (fin ? FIN : 0), queue_payload(0, n)));
+        } else if (fin_sent && snd_una != snd_nxt) { // just the FIN
+            transmit(prepare_packet_at(snd_una, ACK | FIN));
         } else if (!snd_queue.empty()) { // zero-window probe: 1 byte past the window
             transmit(prepare_packet(ACK, queue_payload(0, 1)));
         } else {
             return;
         }
     } else {
-        return; // TODO: teardown states
+        return;
     }
     rto_due = now + rto;
 }

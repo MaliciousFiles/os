@@ -16,6 +16,7 @@
 
 #include "ccb.h"
 #include "lib/handle_queue.h"
+#include "async/async.h"
 #include "machine/machine.h"
 #include "machine/x86_64.h"
 #include "structures/gdt.h"
@@ -87,6 +88,11 @@ bool timer_move(TimerNode *n, uint64_t deadline) {
 }
 
 sync<void> sleep_until(uint64_t deadline) { co_await Sleeper{deadline}; }
+
+namespace {
+async<void> run_close_cleanup(StrongRef<OpenFile> f) { co_await f->close_cleanup(); }
+}
+void spawn_close_cleanup(StrongRef<OpenFile> f) { run_close_cleanup(f); }
 
 void poll_sleepers() {
     // unlink under the lock, fire outside it

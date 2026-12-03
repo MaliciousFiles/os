@@ -128,8 +128,8 @@ sync<int64_t> do_socketpair(TCB *t, int domain, int type, int protocol, uintptr_
   uint32_t fds[2];
   if (int64_t error = t->process->fd_table.open_pair(a, b, flags & SOCK_CLOEXEC, fds)) co_return error;
   if (!write_user(sv, fds, sizeof(fds))) {
-    t->process->fd_table.close(fds[0]);
-    t->process->fd_table.close(fds[1]);
+    co_await t->process->fd_table.close(fds[0]);
+    co_await t->process->fd_table.close(fds[1]);
     co_return Syscall::EFAULT;
   }
   co_return 0;

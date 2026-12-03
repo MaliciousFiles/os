@@ -69,7 +69,12 @@ public:
     SeekingFile* seeking() { return type == SEEKING ? (SeekingFile*)this : nullptr; }
     virtual sync<uint64_t> read(char *buf, uint64_t len);
     virtual sync<uint64_t> write(char *buf, uint64_t len);
+
+    Atomic<uint64_t> fd_refs{0};
+    virtual sync<void> close_cleanup() { co_return; }
 };
+
+void spawn_close_cleanup(StrongRef<OpenFile> f);
 
 class SeekingFile : public OpenFile {
     Mutex<uint64_t> cursor{0};
@@ -323,6 +328,33 @@ public:
 struct FileDescriptor {
     StrongRef<OpenFile> file;
     bool close_on_exec = false;
+
+    FileDescriptor() = default;
+    FileDescriptor(StrongRef<OpenFile> f, bool cloexec) : file(f), close_on_exec(cloexec) { acquire(); }
+    FileDescriptor(const FileDescriptor &o) : file(o.file), close_on_exec(o.close_on_exec) { acquire(); }
+    FileDescriptor &operator=(const FileDescriptor &o) {
+        StrongRef<OpenFile> old = file;
+        file = o.file;
+        close_on_exec = o.close_on_exec;
+        acquire();
+        release(old);
+        return *this;
+    }
+    ~FileDescriptor() { release(file); }
+
+    // empties the entry; returns the file if this was its last fd (caller runs close_cleanup)
+    StrongRef<OpenFile> release_last() {
+        StrongRef<OpenFile> f = file;
+        file = nullptr;
+        if (f == nullptr || f->fd_refs.sub_fetch(1) != 0) return {};
+        return f;
+    }
+
+private:
+    void acquire() { if (file != nullptr) file->fd_refs.add_fetch(1); }
+    static void release(StrongRef<OpenFile> f) {
+        if (f != nullptr && f->fd_refs.sub_fetch(1) == 0) spawn_close_cleanup(f);
+    }
 };
 
 struct FileDescriptorTable {
@@ -398,7 +430,7 @@ struct FileDescriptorTable {
         if (next_fd == capacity) resize();
         uint64_t fd = next_fd;
         file->self = WeakRef{file};
-        table[fd] = { .file = file, .close_on_exec = cloexec };
+        table[fd] = FileDescriptor{file, cloexec};
         free_fds[fd/64] &= ~(1ull << (fd % 64));
         find_next();
 
@@ -431,7 +463,7 @@ struct FileDescriptorTable {
         if (newFd >= capacity) resize(newFd+1);
         if (!is_free(newFd)) do_close(newFd);
 
-        table[newFd] = { .file = table[oldFd].file, .close_on_exec = cloexec };
+        table[newFd] = FileDescriptor{table[oldFd].file, cloexec};
         free_fds[newFd/64] &= ~(1ull << (newFd % 64));
 
         if (newFd == next_fd) find_next();
@@ -462,22 +494,23 @@ struct FileDescriptorTable {
     void do_close(uint64_t fd) {
         ASSERT(!is_free(fd));
 
-        table[fd].file = nullptr;
+        table[fd] = FileDescriptor{}; // last fd: cleanup runs in the background
 
         free_fds[fd/64] |= 1ull << (fd % 64);
     }
 
-    bool close(uint64_t fd) {
-        LockGuard g{lock};
-        if (fd >= capacity) return false;
-
-        if (is_free(fd)) return false;
-
-        do_close(fd);
-
-        find_next();
-
-        return true;
+    // the close syscall: on the last fd, waits for close_cleanup
+    sync<bool> close(uint64_t fd) {
+        StrongRef<OpenFile> last;
+        {
+            LockGuard g{lock};
+            if (fd >= capacity || is_free(fd)) co_return false;
+            last = table[fd].release_last();
+            free_fds[fd/64] |= 1ull << (fd % 64);
+            find_next();
+        }
+        if (last != nullptr) co_await last->close_cleanup();
+        co_return true;
     }
 
     void copy_from(FileDescriptorTable &parent) {

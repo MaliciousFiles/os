@@ -88,6 +88,14 @@ private:
 
     // key in bindings (src_ip may be narrowed later)
     TwoHash bound_key{};
+    bool bound = false; // in bindings
+
+    // teardown
+    bool fin_pending = false; // close()/SHUT_WR: FIN goes after the queued data
+    bool fin_sent = false;
+    bool rcv_fin = false;     // their FIN arrived (in order)
+    bool rd_shut = false;     // SHUT_RD: discard incoming data
+    bool orphaned = false;    // no fds left
 
     static bool seq_eq(uint32_t a, uint32_t b) { return a == b; }
     static bool seq_lt(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
@@ -119,7 +127,9 @@ private:
     bool rtt_timing = false; // timing one segment: acked once ack >= rtt_seq
     uint32_t rtt_seq = 0;
     uint64_t rtt_start = 0;
-    uint64_t rto_due = 0; // 0 = off
+    uint64_t rto_due = 0;    // 0 = off
+    uint64_t close_due = 0;  // TIME_WAIT, orphaned FIN_WAIT2
+    uint64_t linger_due = 0; // SO_LINGER timeout; set to 0 when it fires
     uint32_t rto_retries = 0;
     uint64_t rto_first = 0; // first send of the data being retried (TCP_USER_TIMEOUT)
 
@@ -149,6 +159,7 @@ private:
 
     // listener side, aq_lock
     uint32_t backlog_length = 0;
+    bool accepting = false; // listen() until close
     uint32_t syn_queue_len = 0;    // children in SYN_RECV
     uint32_t accept_queue_len = 0; // established children waiting for accept()
     SpinLock aq_lock{};
@@ -168,7 +179,7 @@ private:
     Event has_data{};
 
     // out-of-order, sorted by seq
-    struct OooSegment { OooSegment *next; uint32_t seq; UniqueRef<Packet> packet; };
+    struct OooSegment { OooSegment *next; uint32_t seq; UniqueRef<Packet> packet; bool fin; };
     OooSegment *ooo_head = nullptr;
     uint32_t ooo_count = 0;
 
@@ -245,12 +256,12 @@ private:
         return ref;
     }
 
-    void enqueue_accept(StrongRef<OpenFile> sock);
+    bool enqueue_accept(StrongRef<OpenFile> sock);
     void leave_syn_queue();
 
     int64_t bind_locked(const SockAddr &addr);
     int64_t send_syn_ack(const Route &r, const TcpHeader &header, const SegOptions &opts, const Ipv4Info &info);
-    void abort(int64_t errno, bool unbind); // caller holds tcb_lock
+    void abort(int64_t errno); // caller holds tcb_lock
 
     enum Flags : uint8_t { CWR = 1, ECE = 2, URG = 4, ACK = 8, PSH = 16, RST = 32, SYN = 64, FIN = 128 };
     // caller holds tcb_lock
@@ -269,7 +280,7 @@ private:
     // caller holds tcb_lock
     void process_segment(UniqueRef<Packet> &packet, const TcpHeader &header, const Ipv4Info &info);
     void append_in_order(Packet &packet);
-    void queue_ooo(uint32_t seq, UniqueRef<Packet> &packet);
+    void queue_ooo(uint32_t seq, UniqueRef<Packet> &packet, bool fin);
     void drain_ooo();
     void maybe_send_window_update();
     void try_send();
@@ -277,7 +288,23 @@ private:
     void ack_advanced();
     void rtt_sample(uint64_t r);
     uint64_t rto_max();
-    uint64_t next_due() const { return rto_due; }
+    uint64_t next_due() const {
+        uint64_t due = 0;
+        for (uint64_t d : {rto_due, close_due, linger_due}) if (d && (!due || d < due)) due = d;
+        return due;
+    }
+    // bytes of snd_queue in flight (snd_nxt - snd_una minus an unacked FIN)
+    uint32_t data_in_flight() const {
+        uint32_t flight = snd_nxt - snd_una;
+        return flight - (fin_sent && flight ? 1 : 0);
+    }
+    void start_close();
+    void receive_fin();
+    void enter_time_wait();
+    void reset_and_finish();
+    void close_listener();
+    void release_binding();
+    void finish();
     void arm_timer();
     void on_timer();
     void on_rto(uint64_t now);
@@ -320,6 +347,8 @@ public:
     int64_t getsockname(SockAddr &out) override;
 
     int64_t getpeername(SockAddr &out) override;
+
+    sync<void> close_cleanup() override;
 
 protected:
     struct TcpOptions {
