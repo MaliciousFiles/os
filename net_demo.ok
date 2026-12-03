@@ -1,0 +1,8 @@
+server: open to LAN, announcing to 224.0.2.60:4445
+client: found LAN world "Priscilla's World"
+client: its game port is 25565
+client: sending chat: <Steve> hello!
+server: chat from port 4445:
+server:   <Steve> hello!
+client: server replied: Welcome to Priscilla's World, Steve!
+demo: done
