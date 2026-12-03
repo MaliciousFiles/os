@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 
 #include "netsock.h"
 #include "net/ipv4.h"
@@ -43,6 +44,18 @@ static_assert(sizeof(TcpHeader) == 20);
 
 class TcpSocketFile final : public NetSockFile {
 public:
+    struct TcpInfo {
+        uint8_t tcpi_state, tcpi_ca_state, tcpi_retransmits, tcpi_probes;
+        uint8_t tcpi_backoff, tcpi_options, tcpi_wscale, tcpi_flags;
+        uint32_t tcpi_rto, tcpi_ato, tcpi_snd_mss, tcpi_rcv_mss;
+        uint32_t tcpi_unacked, tcpi_sacked, tcpi_lost, tcpi_retrans, tcpi_fackets;
+        uint32_t tcpi_last_data_sent, tcpi_last_ack_sent, tcpi_last_data_recv, tcpi_last_ack_recv;
+        uint32_t tcpi_pmtu, tcpi_rcv_ssthresh, tcpi_rtt, tcpi_rttvar;
+        uint32_t tcpi_snd_ssthresh, tcpi_snd_cwnd, tcpi_advmss, tcpi_reordering;
+        uint32_t tcpi_rcv_rtt, tcpi_rcv_space, tcpi_total_retrans;
+    };
+    static_assert(sizeof(TcpInfo) == 104);
+
     struct TwoHash {
         Ipv4Addr src_ip; uint16_t src_port;
         [[nodiscard]] static uint64_t hash(TwoHash th) { // 1:1
@@ -89,6 +102,12 @@ private:
     // key in bindings (src_ip may be narrowed later)
     TwoHash bound_key{};
     bool bound = false; // in bindings
+    StrongRef<OpenFile> bind_next{}, listen_next{};
+    bool bind_listening = false; // binding_lock
+    bool bind_inactive = false;  // CLOSE/TIME_WAIT, binding_lock
+    bool address_only = false;   // bind(ip, 0), IP_BIND_ADDRESS_NO_PORT
+    bool binding_conflict(uint16_t port, Ipv4Addr ip, bool listening);
+    void unlink_listener();
 
     // teardown
     bool fin_pending = false; // close()/SHUT_WR: FIN goes after the queued data
@@ -126,7 +145,7 @@ private:
 
     // RCV.NXT <= seq < RCV.NXT + RCV.WND
     bool seq_in_win(uint32_t seq) const { return seq_ge(seq, rcv_nxt) && seq_lt(seq, buf_right_edge); }
-    // SND.UNA < ack <= SND.NXT
+    // SND.UNA < ack <= highest sequence sent
     bool ack_acceptable(uint32_t ack) const { return seq_lt(snd_una, ack) && seq_le(ack, snd_max); }
 
     Event state_change{}; // any state transition
@@ -144,6 +163,21 @@ private:
     uint64_t linger_due = 0; // SO_LINGER timeout; set to 0 when it fires
     uint64_t dack_due = 0;   // delayed ACK
     uint64_t ka_due = 0;     // keepalive
+    uint64_t wait_due = 0;
+    uint64_t defer_due = 0;
+    bool defer_acked = false;
+    uint32_t total_retrans = 0;
+
+    struct TimedWait {
+        TcpSocketFile &sock;
+        TimedWait *next = nullptr;
+        uint64_t due = 0;
+        TimedWait(TcpSocketFile &s, bool sending);
+        ~TimedWait();
+        [[nodiscard]] bool expired() const { return due && rdtsc() >= due; }
+    };
+    TimedWait *waiters = nullptr;
+    void update_wait_due(); // tcb_lock held
 
     uint32_t unacked_bytes = 0; // in-order bytes received since our last ACK
     uint64_t last_rcv = 0;      // last segment from the peer
@@ -164,12 +198,18 @@ private:
     static constexpr uint16_t DEFAULT_MSS = 536;
     uint32_t rcv_mss = DEFAULT_MSS; // ours, advertised
     uint32_t snd_mss = DEFAULT_MSS; // min(peer's, ours)
+    uint32_t peer_mss = DEFAULT_MSS;
 
     // MTU - IPv4 - TCP headers
-    uint16_t route_mss() const {
+    uint16_t route_mss() {
         if (!cur_route.netif) return DEFAULT_MSS;
-        return (uint16_t)std::min<uint32_t>(cur_route.netif->mtu - 40, 65535);
+        uint32_t mtu = std::min<uint32_t>(cur_route.netif->mtu, 65535);
+        uint32_t mss = mtu > 40 ? mtu - 40 : 1;
+        LockGuard g{tcp_options_lock};
+        return tcp_options.maxseg ? std::min<uint32_t>(mss, tcp_options.maxseg) : mss;
     }
+
+    uint32_t payload_mss(); // peer MSS, route MTU, IP options, packet capacity
 
     // 0 = absent
     struct SegOptions { uint16_t mss = 0; };
@@ -246,6 +286,10 @@ private:
     // caller holds tcb_lock
     uint16_t compute_rcv_wnd() {
         uint32_t free_space = rcv_free_space();
+        {
+            LockGuard g{tcp_options_lock};
+            if (tcp_options.window_clamp) free_space = std::min<uint32_t>(free_space, std::max(tcp_options.window_clamp, 1152));
+        }
 
         // don't open the window for tiny increments
         uint32_t sws_thresh = std::min<uint32_t>(rcv_mss, buf_limit / 2);
@@ -277,7 +321,7 @@ private:
     bool enqueue_accept(StrongRef<OpenFile> sock);
     void leave_syn_queue();
 
-    int64_t bind_locked(const SockAddr &addr);
+    int64_t bind_locked(const SockAddr &addr, bool allocate_port = false);
     int64_t send_syn_ack(const Route &r, const TcpHeader &header, const SegOptions &opts, const Ipv4Info &info);
     void abort(int64_t errno); // caller holds tcb_lock
 
@@ -301,13 +345,13 @@ private:
     void queue_ooo(uint32_t seq, UniqueRef<Packet> &packet, bool fin);
     bool drain_ooo();
     void maybe_send_window_update();
-    void try_send();
+    void try_send(bool flush = false);
     UniqueRef<Packet> queue_payload(uint32_t offset, uint32_t n);
     void ack_advanced();
     void rtt_sample(uint64_t r);
     uint64_t rto_max();
     uint64_t next_due() const {
-        const uint64_t dues[] = {rto_due, close_due, linger_due, dack_due, ka_due};
+        const uint64_t dues[] = {rto_due, close_due, linger_due, dack_due, ka_due, wait_due, defer_due};
         uint64_t due = 0;
         for (uint64_t d : dues) if (d && (!due || d < due)) due = d;
         return due;
@@ -334,6 +378,11 @@ private:
     void cc_on_ack(uint32_t acked);
     void cc_on_dupack();
     void retransmit_head();
+    bool complete_passive_open();
+    uint32_t unsent_bytes() const { return snd_queue.size() - data_in_flight(); }
+    uint32_t send_room();
+    uint32_t read_lowat();
+    int64_t get_tcp_info(uint8_t *value, uint32_t &len);
     uint32_t mask_locked();
 public:
     ~TcpSocketFile() override {
@@ -394,6 +443,7 @@ protected:
         int inq = 0;
         int tx_delay = 0;
         int rto_max_ms = 120000;
+        int quickack = 0;
     } tcp_options{};
     SpinLock tcp_options_lock;
 public:
@@ -402,6 +452,27 @@ public:
         bool ka = (level == SOL_SOCKET && name == SO_KEEPALIVE)
                   || (level == IPPROTO_TCP && (name == TCP_KEEPIDLE || name == TCP_KEEPINTVL));
         if (r == 0 && ka) keepalive_changed();
+        if (r == 0) {
+            LockGuard g{tcb_lock};
+            if (level == IPPROTO_TCP && name == TCP_MAXSEG) snd_mss = std::min<uint32_t>(peer_mss, route_mss());
+            if (level == IPPROTO_TCP && name == TCP_QUICKACK) {
+                int quick;
+                { LockGuard g2{tcp_options_lock}; quick = tcp_options.quickack; }
+                if (quick && dack_due) transmit(prepare_packet(ACK));
+            }
+            if ((level == IPPROTO_TCP && (name == TCP_NODELAY || name == TCP_CORK || name == TCP_MAXSEG))
+                && (state == ESTABLISHED || state == CLOSE_WAIT)) {
+                bool flush;
+                {
+                    LockGuard g2{tcp_options_lock};
+                    flush = (name == TCP_NODELAY && tcp_options.nodelay) || (name == TCP_CORK && !tcp_options.cork);
+                }
+                try_send(flush);
+            }
+            has_space.trigger();
+            has_data.trigger();
+            poll_queue.notify(mask_locked());
+        }
         return r;
     }
 
@@ -409,15 +480,12 @@ private:
     int64_t set_option(int level, int name, const uint8_t *value, uint32_t len) {
         if (level == SOL_SOCKET && name == SO_RCVBUF) {
             int rcvbuf;
+            if (auto error = set_int(rcvbuf, value, len)) return error;
+            if (rcvbuf <= 0) return Syscall::EINVAL;
+            rcvbuf = std::max(2304, std::min<int>(rcvbuf, MAX_RCVBUF));
             {
                 LockGuard g{options_lock};
-                rcvbuf = options.rcvbuf;
-                if (auto errno = set_int(options.rcvbuf, value, len)) return errno;
-                if (rcvbuf <= 0) {
-                    options.rcvbuf = rcvbuf;
-                    return Syscall::EINVAL;
-                }
-                rcvbuf = options.rcvbuf;
+                options.rcvbuf = rcvbuf;
             }
             adjust_rcvbuf(rcvbuf);
             return 0;
@@ -427,6 +495,7 @@ private:
             int sndbuf;
             if (auto errno = set_int(sndbuf, value, len)) return errno;
             if (sndbuf <= 0) return Syscall::EINVAL;
+            sndbuf = std::max(4608, std::min<int>(sndbuf, MAX_SNDBUF));
             {
                 LockGuard g{options_lock};
                 options.sndbuf = sndbuf;
@@ -436,12 +505,31 @@ private:
         }
 
         if (level != IPPROTO_TCP) return NetSockFile::setsockopt(level, name, value, len);
+        if (name == TCP_CONGESTION) {
+            if ((len == 4 || (len == 5 && value[4] == 0)) && memcmp(value, "reno", 4) == 0) return 0;
+            return Syscall::ENOENT;
+        }
+        int v;
+        if (auto error = set_int(v, value, len)) return error;
+        switch (name) {
+            case TCP_MAXSEG: if (v && (v < 88 || v > 32767)) return Syscall::EINVAL; break;
+            case TCP_KEEPIDLE:
+            case TCP_KEEPINTVL: if (v < 1 || v > 32767) return Syscall::EINVAL; break;
+            case TCP_KEEPCNT:
+            case TCP_SYNCNT: if (v < 1 || v > 127) return Syscall::EINVAL; break;
+            case TCP_USER_TIMEOUT:
+            case TCP_DEFER_ACCEPT:
+            case TCP_WINDOW_CLAMP:
+            case TCP_TX_DELAY: if (v < 0) return Syscall::EINVAL; break;
+            case TCP_RTO_MAX_MS: if (v < 1000 || v > 120000) return Syscall::EINVAL; break;
+        }
         {
             LockGuard g{tcp_options_lock};
             switch (name) {
                 case TCP_NODELAY: return set_int(tcp_options.nodelay, value, len);
                 case TCP_MAXSEG: return set_int(tcp_options.maxseg, value, len);
                 case TCP_CORK: return set_int(tcp_options.cork, value, len);
+                case TCP_QUICKACK: return set_int(tcp_options.quickack, value, len);
                 case TCP_KEEPIDLE: return set_int(tcp_options.keepidle, value, len);
                 case TCP_KEEPINTVL: return set_int(tcp_options.keepintvl, value, len);
                 case TCP_KEEPCNT: return set_int(tcp_options.keepcnt, value, len);
@@ -461,13 +549,35 @@ private:
 
 public:
     int64_t getsockopt(int level, int name, uint8_t *value, uint32_t &len) override {
+        if (level == SOL_SOCKET && name == SO_ACCEPTCONN) {
+            LockGuard g{tcb_lock};
+            return get_int(state == LISTEN, value, len);
+        }
+        if (level == IPPROTO_IP && name == IP_MTU) {
+            LockGuard g{tcb_lock};
+            if (!was_connected || state == CLOSE) return Syscall::ENOTCONN;
+            auto r = route(dst_ip);
+            if (!r.netif) return Syscall::ENETUNREACH;
+            return get_int(r.netif->mtu, value, len);
+        }
         if (level != IPPROTO_TCP) return NetSockFile::getsockopt(level, name, value, len);
+        if (name == TCP_INFO) return get_tcp_info(value, len);
+        if (name == TCP_CONGESTION) {
+            len = std::min<uint32_t>(len, 5);
+            memcpy(value, "reno", len);
+            return 0;
+        }
+        if (name == TCP_MAXSEG) {
+            LockGuard g{tcb_lock};
+            if (was_connected) return get_int(snd_mss, value, len);
+        }
         {
             LockGuard g{tcp_options_lock};
             switch (name) {
                 case TCP_NODELAY: return get_int(tcp_options.nodelay, value, len);
-                case TCP_MAXSEG: return get_int(tcp_options.maxseg, value, len);
+                case TCP_MAXSEG: return get_int(tcp_options.maxseg ? tcp_options.maxseg : DEFAULT_MSS, value, len);
                 case TCP_CORK: return get_int(tcp_options.cork, value, len);
+                case TCP_QUICKACK: return get_int(tcp_options.quickack, value, len);
                 case TCP_KEEPIDLE: return get_int(tcp_options.keepidle, value, len);
                 case TCP_KEEPINTVL: return get_int(tcp_options.keepintvl, value, len);
                 case TCP_KEEPCNT: return get_int(tcp_options.keepcnt, value, len);

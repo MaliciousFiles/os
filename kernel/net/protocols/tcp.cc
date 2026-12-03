@@ -3,6 +3,7 @@
 #include "net/netif.h"
 #include "machine/random.cc"
 #include "net/byte_order.h"
+#include "tcp_info.h"
 
 // TODO: impl all sockopts
 // TODO: window scale shift factor?
@@ -21,12 +22,11 @@ constexpr uint64_t DELAYED_ACK_MS = 40;  // Linux's minimum
 
 // one per port, then the buckets are just each IP double-bound to that port
 SpinLock listening_lock;
-impl::ChainingHashMap<StrongRef<impl::OpenFile>, TcpSocketFile::TwoHash> listening{PORTS,
-    [](TcpSocketFile::TwoHash key) constexpr noexcept -> uint64_t { return key.src_port; }};
+impl::ChainingHashMap<StrongRef<impl::OpenFile>> listening{PORTS};
 SpinLock connection_lock;
 impl::ChainingHashMap<StrongRef<impl::OpenFile>, TcpSocketFile::FourHash> connections{32, TcpSocketFile::FourHash::hash};
 SpinLock binding_lock;
-impl::ChainingHashMap<StrongRef<impl::OpenFile>, TcpSocketFile::TwoHash> bindings{32, TcpSocketFile::TwoHash::hash};
+impl::ChainingHashMap<StrongRef<impl::OpenFile>> bindings{32};
 
 void TcpSocketFile::tcp_handler(UniqueRef<Packet> packet, const Ipv4Info &info) {
     ASSERT(info.protocol == PROTO_TCP);
@@ -55,8 +55,6 @@ void TcpSocketFile::tcp_handler(UniqueRef<Packet> packet, const Ipv4Info &info) 
     packet->strip(hdr_len);
 
     // this packet's destination is our source
-    TwoHash bind_key{info.dst, h.dst_port};
-    TwoHash any_key{IPV4_ANY, h.dst_port};
     FourHash conn_key{info.dst, h.dst_port, info.src, h.src_port};
 
     // no table lock held while processing
@@ -67,8 +65,24 @@ void TcpSocketFile::tcp_handler(UniqueRef<Packet> packet, const Ipv4Info &info) 
     }
     if (sock == nullptr) {
         LockGuard g{listening_lock};
-        if (auto s = listening.get(bind_key)) sock = *s;
-        else if (auto s = listening.get(any_key)) sock = *s;
+        if (auto head = listening.get(h.dst_port)) {
+            for (Ipv4Addr ip : {info.dst, IPV4_ANY}) {
+                uint32_t count = 0;
+                for (auto s = *head; s != nullptr;) {
+                    auto *p = (TcpSocketFile*)s.operator->();
+                    if (p->bound_key.src_ip == ip) ++count;
+                    s = p->listen_next;
+                }
+                if (!count) continue;
+                uint32_t pick = FourHash::hash(conn_key) % count;
+                for (auto s = *head; s != nullptr;) {
+                    auto *p = (TcpSocketFile*)s.operator->();
+                    if (p->bound_key.src_ip == ip && pick-- == 0) { sock = s; break; }
+                    s = p->listen_next;
+                }
+                break;
+            }
+        }
     }
 
     if (sock == nullptr) {
@@ -165,14 +179,68 @@ int64_t TcpSocketFile::transmit(UniqueRef<Packet> packet) {
         }
     }
 
-    int ttl; { LockGuard g{net_options_lock}; ttl = net_options.ttl; }
-    ip_output(packet, cur_route, src_ip, dst_ip, PROTO_TCP, ttl);
-    return 0;
+    NetOptions ip;
+    { LockGuard g{net_options_lock}; ip = net_options; }
+    return ip_output(packet, cur_route, src_ip, dst_ip, PROTO_TCP, ip.ttl, ip.tos, ip.options, ip.options_len);
+}
+
+uint32_t TcpSocketFile::payload_mss() {
+    uint32_t options_len;
+    { LockGuard g{net_options_lock}; options_len = net_options.options_len; }
+    uint32_t path = route_mss();
+    path = path > options_len ? path - options_len : 1;
+    return std::min<uint32_t>({snd_mss, path, Packet::CAPACITY - Packet::HEADROOM});
+}
+
+TcpSocketFile::TimedWait::TimedWait(TcpSocketFile &s, bool sending) : sock(s) {
+    Options::Timeval timeout;
+    { LockGuard g{s.options_lock}; timeout = sending ? s.options.sndtimeo : s.options.rcvtimeo; }
+    if (!timeout.sec && !timeout.usec) return;
+    uint64_t ticks, fraction = uint64_t(timeout.usec) * (Sys::tsc_hz / 1000000);
+    if (__builtin_mul_overflow(uint64_t(timeout.sec), Sys::tsc_hz, &ticks)
+        || __builtin_add_overflow(ticks, fraction, &ticks)
+        || __builtin_add_overflow(rdtsc(), ticks, &due)) due = ~0ull;
+    LockGuard g{s.tcb_lock};
+    next = s.waiters;
+    s.waiters = this;
+    s.update_wait_due();
+}
+
+TcpSocketFile::TimedWait::~TimedWait() {
+    if (!due) return;
+    LockGuard g{sock.tcb_lock};
+    auto **p = &sock.waiters;
+    while (*p != this) p = &(*p)->next;
+    *p = next;
+    sock.update_wait_due();
+}
+
+void TcpSocketFile::update_wait_due() {
+    wait_due = 0;
+    uint64_t now = rdtsc();
+    for (auto *w = waiters; w; w = w->next) {
+        if (w->due > now && (!wait_due || w->due < wait_due)) wait_due = w->due;
+    }
+    arm_timer();
+}
+
+uint32_t TcpSocketFile::read_lowat() {
+    LockGuard g{options_lock};
+    return std::min<uint32_t>(options.rcvlowat, buf_limit);
+}
+
+uint32_t TcpSocketFile::send_room() {
+    uint32_t lowat;
+    { LockGuard g{tcp_options_lock}; lowat = uint32_t(tcp_options.notsent_lowat); }
+    if (!lowat) lowat = ~0u;
+    uint32_t unsent = unsent_bytes();
+    return unsent >= lowat ? 0 : std::min(snd_free_space(), lowat - unsent);
 }
 
 // dest ignored, like Linux
 sync<int64_t> TcpSocketFile::sendto(const IoBuffer &data, uint64_t len, int flags, const SockAddr *) {
     uint64_t sent = 0;
+    TimedWait wait{*this, true};
 
     LockGuard g{tcb_lock};
     while (true) {
@@ -185,15 +253,15 @@ sync<int64_t> TcpSocketFile::sendto(const IoBuffer &data, uint64_t len, int flag
         if (sent == len) co_return int64_t(sent);
 
         if (state == SYN_SENT || state == SYN_RECV) { // handshake
-            if (flags & MSG_DONTWAIT) co_return sent ? int64_t(sent) : Syscall::EAGAIN;
+            if ((flags & MSG_DONTWAIT) || wait.expired()) co_return sent ? int64_t(sent) : Syscall::EAGAIN;
             co_await state_change.wait(tcb_lock);
             if (impl::current_thread_dead()) co_return sent ? int64_t(sent) : Syscall::EINTR;
             continue;
         }
 
-        uint64_t room = snd_free_space();
+        uint64_t room = send_room();
         if (room == 0) {
-            if (flags & MSG_DONTWAIT) co_return sent ? int64_t(sent) : Syscall::EAGAIN;
+            if ((flags & MSG_DONTWAIT) || wait.expired()) co_return sent ? int64_t(sent) : Syscall::EAGAIN;
             co_await has_space.wait(tcb_lock);
             if (impl::current_thread_dead()) co_return sent ? int64_t(sent) : Syscall::EINTR;
             continue;
@@ -211,10 +279,15 @@ sync<int64_t> TcpSocketFile::recvfrom(IoBuffer &data, uint64_t len, int flags, S
     if (len == 0) co_return 0;
     bool waitall = (flags & MSG_WAITALL) && !(flags & MSG_PEEK);
     uint64_t got = 0;
+    TimedWait wait{*this, false};
 
     LockGuard g{tcb_lock};
+    uint64_t target = waitall ? len : std::min<uint64_t>(len, read_lowat());
+    if (flags & MSG_DONTWAIT) target = 1;
     while (true) {
-        if (!rcv_queue.empty()) {
+        bool peek_wait = (flags & MSG_PEEK) && rcv_queue.size() < target
+                         && !has_error() && !rcv_fin && !rd_shut && !wait.expired();
+        if (!rcv_queue.empty() && !peek_wait) {
             uint64_t n = rcv_queue.peek(0, len - got, [&data, &got](const char *bytes, uint64_t count) mutable {
                 data.write(got, bytes, count);
                 got += count;
@@ -223,7 +296,7 @@ sync<int64_t> TcpSocketFile::recvfrom(IoBuffer &data, uint64_t len, int flags, S
             rcv_queue.discard(n);
             maybe_send_window_update();
         }
-        if (got == len || (got > 0 && !waitall)) break;
+        if (got >= target) break;
 
         // partial reads win over errors
         if (has_error()) {
@@ -235,7 +308,7 @@ sync<int64_t> TcpSocketFile::recvfrom(IoBuffer &data, uint64_t len, int flags, S
             if (got || was_connected) break; // EOF after a reported reset
             co_return Syscall::ENOTCONN;
         }
-        if (flags & MSG_DONTWAIT) {
+        if ((flags & MSG_DONTWAIT) || wait.expired()) {
             if (got) break;
             co_return Syscall::EAGAIN;
         }
@@ -258,7 +331,7 @@ uint32_t TcpSocketFile::poll_mask() {
 uint32_t TcpSocketFile::mask_locked() {
     uint32_t mask = 0;
     if (has_error()) mask |= Poll::ERR;
-    if (!rcv_queue.empty() || rcv_fin || rd_shut) mask |= Poll::IN | Poll::RDNORM; // EOF is readable
+    if (rcv_queue.size() >= read_lowat() || rcv_fin || rd_shut) mask |= Poll::IN | Poll::RDNORM;
     if (rcv_fin) mask |= Poll::RDHUP;
     if ((rcv_fin && fin_pending) || (state == CLOSE && was_connected)) mask |= Poll::HUP;
 
@@ -267,7 +340,7 @@ uint32_t TcpSocketFile::mask_locked() {
         if (aq_head != nullptr) mask |= Poll::IN | Poll::RDNORM;
     }
     if ((state == ESTABLISHED || state == CLOSE_WAIT) && !fin_pending
-        && snd_free_space() >= (uint32_t)snd_limit / 3) {
+        && send_room() && snd_free_space() >= (uint32_t)snd_limit / 3) {
         mask |= Poll::OUT | Poll::WRNORM;
     }
     return mask;
@@ -278,11 +351,41 @@ int64_t TcpSocketFile::bind(const SockAddr &addr) {
     return bind_locked(addr);
 }
 
-int64_t TcpSocketFile::bind_locked(const SockAddr &addr) {
-    if (src_port != 0 || state != CLOSE) return Syscall::EINVAL;
+// binding_lock held; only address overlap requires reuse permission
+bool TcpSocketFile::binding_conflict(uint16_t port, Ipv4Addr ip, bool want_listen) {
+    int reuse_addr, reuse_port;
+    { LockGuard g{options_lock}; reuse_addr = options.reuse_addr; reuse_port = options.reuse_port; }
+    auto head = bindings.get(port);
+    if (!head) return false;
+    for (auto s = *head; s != nullptr;) {
+        auto *p = (TcpSocketFile*)s.operator->();
+        s = p->bind_next;
+        if (p == this) continue;
+        if (ip != IPV4_ANY && p->bound_key.src_ip != IPV4_ANY && p->bound_key.src_ip != ip) continue;
+        int other_addr, other_port;
+        { LockGuard g{p->options_lock}; other_addr = p->options.reuse_addr; other_port = p->options.reuse_port; }
+        if (reuse_port && other_port) continue;
+        if (reuse_addr && p->bind_inactive) continue;
+        if (reuse_addr && other_addr && !p->bind_listening && !want_listen) continue;
+        if (want_listen && !p->bind_listening && reuse_addr && other_addr) continue;
+        return true;
+    }
+    return false;
+}
+
+int64_t TcpSocketFile::bind_locked(const SockAddr &addr, bool allocate_port) {
+    if (src_port != 0 || state != CLOSE || (address_only && !allocate_port)) return Syscall::EINVAL;
     if (int64_t errno = to_inet(addr, src_ip, src_port)) return errno;
 
-    if (src_ip != IPV4_ANY && !is_loopback(src_ip)) { // we can always bind to a loopback address
+    bool freebind, no_port;
+    uint32_t range;
+    {
+        LockGuard g{net_options_lock};
+        freebind = net_options.freebind;
+        no_port = net_options.bind_address_no_port;
+        range = net_options.local_port_range;
+    }
+    if (!freebind && src_ip != IPV4_ANY && !is_loopback(src_ip)) {
         bool found = false;
         for (auto *n = netifs(); n; n = n->next_registered) {
             if (n->addr != src_ip) continue;
@@ -295,28 +398,35 @@ int64_t TcpSocketFile::bind_locked(const SockAddr &addr) {
         }
     }
 
+    if (!src_port && no_port && !allocate_port) { address_only = true; return 0; }
+    address_only = false;
     LockGuard g{binding_lock};
     if (src_port == 0) {
-        uint16_t start_port = (random() % EPHEMERAL_PORTS) + EPHEMERAL_START;
+        uint16_t lo = range, hi = range >> 16;
+        lo = std::max<uint16_t>(lo, EPHEMERAL_START);
+        if (!hi) hi = 65535;
+        if (hi < lo) return Syscall::EADDRINUSE;
+        uint16_t start_port = lo + random() % (uint32_t(hi) - lo + 1);
         src_port = start_port;
         do {
-            if (!bindings.get(two_hash()).has_value()) break;
-            src_port = src_port + 1;
-            if (src_port == 0) src_port = EPHEMERAL_START; // "modulo"
-        } while (src_port != start_port || (src_port = 0));
+            if (!binding_conflict(src_port, src_ip, false)) break;
+            src_port = src_port == hi ? lo : src_port + 1;
+            if (src_port == start_port) { src_port = 0; break; }
+        } while (true);
         if (src_port == 0) { // out of ephemeral ports!
             src_ip = 0;
             return Syscall::EADDRINUSE;
         }
     }
 
-    if (bindings.get(two_hash()).has_value()) { // already bound
+    if (binding_conflict(src_port, src_ip, false)) {
         src_ip = src_port = 0;
         return Syscall::EADDRINUSE;
     }
 
     bound_key = two_hash();
-    bindings.put(bound_key, StrongRef{self});
+    if (auto head = bindings.get(src_port)) bind_next = *head;
+    bindings.put(src_port, StrongRef{self});
     bound = true;
     return 0;
 }
@@ -325,13 +435,20 @@ int64_t TcpSocketFile::listen(int backlog) {
     LockGuard g{tcb_lock};
     if (state != CLOSE && state != LISTEN) return Syscall::EINVAL;
     if (src_port == 0) {
-        if (int64_t errno = bind_locked(from_inet(0, 0))) return errno;
+        if (int64_t errno = bind_locked(from_inet(src_ip, 0), true)) return errno;
     }
 
     if (state != LISTEN) {
+        {
+            LockGuard g2{binding_lock};
+            if (binding_conflict(src_port, src_ip, true)) return Syscall::EADDRINUSE;
+            bind_listening = true;
+            bind_inactive = false;
+        }
         state = LISTEN;
         LockGuard g2{listening_lock};
-        listening.put(two_hash(), StrongRef{self});
+        if (auto head = listening.get(src_port)) listen_next = *head;
+        listening.put(src_port, StrongRef{self});
     }
 
     LockGuard g2{aq_lock};
@@ -341,15 +458,16 @@ int64_t TcpSocketFile::listen(int backlog) {
 }
 
 sync<int64_t> TcpSocketFile::accept(StrongRef<OpenFile> &out, SockAddr *peer, bool nonblock) {
-    if (state != LISTEN) co_return Syscall::EINVAL;
+    TimedWait wait{*this, false};
 
     while (true) {
         LockGuard g{aq_lock};
 
         if (aq_head == nullptr) {
-            if (state != LISTEN) co_return Syscall::EINVAL; // closed while waiting
-            if (nonblock) co_return Syscall::EAGAIN;
+            if (!accepting) co_return Syscall::EINVAL;
+            if (nonblock || wait.expired()) co_return Syscall::EAGAIN;
             co_await aq_push.wait(aq_lock);
+            if (impl::current_thread_dead()) co_return Syscall::EINTR;
             continue;
         }
 
@@ -400,12 +518,13 @@ void TcpSocketFile::leave_syn_queue() {
 
 sync<int64_t> TcpSocketFile::connect(const SockAddr &addr, bool nonblock) {
     // TODO: AF_UNSPEC
+    TimedWait wait{*this, true};
     LockGuard g{tcb_lock};
     if (state == SYN_SENT) co_return Syscall::EALREADY;
     if (state == ESTABLISHED) co_return Syscall::EISCONN;
     if (state != CLOSE) co_return Syscall::EINVAL;
     if (src_port == 0) {
-        if (int64_t errno = bind_locked(from_inet(0, 0))) co_return errno;
+        if (int64_t errno = bind_locked(from_inet(src_ip, 0), true)) co_return errno;
     }
 
     if (int64_t ret = to_inet(addr, dst_ip, dst_port)) co_return ret;
@@ -434,6 +553,7 @@ sync<int64_t> TcpSocketFile::connect(const SockAddr &addr, bool nonblock) {
     state = SYN_SENT;
     {
         LockGuard g2{connection_lock};
+        if (connections.get(four_hash())) { state = CLOSE; co_return Syscall::EADDRINUSE; }
         connections.put(four_hash(), StrongRef{self});
     }
     if (auto errno = transmit(prepare_packet(SYN, {}, rcv_mss))) {
@@ -450,6 +570,7 @@ sync<int64_t> TcpSocketFile::connect(const SockAddr &addr, bool nonblock) {
 
     if (nonblock) co_return Syscall::EINPROGRESS;
     while (state == SYN_SENT) {
+        if (wait.expired()) co_return Syscall::EINPROGRESS;
         co_await state_change.wait(tcb_lock);
         if (impl::current_thread_dead()) co_return Syscall::EINTR; // keeps connecting, like Linux
     }
@@ -519,7 +640,7 @@ sync<void> TcpSocketFile::close_cleanup() {
             LockGuard g2{tcp_options_lock};
             linger2 = tcp_options.linger2;
         }
-        close_due = rdtsc() + ms_to_tsc(1000 * (uint64_t)std::max(linger2, 0));
+        close_due = rdtsc() + ms_to_tsc(1000 * uint64_t(linger2 == 0 ? 60 : std::max(linger2, 0)));
         arm_timer();
     }
 
@@ -553,7 +674,12 @@ int64_t TcpSocketFile::send_syn_ack(const Route &r, const TcpHeader &header, con
     buf_right_edge = rcv_nxt;
     snd_wnd = header.window;
     rcv_mss = route_mss();
-    snd_mss = std::min<uint32_t>(opts.mss ? opts.mss : DEFAULT_MSS, rcv_mss);
+    peer_mss = opts.mss ? opts.mss : DEFAULT_MSS;
+    snd_mss = std::min<uint32_t>(peer_mss, rcv_mss);
+    {
+        LockGuard g2{tcp_options_lock};
+        defer_due = tcp_options.defer_accept ? rdtsc() + ms_to_tsc(uint64_t(tcp_options.defer_accept) * 1000) : 0;
+    }
 
     {
         LockGuard g2{connection_lock};
@@ -580,7 +706,8 @@ void TcpSocketFile::finish() {
         LockGuard g{connection_lock};
         connections.remove(four_hash());
     }
-    rto_due = close_due = dack_due = ka_due = 0; // lazy cancel (linger_due belongs to close_cleanup)
+    rto_due = close_due = dack_due = ka_due = defer_due = 0;
+    { LockGuard g{binding_lock}; bind_inactive = true; }
     if (orphaned) release_binding();
 
     state_change.trigger();
@@ -593,7 +720,40 @@ void TcpSocketFile::release_binding() {
     if (!bound) return;
     bound = false;
     LockGuard g{binding_lock};
-    bindings.remove(bound_key);
+    auto head = bindings.get(bound_key.src_port);
+    if (!head) return;
+    StrongRef<OpenFile> prev;
+    for (auto s = *head; s != nullptr;) {
+        auto *p = (TcpSocketFile*)s.operator->();
+        if (p == this) {
+            if (prev != nullptr) ((TcpSocketFile*)prev.operator->())->bind_next = bind_next;
+            else if (bind_next != nullptr) bindings.put(bound_key.src_port, bind_next);
+            else bindings.remove(bound_key.src_port);
+            bind_next = nullptr;
+            break;
+        }
+        prev = s;
+        s = p->bind_next;
+    }
+}
+
+void TcpSocketFile::unlink_listener() {
+    LockGuard g{listening_lock};
+    auto head = listening.get(src_port);
+    if (!head) return;
+    StrongRef<OpenFile> prev;
+    for (auto s = *head; s != nullptr;) {
+        auto *p = (TcpSocketFile*)s.operator->();
+        if (p == this) {
+            if (prev != nullptr) ((TcpSocketFile*)prev.operator->())->listen_next = listen_next;
+            else if (listen_next != nullptr) listening.put(src_port, listen_next);
+            else listening.remove(src_port);
+            listen_next = nullptr;
+            break;
+        }
+        prev = s;
+        s = p->listen_next;
+    }
 }
 
 void TcpSocketFile::reset_and_finish() {
@@ -625,6 +785,7 @@ void TcpSocketFile::receive_fin() {
 
 void TcpSocketFile::enter_time_wait() {
     state = TIME_WAIT;
+    { LockGuard g{binding_lock}; bind_inactive = true; }
     rto_due = 0;
     close_due = rdtsc() + ms_to_tsc(TIME_WAIT_MS);
     arm_timer();
@@ -633,10 +794,7 @@ void TcpSocketFile::enter_time_wait() {
 
 // listener's last fd: RST the children nobody will accept
 void TcpSocketFile::close_listener() {
-    {
-        LockGuard g{listening_lock};
-        listening.remove(two_hash());
-    }
+    unlink_listener();
     state = CLOSE;
 
     StrongRef<OpenFile> head;
@@ -665,6 +823,10 @@ void TcpSocketFile::close_listener() {
 
 void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, const SegOptions &opts, const Ipv4Info &info) {
     LockGuard g{tcb_lock};
+    {
+        LockGuard g2{net_options_lock};
+        if (info.ttl < net_options.minttl) return;
+    }
 
     if (state == LISTEN) {
         if (header.ack) {
@@ -711,7 +873,8 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
             buf_right_edge = rcv_nxt;
             snd_una = header.ack_num;
             snd_wnd = header.window;
-            snd_mss = std::min<uint32_t>(opts.mss ? opts.mss : DEFAULT_MSS, rcv_mss);
+            peer_mss = opts.mss ? opts.mss : DEFAULT_MSS;
+            snd_mss = std::min<uint32_t>(peer_mss, rcv_mss);
             ack_advanced();
             state = ESTABLISHED;
             was_connected = true;
@@ -747,34 +910,37 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
                 return;
             }
 
-            StrongRef p{parent};
-            if (p == nullptr) { // listener gone
-                transmit(prepare_packet(RST));
-                abort(Syscall::ECONNABORTED);
+            if (defer_due && rdtsc() < defer_due && !packet->length() && !header.fin) {
+                defer_acked = true;
+                arm_timer();
                 return;
             }
-
-            snd_una = header.ack_num;
             snd_wnd = header.window;
-            ack_advanced();
-            state = ESTABLISHED;
-            was_connected = true;
-            last_rcv = rdtsc();
-            ka_rearm(last_rcv);
-            cwnd = initial_cwnd();
-            state_change.trigger();
-
-            // final ACK may carry data
-            process_segment(packet, header, info);
-
-            if (!((TcpSocketFile*)p.operator->())->enqueue_accept(StrongRef{self})) {
-                orphaned = true; // listener closed: nobody will accept us
-                reset_and_finish();
-            }
+            if (complete_passive_open()) process_segment(packet, header, info);
         }
     } else if (state != CLOSE) { // ESTABLISHED and the closing states
         process_segment(packet, header, info);
     }
+}
+
+bool TcpSocketFile::complete_passive_open() {
+    StrongRef<OpenFile> p{parent};
+    if (p == nullptr) { orphaned = true; reset_and_finish(); return false; }
+    defer_due = 0;
+    snd_una = snd_max;
+    ack_advanced();
+    state = ESTABLISHED;
+    was_connected = true;
+    last_rcv = rdtsc();
+    ka_rearm(last_rcv);
+    cwnd = initial_cwnd();
+    state_change.trigger();
+    if (!((TcpSocketFile*)p.operator->())->enqueue_accept(StrongRef{self})) {
+        orphaned = true;
+        reset_and_finish();
+        return false;
+    }
+    return true;
 }
 
 void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &h, const Ipv4Info &info) {
@@ -841,7 +1007,7 @@ void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &
                         LockGuard g{tcp_options_lock};
                         linger2 = tcp_options.linger2;
                     }
-                    close_due = rdtsc() + ms_to_tsc(1000 * (uint64_t)std::max(linger2, 0));
+                    close_due = rdtsc() + ms_to_tsc(1000 * uint64_t(linger2 == 0 ? 60 : std::max(linger2, 0)));
                     arm_timer();
                 }
                 state_change.trigger();
@@ -910,7 +1076,9 @@ void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &
     poll_queue.notify(mask_locked());
 
     // RFC 5681: ACK at least every second full segment; gaps filled and FINs right away
-    if (fin || filled || unacked_bytes >= 2 * rcv_mss) {
+    int quick;
+    { LockGuard g{tcp_options_lock}; quick = tcp_options.quickack; }
+    if (quick || fin || filled || unacked_bytes >= 2 * rcv_mss) {
         transmit(prepare_packet(ACK));
     } else if (!dack_due) {
         dack_due = rdtsc() + ms_to_tsc(DELAYED_ACK_MS);
@@ -982,7 +1150,7 @@ void TcpSocketFile::maybe_send_window_update() {
 }
 
 // sends what the window, Nagle and cork allow
-void TcpSocketFile::try_send() {
+void TcpSocketFile::try_send(bool flush) {
     int nodelay, cork;
     {
         LockGuard g{tcp_options_lock};
@@ -1005,7 +1173,7 @@ void TcpSocketFile::try_send() {
         }
         uint32_t wnd = std::min(snd_wnd, cwnd);
         uint32_t room = wnd > in_flight ? wnd - in_flight : 0;
-        uint32_t n = std::min<uint64_t>({unsent, snd_mss, room});
+        uint32_t n = std::min<uint64_t>({unsent, payload_mss(), room});
         if (n == 0) {
             // zero window, nothing in flight: the RTO timer sends probes
             if (unsent > 0 && room == 0 && in_flight == 0 && !rto_due) {
@@ -1017,7 +1185,7 @@ void TcpSocketFile::try_send() {
         }
 
         // not enough data for a full segment (closing flushes)
-        if (unsent < snd_mss && !fin_pending) {
+        if (unsent < payload_mss() && !fin_pending && !flush) {
             if (cork) break;
             if (!nodelay && in_flight > 0) break; // Nagle
         }
@@ -1026,6 +1194,8 @@ void TcpSocketFile::try_send() {
         bool fin = last && fin_pending;
         if (fin) fin_sent = fin_ever = true;
         transmit(prepare_packet(ACK | (last ? PSH : 0) | (fin ? FIN : 0), queue_payload(in_flight, n)));
+        has_space.trigger(); // unsent bytes fell below NOTSENT_LOWAT
+        poll_queue.notify(mask_locked());
         if (fin) break;
     }
 }
@@ -1102,6 +1272,10 @@ async<void> TcpSocketFile::run_timer(StrongRef<OpenFile> ref) {
 
 void TcpSocketFile::on_timer() {
     uint64_t now = rdtsc();
+    if (defer_due && defer_due <= now) {
+        defer_due = 0;
+        if (state == SYN_RECV && defer_acked) complete_passive_open();
+    }
     if (rto_due && rto_due <= now) on_rto(now);
     if (close_due && close_due <= now) finish(); // TIME_WAIT over / orphaned FIN_WAIT2 gave up
     if (linger_due && linger_due <= now) {
@@ -1113,6 +1287,13 @@ void TcpSocketFile::on_timer() {
         if (state != CLOSE) transmit(prepare_packet(ACK));
     }
     if (ka_due && ka_due <= now) on_keepalive(now);
+    if (wait_due && wait_due <= now) {
+        has_data.trigger();
+        has_space.trigger();
+        state_change.trigger();
+        { LockGuard g{aq_lock}; aq_push.trigger(); }
+        update_wait_due();
+    }
     arm_timer(); // whatever is still due
 }
 
@@ -1129,7 +1310,8 @@ void TcpSocketFile::on_rto(uint64_t now) {
     }
     bool timed_out = user_timeout > 0 && state != SYN_SENT && state != SYN_RECV
                      && now - rto_first >= ms_to_tsc(user_timeout);
-    if (rto_retries >= limit || timed_out) {
+    bool deferred = state == SYN_RECV && defer_acked && defer_due > now;
+    if ((!deferred && rto_retries >= limit) || timed_out) {
         if (state == SYN_RECV) leave_syn_queue();
         abort(Syscall::ETIMEDOUT);
         return;
@@ -1138,8 +1320,10 @@ void TcpSocketFile::on_rto(uint64_t now) {
     rto = std::min(rto * 2, rto_max());
 
     if (state == SYN_SENT) {
+        ++total_retrans;
         transmit(prepare_packet_at(snd_una, SYN, {}, rcv_mss));
     } else if (state == SYN_RECV) {
+        ++total_retrans;
         transmit(prepare_packet_at(snd_una, SYN | ACK, {}, rcv_mss));
     } else if (state == ESTABLISHED || state == CLOSE_WAIT || state == FIN_WAIT1
                || state == CLOSING || state == LAST_ACK) {
@@ -1201,8 +1385,9 @@ void TcpSocketFile::cc_on_dupack() {
 
 // resend the segment at snd_una, without moving snd_nxt
 void TcpSocketFile::retransmit_head() {
+    ++total_retrans;
     uint32_t sent = snd_max - snd_una - (fin_ever ? 1 : 0); // bytes sent at least once
-    uint32_t n = std::min(snd_mss, sent);
+    uint32_t n = std::min(payload_mss(), sent);
     bool fin = fin_ever && n == sent;
     transmit(prepare_packet_at(snd_una, ACK | (fin ? FIN : 0), queue_payload(0, n)));
 }
@@ -1266,6 +1451,41 @@ void TcpSocketFile::on_keepalive(uint64_t now) {
     ka_due = now + intvl;
 }
 
+int64_t TcpSocketFile::get_tcp_info(uint8_t *value, uint32_t &len) {
+    LockGuard g{tcb_lock};
+    TcpInfo info{};
+    static constexpr uint8_t states[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    info.tcpi_state = states[state];
+    info.tcpi_ca_state = in_recovery ? 3 : rto_retries ? 4 : 0;
+    info.tcpi_retransmits = std::min<uint32_t>(rto_retries, 255);
+    info.tcpi_probes = std::min<uint32_t>(ka_probes, 255);
+    info.tcpi_backoff = std::min<uint32_t>(rto_retries, 255);
+    auto usec = [](uint64_t ticks) -> uint32_t {
+        return std::min<uint64_t>(ticks / std::max<uint64_t>(Sys::tsc_hz / 1000000, 1), ~0u);
+    };
+    info.tcpi_rto = usec(rto);
+    info.tcpi_ato = DELAYED_ACK_MS * 1000;
+    info.tcpi_snd_mss = snd_mss;
+    info.tcpi_rcv_mss = rcv_mss;
+    info.tcpi_unacked = (snd_max - snd_una + snd_mss - 1) / snd_mss;
+    uint64_t now = rdtsc();
+    info.tcpi_last_data_sent = last_send ? usec(now - last_send) / 1000 : 0;
+    info.tcpi_last_data_recv = last_rcv ? usec(now - last_rcv) / 1000 : 0;
+    info.tcpi_last_ack_recv = info.tcpi_last_data_recv;
+    info.tcpi_pmtu = cur_route.netif ? cur_route.netif->mtu : 0;
+    info.tcpi_rcv_ssthresh = buf_limit;
+    info.tcpi_rtt = usec(srtt);
+    info.tcpi_rttvar = usec(rttvar);
+    info.tcpi_snd_ssthresh = ssthresh / snd_mss;
+    info.tcpi_snd_cwnd = cwnd / snd_mss;
+    info.tcpi_advmss = rcv_mss;
+    info.tcpi_rcv_space = rcv_free_space();
+    info.tcpi_total_retrans = total_retrans;
+    len = std::min<uint32_t>(len, sizeof(info));
+    memcpy(value, &info, len);
+    return 0;
+}
+
 int64_t TcpSocketFile::getsockname(SockAddr &out) {
     out = from_inet(src_ip, src_port);
     return 0;
@@ -1281,6 +1501,7 @@ UniqueRef<Packet> TcpSocketFile::prepare_packet(uint8_t flags, UniqueRef<Packet>
     uint32_t seq = snd_nxt;
     snd_nxt += len + !!(flags & SYN) + !!(flags & FIN);
     bool fresh = seq_ge(seq, snd_max); // not a go-back-N resend
+    if (!fresh && (len || (flags & (SYN | FIN)))) ++total_retrans;
     if (seq_lt(snd_max, snd_nxt)) snd_max = snd_nxt;
 
     if (snd_nxt != seq) { // uses sequence space: time it, make sure it's retransmitted

@@ -48,13 +48,20 @@ Route route(Ipv4Addr dst) {
   return {nullptr, 0, 0, 0};
 }
 
-int64_t ip_output(UniqueRef<Packet> packet, const Route &r, Ipv4Addr src, Ipv4Addr dst, uint8_t protocol, uint8_t ttl) {
+int64_t ip_output(UniqueRef<Packet> packet, const Route &r, Ipv4Addr src, Ipv4Addr dst, uint8_t protocol, uint8_t ttl,
+                  uint8_t tos, const uint8_t *options, uint8_t options_len) {
   if (r.netif == nullptr) return Syscall::ENETUNREACH;
-  if (packet->length() + sizeof(Ipv4Header) > r.netif->mtu) return Syscall::EMSGSIZE;
+  if (options_len > 40 || (options_len && !options)) return Syscall::EINVAL;
+  uint32_t header_len = sizeof(Ipv4Header) + ((options_len + 3) & ~3u);
+  if (packet->length() + header_len > r.netif->mtu || packet->length() + header_len > 65535) return Syscall::EMSGSIZE;
 
-  auto *h = (Ipv4Header *)packet->prepend(sizeof(Ipv4Header));
-  h->version_ihl = 0x45;
-  h->tos = 0;
+  auto *h = (Ipv4Header *)packet->prepend(header_len);
+  h->version_ihl = 0x40 | (header_len / 4);
+  h->tos = tos;
+  if (header_len > sizeof(Ipv4Header)) {
+    memset(h + 1, 0, header_len - sizeof(Ipv4Header));
+    memcpy(h + 1, options, options_len);
+  }
   h->total_length = hton16(uint16_t(packet->length()));
   h->id = hton16(__atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED));
   h->flags_fragment = hton16(0x4000); // DF: we don't fragment
@@ -63,7 +70,7 @@ int64_t ip_output(UniqueRef<Packet> packet, const Route &r, Ipv4Addr src, Ipv4Ad
   h->checksum = 0;
   h->src = hton32(src ? src : r.src);
   h->dst = hton32(dst);
-  h->checksum = checksum_finish(checksum_add(h, sizeof(Ipv4Header)));
+  h->checksum = checksum_finish(checksum_add(h, header_len));
 
   r.netif->transmit(packet, r.next_hop);
   return 0;

@@ -79,11 +79,33 @@ int64_t SocketFile::setsockopt(int level, int name, const uint8_t *value, uint32
     case SO_REUSEPORT: return set_int(options.reuse_port, value, len);
     case SO_KEEPALIVE: return set_int(options.keepalive, value, len);
     case SO_BROADCAST: return set_int(options.broadcast, value, len);
+    case SO_DONTROUTE: return set_int(options.dontroute, value, len);
+    case SO_OOBINLINE: return set_int(options.oobinline, value, len);
+    case SO_PRIORITY: return set_int(options.priority, value, len);
+    case SO_RCVLOWAT: {
+      int v;
+      if (auto error = set_int(v, value, len)) return error;
+      options.rcvlowat = v < 0 ? 0x7fffffff : std::max(v, 1);
+      return 0;
+    }
     case SO_SNDBUF: return set_int(options.sndbuf, value, len);
     case SO_RCVBUF: return set_int(options.rcvbuf, value, len);
-    case SO_LINGER: return set_struct(options.linger, value, len);
-    case SO_RCVTIMEO: return set_struct(options.rcvtimeo, value, len);
-    case SO_SNDTIMEO: return set_struct(options.sndtimeo, value, len);
+    case SO_LINGER: {
+      Options::Linger v;
+      if (auto error = set_struct(v, value, len)) return error;
+      if (v.seconds < 0) return Syscall::EINVAL;
+      options.linger = v;
+      return 0;
+    }
+    case SO_RCVTIMEO:
+    case SO_SNDTIMEO: {
+      Options::Timeval v;
+      if (auto error = set_struct(v, value, len)) return error;
+      if (v.usec < 0 || v.usec >= 1000000) return Syscall::EDOM;
+      if (v.sec < 0) return Syscall::EINVAL;
+      (name == SO_RCVTIMEO ? options.rcvtimeo : options.sndtimeo) = v;
+      return 0;
+    }
     default: return Syscall::ENOPROTOOPT;
   }
 }
@@ -103,6 +125,11 @@ int64_t SocketFile::getsockopt(int level, int name, uint8_t *value, uint32_t &le
     case SO_REUSEPORT: return get_int(options.reuse_port, value, len);
     case SO_KEEPALIVE: return get_int(options.keepalive, value, len);
     case SO_BROADCAST: return get_int(options.broadcast, value, len);
+    case SO_DONTROUTE: return get_int(options.dontroute, value, len);
+    case SO_OOBINLINE: return get_int(options.oobinline, value, len);
+    case SO_PRIORITY: return get_int(options.priority, value, len);
+    case SO_RCVLOWAT: return get_int(options.rcvlowat, value, len);
+    case SO_SNDLOWAT: return get_int(1, value, len);
     case SO_SNDBUF: return get_int(options.sndbuf, value, len);
     case SO_RCVBUF: return get_int(options.rcvbuf, value, len);
     case SO_LINGER: return get_struct(options.linger, value, len);

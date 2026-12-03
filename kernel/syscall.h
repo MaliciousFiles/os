@@ -154,6 +154,7 @@ constexpr int64_t EMFILE = -24;
 constexpr int64_t ENOSPC = -28;
 constexpr int64_t ESPIPE = -29;
 constexpr int64_t EPIPE = -32;
+constexpr int64_t EDOM = -33;
 constexpr int64_t ERANGE = -34;
 constexpr int64_t ENAMETOOLONG = -36;
 constexpr int64_t ENOSYS = -38;

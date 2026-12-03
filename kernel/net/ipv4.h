@@ -93,7 +93,8 @@ Route route(Ipv4Addr dst);
 // the outgoing interface's address. Returns 0, or ENETUNREACH / EMSGSIZE.
 // Transports that checksum a pseudo-header should pick src with route()
 // first.
-int64_t ip_output(UniqueRef<Packet> packet, const Route &r, Ipv4Addr src, Ipv4Addr dst, uint8_t protocol, uint8_t ttl = 64);
+int64_t ip_output(UniqueRef<Packet> packet, const Route &r, Ipv4Addr src, Ipv4Addr dst, uint8_t protocol, uint8_t ttl = 64,
+                  uint8_t tos = 0, const uint8_t *options = nullptr, uint8_t options_len = 0);
 
 // An interface hands up a received packet whose data starts at the IPv4
 // header. Drops what's broken or not for us.

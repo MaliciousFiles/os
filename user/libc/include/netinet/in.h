@@ -30,6 +30,20 @@ struct sockaddr_in {
 
 #define IP_TOS 1
 #define IP_TTL 2
+#define IP_OPTIONS 4
+#define IP_RECVOPTS 6
+#define IP_RETOPTS 7
+#define IP_PKTINFO 8
+#define IP_RECVTTL 12
+#define IP_RECVTOS 13
+#define IP_MTU 14
+#define IP_FREEBIND 15
+#define IP_RECVORIGDSTADDR 20
+#define IP_MINTTL 21
+#define IP_CHECKSUM 23
+#define IP_BIND_ADDRESS_NO_PORT 24
+#define IP_LOCAL_PORT_RANGE 51
+#define IP_PROTOCOL 52
 #define IP_MULTICAST_IF 32
 #define IP_MULTICAST_TTL 33
 #define IP_MULTICAST_LOOP 34
