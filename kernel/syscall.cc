@@ -24,6 +24,8 @@
 #include "memory/physmem.h"
 #include "async/sync.h"
 #include "machine/x86_64.h"
+#include "io/framebuffer.h"
+#include "user/libc/include/poll.h"
 
 #include <utility>
 
@@ -70,12 +72,12 @@ bool user_range(uintptr_t start, uint64_t len) {
 
 // Caller holds vma_list_lock (used only for the futex physical-page pin).
 bool readable_range(TCB *t, uintptr_t addr, uint64_t len) {
-  if (!t->process->as->memory_areas) return false;
+  if (!VMM::vma_alive(t->process->as.operator->())) return false;
   uint64_t start = addr >> LOG_FRAME_SIZE;
   uint64_t end = (addr + len - 1) >> LOG_FRAME_SIZE;
 
   for (uint64_t vpn = start; vpn <= end; vpn++) {
-    auto *vma = VMM::find_vma(t->process->as->memory_areas, vpn);
+    auto *vma = VMM::vma_find(t->process->as.operator->(), vpn);
     if (vma->free || vpn >= vma->base + vma->length ||
            !(vma->prot & VMM::PROT_READ)) return false;
   }
@@ -87,6 +89,51 @@ bool read_user(void *dst, const void *src, uint64_t len) {
 }
 bool write_user(void *dst, const void *src, uint64_t len) {
   return user_range(uintptr_t(dst), len) && !VMM::copy_user_(dst, src, len);
+}
+
+int64_t present_graphics_region(uintptr_t source, uint64_t stride,
+                                uint32_t format, uint64_t x, uint64_t y,
+                                uint64_t width, uint64_t height) {
+  if (!Graphics::ready) return Syscall::ENODEV;
+  if (Graphics::fb.width > UINT64_MAX / 4) return Syscall::EINVAL;
+
+  if (x > Graphics::fb.width || y > Graphics::fb.height ||
+      width > Graphics::fb.width - x || height > Graphics::fb.height - y)
+    return Syscall::EINVAL;
+  if (width == 0 || height == 0) return 0;
+  if (!Graphics::supported_format(format) || source == 0) return Syscall::EINVAL;
+
+  const uint64_t x_bytes = x * 4;
+  const uint64_t row_bytes = width * 4;
+  const uint64_t source_row_end = x_bytes + row_bytes;
+  if (stride < source_row_end || y > (UINT64_MAX - x_bytes) / stride)
+    return Syscall::EINVAL;
+  const uint64_t source_offset = y * stride + x_bytes;
+  if (source_offset > UINT64_MAX - row_bytes ||
+      height - 1 > (UINT64_MAX - source_offset - row_bytes) / stride)
+    return Syscall::EINVAL;
+  const uint64_t source_bytes = source_offset + (height - 1) * stride + row_bytes;
+  if (!user_range(source, source_bytes)) return Syscall::EFAULT;
+
+  // Keep userspace faults outside the framebuffer writer lock.
+  constexpr uint64_t CHUNK_BYTES = 8192;
+  uint8_t bounce[CHUNK_BYTES];
+  for (uint64_t row = 0; row < height; ++row) {
+    for (uint64_t x_bytes = 0; x_bytes < row_bytes;) {
+      const uint64_t bytes = std::min<uint64_t>(CHUNK_BYTES, row_bytes - x_bytes);
+      const uintptr_t address = source + source_offset + row * stride + x_bytes;
+      if (!read_user(bounce, reinterpret_cast<void *>(address), bytes))
+        return Syscall::EFAULT;
+      Graphics::write_pixels(y + row, x + x_bytes / 4, bounce, bytes / 4, format);
+      x_bytes += bytes;
+    }
+  }
+  return 0;
+}
+
+int64_t present_graphics(uintptr_t source, uint64_t stride, uint32_t format) {
+  return present_graphics_region(source, stride, format, 0, 0,
+                                 Graphics::fb.width, Graphics::fb.height);
 }
 
 constexpr uint64_t PATH_MAX = 4096;
@@ -212,7 +259,7 @@ FutexWait *futex_waiters = nullptr;
 // Shared mappings use the physical word, so aliases and fork agree.
 FutexKey futex_key(TCB *t, uintptr_t addr, bool priv) {
   auto as = t->process->as;
-  auto *area = VMM::find_vma(as->memory_areas, addr >> LOG_FRAME_SIZE);
+  auto *area = VMM::vma_find(as.operator->(), addr >> LOG_FRAME_SIZE);
   if (!priv && (area->flags & VMM::MAP_SHARED))
     return {0, VMM::physical_address(addr)};
   return {as->cr3_phys(), addr};
@@ -259,9 +306,95 @@ uint32_t futex_wake(FutexKey key, uint32_t count) {
   return woke;
 }
 
+sync<uint64_t> poll_input_fds(TCB *t, uintptr_t user_fds, uint64_t nfds, int timeout) {
+    if(nfds > impl::FileDescriptorTable::MAX_FDS) co_return Syscall::EINVAL;
+
+    struct Storage {
+        pollfd* data;
+        ~Storage() { delete[] data; }
+    } storage{nfds ? new pollfd[nfds] : nullptr};
+
+    auto* fds = storage.data;
+    uint64_t bytes = nfds * sizeof(pollfd);
+
+    if(nfds && !read_user(fds, (void *)user_fds, bytes)) co_return Syscall::EFAULT;
+
+    uint64_t step =std::max<uint64_t>(1, (Sys::tsc_hz + 999) / 1000);
+    uint64_t deadline = 0;
+
+    if(timeout > 0){
+        uint64_t duration;
+
+        if(__builtin_mul_overflow(uint64_t(timeout), step, &duration) || __builtin_add_overflow(rdtsc(), duration, &deadline)){
+            co_return Syscall::EINVAL;
+        }
+    }
+
+    while(true){
+        if (impl::current_thread_dead()) co_return 0;
+
+        uint64_t ready = 0;
+        for(uint64_t i = 0; i < nfds; i++){
+            fds[i].revents = 0;
+
+            if(fds[i].fd < 0) continue;
+
+            auto file = t->process->fd_table.get(fds[i].fd);
+
+            if(file == nullptr){
+                fds[i].revents = POLLNVAL;
+            } else if(file->type == impl::INPUT){
+                if(PS2::events_ready()){
+                    fds[i].revents = fds[i].events & POLLIN;
+                }
+            } else{
+                co_return Syscall::ENOSYS;
+            }
+
+            if (fds[i].revents != 0) ++ready;
+        }
+
+        uint64_t now = rdtsc();
+
+        if(ready || timeout == 0 || (timeout > 0 && now >= deadline)){
+            if(nfds && !write_user((void *)user_fds, fds, bytes)) co_return Syscall::EFAULT;
+            co_return ready;
+        }
+
+        uint64_t wake = now + step;
+
+        if(timeout > 0) wake = std::min(wake, deadline);
+
+        co_await impl::sleep_until(wake);
+    }
+}
+
 sync<uint64_t> dispatch(TCB *t) {
   UserContext &c = t->context;
   switch (c.rax) {
+  case Syscall::GRAPHICS_FILL: {
+    auto present_guard = co_await Graphics::present_lock;
+    co_return Graphics::fill(uint32_t(c.rdi)) ? 0 : Syscall::ENODEV;
+  }
+  case Syscall::GRAPHICS_GET_INFO: {
+    // you'll never guess what this syscall does
+    if (!Graphics::ready) co_return Syscall::ENODEV;
+    auto info = Graphics::info();
+    if (!write_user(reinterpret_cast<void *>(c.rdi), &info, sizeof(info)))
+      co_return Syscall::EFAULT;
+    co_return 0;
+  }
+  case Syscall::GRAPHICS_PRESENT: {
+    auto present_guard = co_await Graphics::present_lock;
+    co_return present_graphics(c.rdi, c.rsi, uint32_t(c.rdx));
+  }
+  case Syscall::GRAPHICS_PRESENT_RECT: {
+    auto present_guard = co_await Graphics::present_lock;
+    const uint64_t origin = c.r10;
+    co_return present_graphics_region(c.rdi, c.rsi, uint32_t(c.rdx),
+                                      uint32_t(origin), uint32_t(origin >> 32),
+                                      c.r8, c.r9);
+  }
   case Syscall::READ: {
     // read(fd, buf, len): stdin only, one character from the console (COM2),
     // raw: no echo, no line editing.
@@ -301,6 +434,9 @@ sync<uint64_t> dispatch(TCB *t) {
     if (!file->wr) co_return Syscall::EBADF;
 
     co_return co_await buffered_io(file.operator->(), buf, len, true);
+  }
+  case Syscall::POLL: {
+      co_return co_await poll_input_fds(t, c.rdi, c.rsi, int32_t(c.rdx));
   }
   case Syscall::SCHED_YIELD: {
     co_await yield();
@@ -417,6 +553,11 @@ sync<uint64_t> dispatch(TCB *t) {
     }
     co_return 0;
   }
+  case Syscall::BRK: co_return co_await VMM::brk(c.rdi);
+  case Syscall::MINCORE: co_return co_await VMM::mincore(c.rdi, c.rsi, (unsigned char*)c.rdx);
+  case Syscall::MADVISE:
+    if (!user_range(c.rdi, c.rsi)) co_return Syscall::ENOMEM;
+    co_return co_await VMM::madvise(c.rdi, c.rsi, c.rdx);
   case Syscall::MMAP: {
     // mmap(addr, length, prot, flags, fd, offset), anonymous only
     auto *addr = (char*)c.rdi;
@@ -426,6 +567,7 @@ sync<uint64_t> dispatch(TCB *t) {
     uint64_t fd = c.r8;
     uint64_t offset = c.r9;
 
+    flags &= ~uint64_t(VMM::VMA_DENY_WRITE);
     StrongRef<Node> file{};
     if (!(flags & VMM::MAP_ANONYMOUS)) {
       auto of = t->process->fd_table.get(fd);
@@ -433,12 +575,19 @@ sync<uint64_t> dispatch(TCB *t) {
       if (!of->rd) co_return Syscall::EACCES;
       if (of->type != impl::SEEKING || co_await of->seeking()->file->is_dir()) co_return Syscall::ENODEV;
       if ((flags & VMM::MAP_SHARED) && (prot & VMM::PROT_WRITE) && !of->wr) co_return Syscall::EACCES;
+      if ((flags & VMM::MAP_SHARED) && !of->wr)
+        flags |= VMM::VMA_DENY_WRITE;
       file = of->seeking()->file;
     }
 
-    if (addr != nullptr && !user_range((uintptr_t)addr, length)) co_return Syscall::EFAULT;
+    if (addr != nullptr && !user_range((uintptr_t)addr, length)) {
+      if (flags & (VMM::MAP_FIXED | VMM::MAP_FIXED_NOREPLACE)) co_return Syscall::EINVAL;
+      addr = nullptr;
+    }
 
-    void *p = co_await VMM::mmap(addr, length, prot, flags, file, offset);
+    bool collision = false;
+    void *p = co_await VMM::mmap(addr, length, prot, flags, file, offset, &collision);
+    if (collision) co_return Syscall::EEXIST;
     if (p == VMM::MAP_FAILED) co_return Syscall::EINVAL;
     co_return (uintptr_t)p;
   }
@@ -537,6 +686,19 @@ sync<uint64_t> dispatch(TCB *t) {
 
     bool read = (flags & 0b11) != Syscall::O_WRONLY;
     bool write = (flags & 0b11) != Syscall::O_RDONLY;
+
+    if(streq(path, "/dev/input0")){
+        if((flags & 0b11) != Syscall::O_RDONLY) co_return Syscall::EACCES;
+        if(flags & Syscall::O_DIRECTORY) co_return Syscall::ENOTDIR;
+
+        constexpr uint64_t allowed_flags = Syscall::O_NONBLOCK | Syscall::O_CLOEXEC;
+
+        if(flags & ~allowed_flags) co_return Syscall::EINVAL;
+
+        StrongRef<impl::OpenFile> input{new impl::InputFile((flags & Syscall::O_NONBLOCK) != 0)};
+
+        co_return t->process->fd_table.open(input, (flags & Syscall::O_CLOEXEC) != 0);
+    }
 
     StrongRef<Node> dir = t->process->get_cwd();
     if (path[0] != '/' && dir_fd != Syscall::AT_FDCWD) {
@@ -714,6 +876,17 @@ sync<uint64_t> dispatch(TCB *t) {
 
     co_return co_await t->process->exec(t, res.file, kargv, kenvp);
   }
+  case Syscall::MPROTECT: {
+    const uintptr_t addr = c.rdi;
+    const uint64_t length = c.rsi;
+    const int prot = static_cast<int>(c.rdx);
+
+    if (addr % FRAME_SIZE != 0) co_return Syscall::EINVAL;
+    if (length == 0) co_return 0;
+    if (prot & ~(VMM::PROT_READ | VMM::PROT_WRITE | VMM::PROT_EXEC))
+    co_return Syscall::EINVAL;
+    co_return co_await VMM::mprotect(c.rdi, c.rsi, static_cast<int>(c.rdx));
+  }
   default:
     co_return Syscall::ENOSYS;
   }
@@ -732,7 +905,7 @@ sync<void> TCB::clear_tid() {
 
   if (!addr || !store_tid(addr, 0) || addr % sizeof(uint32_t)) co_return;
   auto mapping = co_await process->as->vma_list_lock;
-  if (process->as->memory_areas) futex_wake(futex_key(this, addr, false), 1);
+  if (VMM::vma_alive(process->as.operator->())) futex_wake(futex_key(this, addr, false), 1);
 }
 
 void Syscall::init_core() {

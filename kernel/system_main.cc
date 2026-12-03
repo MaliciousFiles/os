@@ -18,11 +18,13 @@
 #include "lib/heap.h"
 #include "structures/idt.h"
 #include "machine/limine++.h"
+#include "io/framebuffer.h"
 #include "lib/print.h"
 #include "structures/tlb.h"
 #include "memory/vmm.h"
 #include "machine/x86_64.h"
 #include <cstdint>
+#include "io/ps2.h"
 
 using namespace limine;
 
@@ -36,7 +38,7 @@ char the_heap[6 * 1024 * 1024];
 [[gnu::section(".limine_requests")]] constexpr volatile MultiProcessor mp{};
 [[gnu::section(".limine_requests")]] constexpr volatile HHDM limine_hhdm{};
 [[gnu::section(".limine_requests")]] constexpr volatile DateAtBoot limine_date{};
-
+[[gnu::section(".limine_requests")]] constexpr volatile Framebuffer limine_framebuffer{};
 uint64_t Sys::core_count = 0;
 volatile bool Sys::bootstraping = true;
 uint64_t Sys::start_tsc = 0;
@@ -106,6 +108,29 @@ extern "C" [[noreturn]] void system_main(void) {
 
   Sys::hhdm_offset = limine_hhdm.response->offset;
 
+  auto *fb_response = limine_framebuffer.response;
+  if (fb_response != nullptr && fb_response->framebuffer_count > 0 &&
+      fb_response->framebuffers != nullptr &&
+      fb_response->framebuffers[0] != nullptr) {
+    auto *fb = fb_response->framebuffers[0];
+    KPRINT("framebuffer address=? width=? height=? pitch=? bpp=? hhdm=?\n",
+           fb->address, Dec(fb->width), Dec(fb->height), Dec(fb->pitch),
+           Dec(fb->bpp), limine_hhdm.response->offset);
+    if (Graphics::init(fb) && fb->address != nullptr && fb->width > 0 &&
+        fb->height > 0 && fb->pitch % 4 == 0 &&
+        fb->width <= fb->pitch / 4 && fb->bpp == 32 &&
+        fb->memory_model == LIMINE_FRAMEBUFFER_RGB &&
+        fb->red_mask_size == 8 && fb->red_mask_shift == 16 &&
+        fb->green_mask_size == 8 && fb->green_mask_shift == 8 &&
+        fb->blue_mask_size == 8 && fb->blue_mask_shift == 0) {
+      KPRINT("framebuffer initialized\n");
+    } else {
+      KPRINT("unsupported framebuffer format\n");
+    }
+  } else {
+    KPRINT("no framebuffer provided by Limine\n");
+  }
+
   ASSERT(limine_date.response);
   boot_unix_time = limine_date.response->timestamp;
   tsc_hz = calibrate_tsc();
@@ -147,6 +172,7 @@ extern "C" [[noreturn]] void system_main(void) {
 
   heap::init(uintptr_t(the_heap), sizeof(the_heap));
 
+  PS2::init();
   ///////////////////////////////////////////////////////////////////////////
   // Run global initializers -- has to be done after initializing the heap //
   ///////////////////////////////////////////////////////////////////////////

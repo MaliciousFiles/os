@@ -46,6 +46,14 @@ struct HHDM {
   consteval HHDM() {}
 };
 
+struct Framebuffer {
+  const uint64_t id[4] = LIMINE_FRAMEBUFFER_REQUEST_ID;
+  const uint64_t revision = REVISION;
+  limine_framebuffer_response volatile *response = nullptr;
+
+  consteval Framebuffer() {}
+};
+
 struct DateAtBoot {
   const uint64_t id[4] = LIMINE_DATE_AT_BOOT_REQUEST_ID;
   const uint64_t revision = REVISION;

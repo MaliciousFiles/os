@@ -190,13 +190,19 @@ sync<uint64_t> ELF::load(StrongRef<Node> file) {
     co_return 0;
   }
 
+  uint64_t heap_start = 0;
   bool ok = true;
   for (uint64_t i = 0; ok && (i < h->data.phnum); i++) {
     auto ph = phs[i];
     if (ph->data.type != ProgramHeader::PT_LOAD) continue;
+    if (ph->data.memsz && ph->end_page() > heap_start) heap_start = ph->end_page();
     ok = ph->good_segment(file_size) && co_await ph->load(file);
   }
 
+  if (ok) {
+    auto as = impl::CCB::current()->current_thread->process->as;
+    as->heap_start = as->heap_break = heap_start;
+  }
   delete[] phs;
   if (!ok) co_await VMM::munmap(VA{start}, file_size);
   co_return ok ? h->data.entry : 0;

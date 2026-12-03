@@ -1,0 +1,25 @@
+{
+  "configurations": [
+    {
+      "name": "Kernel",
+      "compilerPath": "/u/gheith/public/tools26/bin/g++",
+      "intelliSenseMode": "linux-gcc-x64",
+      "includePath": [
+        "${workspaceFolder}",
+        "${workspaceFolder}/kernel",
+        "${workspaceFolder}/kernel/**"
+      ],
+      "cStandard": "gnu17",
+      "cppStandard": "gnu++23",
+      "compilerArgs": [
+        "-ffreestanding",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-m64",
+        "-mno-red-zone",
+        "-mcmodel=kernel"
+      ]
+    }
+  ],
+  "version": 4
+}

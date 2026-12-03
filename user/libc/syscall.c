@@ -13,11 +13,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <graphics.h>
 #include <stdarg.h>
 #include <sys/futex.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <poll.h>
 
 #include "pthread_impl.h"
 
@@ -46,12 +48,33 @@ long syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
   return __syscall_result(__syscall(n, a0, a1, a2, a3, a4, a5));
 }
 
+int graphics_get_info(struct graphics_info *info) {
+  return (int)syscall(SYS_graphics_get_info, (long)info, 0, 0, 0, 0, 0);
+}
+
+int graphics_present(const void *pixels, size_t stride, uint32_t format) {
+  return (int)syscall(SYS_graphics_present, (long)pixels, (long)stride,
+                      format, 0, 0, 0);
+}
+
+int graphics_present_rect(const void *pixels, size_t stride, uint32_t format,
+                          uint32_t x, uint32_t y, uint32_t width,
+                          uint32_t height) {
+  const uint64_t origin = ((uint64_t)y << 32) | x;
+  return (int)syscall(SYS_graphics_present_rect, (long)pixels, (long)stride,
+                      format, (long)origin, width, height);
+}
+
 ssize_t read(int fd, void *buf, size_t count) {
   return syscall(SYS_read, fd, (long)buf, (long)count, 0, 0, 0);
 }
 
 ssize_t write(int fd, const void *buf, size_t count) {
   return syscall(SYS_write, fd, (long)buf, (long)count, 0, 0, 0);
+}
+
+int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
+    return (int)syscall(SYS_poll, (long)fds, (long)nfds, timeout, 0, 0, 0);
 }
 
 int close(int fd) { return (int)syscall(SYS_close, fd, 0, 0, 0, 0, 0); }
@@ -137,6 +160,10 @@ int reboot(int magic1, int magic2, int command, void *argument) {
 }
 
 int sched_yield(void) { return (int)syscall(SYS_sched_yield, 0, 0, 0, 0, 0, 0); }
+
+int mprotect(void *addr, size_t length, int prot) {
+  return (int)syscall(SYS_mprotect, (long)addr, (long)length, prot, 0, 0, 0);
+}
 
 void _exit(int status) {
   __syscall(SYS_exit_group, status, 0, 0, 0, 0, 0);
