@@ -92,6 +92,12 @@ private:
 
     bool child = false; // outlives parent
     WeakRef<OpenFile> parent{}; // our listener
+    bool explicit_bind = false;
+    TwoHash explicit_key{};
+    uint64_t connection_epoch = 0;
+    UniqueRef<Packet> syn_payload{};
+    TcpHeader syn_header{};
+    Ipv4Info syn_info{};
 
     Ipv4Addr src_ip = 0;
     uint16_t src_port = 0;
@@ -322,7 +328,12 @@ private:
     void leave_syn_queue();
 
     int64_t bind_locked(const SockAddr &addr, bool allocate_port = false);
-    int64_t send_syn_ack(const Route &r, const TcpHeader &header, const SegOptions &opts, const Ipv4Info &info);
+    int64_t send_syn_ack(const Route &r, const TcpHeader &header, const SegOptions &opts, const Ipv4Info &info,
+                         UniqueRef<Packet> &packet);
+    void save_syn_payload(UniqueRef<Packet> &packet, const TcpHeader &header, const Ipv4Info &info);
+    void deliver_syn_payload();
+    void establish();
+    void disconnect();
     void abort(int64_t errno); // caller holds tcb_lock
 
     enum Flags : uint8_t { CWR = 1, ECE = 2, URG = 4, ACK = 8, PSH = 16, RST = 32, SYN = 64, FIN = 128 };
@@ -369,7 +380,7 @@ private:
     void receive_fin();
     void enter_time_wait();
     void reset_and_finish();
-    void close_listener();
+    void close_listener(bool preserve_binding = false);
     void release_binding();
     void finish();
     void arm_timer();
