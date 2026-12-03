@@ -20,12 +20,6 @@ int main(void) {
   const int32_t height = (int32_t)surface.display.height;
   int32_t scale = width / WIDTH;
   if (height / HEIGHT < scale) scale = height / HEIGHT;
-  if (scale < 1) {
-    graphics_surface_destroy(&surface);
-    return fail("demo2: display is too small\n",
-                sizeof("demo2: display is too small\n") - 1);
-  }
-
   const int32_t image_width = WIDTH * scale;
   const int32_t image_height = HEIGHT * scale;
   const int32_t left = (width - image_width) / 2;
