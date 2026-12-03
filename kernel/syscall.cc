@@ -27,6 +27,7 @@
 #include "io/framebuffer.h"
 #include "user/libc/include/poll.h"
 
+#include <cstddef>
 #include <utility>
 
 #include "kernel_main.h"
@@ -136,6 +137,65 @@ int64_t present_graphics(uintptr_t source, uint64_t stride, uint32_t format) {
                                  Graphics::fb.width, Graphics::fb.height);
 }
 
+struct LinuxStat {
+  uint64_t dev, ino, nlink;
+  uint32_t mode, uid, gid, pad;
+  uint64_t rdev;
+  int64_t size, blksize, blocks;
+  uint64_t atimeSec, atimeNsec;
+  uint64_t mtimeSec, mtimeNsec;
+  uint64_t ctimeSec, ctimeNsec;
+  int64_t reserved[3];
+};
+
+static_assert(sizeof(LinuxStat) == 144);
+static_assert(offsetof(LinuxStat, mode) == 24);
+static_assert(offsetof(LinuxStat, size) == 48);
+static_assert(offsetof(LinuxStat, reserved) == 120);
+
+sync<void> statNode(Node *node, LinuxStat &stat) {
+  auto proof = co_await node->inode.readonly();
+  const auto &inode = proof.data();
+
+  stat.dev = 1; // one ext2 filesystem
+  stat.ino = node->number;
+  stat.nlink = inode.links_count;
+  stat.mode = inode.mode;
+  stat.uid = inode.uid;
+  stat.gid = inode.gid;
+  stat.size = inode.size_low;
+  stat.blksize = node->block_size;
+  stat.blocks = inode.sectors;
+  stat.atimeSec = inode.atime;
+  stat.mtimeSec = inode.mtime;
+  stat.ctimeSec = inode.ctime;
+}
+
+sync<int64_t> statFd(TCB *t, uint64_t fd, void *out) {
+  auto file = t->process->fd_table.get(fd);
+  if (file == nullptr) co_return Syscall::EBADF;
+
+  LinuxStat stat{};
+  if (auto *seeking = file->seeking()) {
+    co_await statNode(seeking->file.operator->(), stat);
+  } else {
+    // Basic metadata for the console and pipes.
+    stat.dev = 2;
+    stat.nlink = 1;
+    stat.blksize = FRAME_SIZE;
+    if (file->type == impl::CONSOLE) {
+      stat.mode = Ext2Inode::CharacterDevice | 0620;
+      stat.rdev = 0x101;
+    } else {
+      stat.mode = Ext2Inode::FIFO | 0600;
+    }
+  }
+
+  // The inode lock is released before copying to user memory.
+  if (!write_user(out, &stat, sizeof(stat))) co_return Syscall::EFAULT;
+  co_return 0;
+}
+
 constexpr uint64_t PATH_MAX = 4096;
 
 struct Path { char bytes[PATH_MAX]; };
@@ -180,17 +240,19 @@ sync<uint64_t> getcwd(TCB *t, char *buf, uint64_t size) {
 }
 
 // copies a NULL-terminated array of NUL-terminated user strings (argv/envp) into kernel memory
-char **copy_strings(uintptr_t list) {
+char **copy_strings(uintptr_t list, uint64_t &budget, int64_t &error) {
   if (list == 0) return new char*[1]{nullptr};
 
   uint64_t n = 0;
   while (true) {
     char *s;
-    if (n >= PATH_MAX || !read_user(&s, (void*)(list + n*sizeof(char*)), sizeof(s))) return nullptr;
+    if (n >= budget / sizeof(char*)) { error = Syscall::E2BIG; return nullptr; }
+    if (!read_user(&s, (void*)(list + n*sizeof(char*)), sizeof(s))) return nullptr;
     if (s == nullptr) break;
     n++;
   }
 
+  budget -= n * sizeof(char*);
   char **out = new char*[n+1]();
   for (uint64_t i = 0; i < n; i++) {
     char *s;
@@ -198,7 +260,12 @@ char **copy_strings(uintptr_t list) {
     uint64_t len = 0;
     while (true) {
       char ch;
-      if (len >= PATH_MAX || !read_user(&ch, (void*)(uintptr_t(s) + len), 1)) {
+      if (len >= budget) {
+        error = Syscall::E2BIG;
+        impl::free_strings(out);
+        return nullptr;
+      }
+      if (!read_user(&ch, (void*)(uintptr_t(s) + len), 1)) {
         impl::free_strings(out);
         return nullptr;
       }
@@ -209,6 +276,7 @@ char **copy_strings(uintptr_t list) {
     out[i] = new char[len+1];
     if (!read_user(out[i], s, len+1)) { impl::free_strings(out); return nullptr; }
     out[i][len] = '\0';
+    budget -= len + 1;
   }
   out[n] = nullptr;
   return out;
@@ -416,6 +484,47 @@ sync<uint64_t> dispatch(TCB *t) {
     if (file->type == impl::PIPE) co_return co_await file->read(buf, len); // copies out transactionally
     co_return co_await buffered_io(file.operator->(), buf, len, false);
   }
+  case Syscall::PREAD64: {
+    uint64_t fd = c.rdi;
+    auto *buf = reinterpret_cast<char *>(c.rsi);
+    uint64_t len = c.rdx;
+    int64_t offset = static_cast<int64_t>(c.r10);
+
+    if (offset < 0) co_return Syscall::EINVAL;
+
+    auto file = t->process->fd_table.get(fd);
+    if (file == nullptr || !file->rd) co_return Syscall::EBADF;
+
+    auto *seeking = file->seeking();
+    if (seeking == nullptr) co_return Syscall::ESPIPE;
+    if (co_await seeking->file->is_dir()) co_return Syscall::EISDIR;
+    if (len == 0) co_return 0;
+    if (!user_range(reinterpret_cast<uintptr_t>(buf), len)) co_return Syscall::EFAULT;
+
+    char bounce[FRAME_SIZE];
+    uint64_t total = 0;
+    uint64_t pos = static_cast<uint64_t>(offset);
+
+    //ext2 takes a 32-bit offset, so keep each read inside its range
+    while (total < len && pos < UINT32_MAX && !impl::current_thread_dead()) {
+      uint64_t chunk = std::min<uint64_t>(FRAME_SIZE, len - total);
+      chunk = std::min<uint64_t>(chunk, UINT32_MAX - pos);
+
+      int64_t count = co_await seeking->file->read_all(pos, chunk, bounce);
+      if (count < 0) co_return total ? total : count;
+      if (count == 0 || impl::current_thread_dead()) break;
+
+      //copy out after the file read so a user page fault happens outside it
+      uint64_t left = VMM::copy_user_(buf + total, bounce, count);
+      total += count - left;
+      if (left) co_return total ? total : Syscall::EFAULT;
+
+      pos += count;
+      if (static_cast<uint64_t>(count) < chunk) break;
+    }
+
+    co_return total;
+  }
   case Syscall::WRITE: {
     // write(fd, buf, len): stdout (1) goes to the console (COM2), stderr (2) to
     // the debug output (COM1).
@@ -437,6 +546,49 @@ sync<uint64_t> dispatch(TCB *t) {
   }
   case Syscall::POLL: {
       co_return co_await poll_input_fds(t, c.rdi, c.rsi, int32_t(c.rdx));
+  }
+  case Syscall::WRITEV: {
+    struct Iovec {
+      uintptr_t base;
+      uint64_t len;
+    };
+
+    uint64_t fd = c.rdi;
+    uintptr_t iov = c.rsi;
+    uint64_t count = c.rdx;
+
+    if (count > 1024) co_return Syscall::EINVAL;
+
+    auto file = t->process->fd_table.get(fd);
+    if (file == nullptr || !file->wr) co_return Syscall::EBADF;
+    if (count == 0) co_return 0;
+    if (!user_range(iov, count * sizeof(Iovec))) co_return Syscall::EFAULT;
+
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < count && !impl::current_thread_dead(); i++) {
+      Iovec entry;
+      auto *addr = reinterpret_cast<const void *>(iov + i * sizeof(Iovec));
+
+      //copy the descriptor before using its buffer address
+      if (!read_user(&entry, addr, sizeof(entry))) {
+        co_return total ? total : Syscall::EFAULT;
+      }
+      if (entry.len == 0) continue;
+      if (!user_range(entry.base, entry.len)) {
+        co_return total ? total : Syscall::EFAULT;
+      }
+
+      auto *buf = reinterpret_cast<char *>(entry.base);
+      int64_t written = co_await buffered_io(file.operator->(), buf, entry.len, true);
+      if (written < 0) co_return total ? total : written;
+
+      total += written;
+
+      //stop here if only part of this buffer was written
+      if (static_cast<uint64_t>(written) < entry.len) break;
+    }
+
+    co_return total;
   }
   case Syscall::SCHED_YIELD: {
     co_await yield();
@@ -547,9 +699,11 @@ sync<uint64_t> dispatch(TCB *t) {
     {
       TCB *z = t->process->leader; while (z) { ASSERT(z->zombie); z = z->next_process; }
       t->process->finish(c.rdi);
-    } else if (t->stack_size != 0) {
+        } else if (t->stack_size != 0) {
       // clone3 stacks belong to the caller (pthread_join unmaps them).
-      co_await VMM::munmap(VA{t->stack_base}, t->stack_size);
+      // stacks from setup_stack have guard page, unmap that too
+      co_await VMM::munmap(VA{t->stack_base - t->guard_size},
+                           t->stack_size + t->guard_size);
     }
     co_return 0;
   }
@@ -566,6 +720,7 @@ sync<uint64_t> dispatch(TCB *t) {
     uint64_t flags = c.r10;
     uint64_t fd = c.r8;
     uint64_t offset = c.r9;
+    flags &= ~uint64_t(VMM::VMA_DENY_WRITE);
 
     flags &= ~uint64_t(VMM::VMA_DENY_WRITE);
     StrongRef<Node> file{};
@@ -578,6 +733,8 @@ sync<uint64_t> dispatch(TCB *t) {
       if ((flags & VMM::MAP_SHARED) && !of->wr)
         flags |= VMM::VMA_DENY_WRITE;
       file = of->seeking()->file;
+      if ((flags & VMM::MAP_SHARED) && !of->wr)
+        flags |= VMM::VMA_DENY_WRITE;
     }
 
     if (addr != nullptr && !user_range((uintptr_t)addr, length)) {
@@ -756,6 +913,28 @@ sync<uint64_t> dispatch(TCB *t) {
     }
     co_return 0;
   }
+  case Syscall::FSTAT:
+    co_return co_await statFd(t, c.rdi, reinterpret_cast<void *>(c.rsi));
+  case Syscall::NEWFSTATAT: {
+    if (!(c.r10 & Syscall::AT_EMPTY_PATH)) co_return Syscall::ENOSYS;
+
+    char first;
+    if (!read_user(&first, reinterpret_cast<const void *>(c.rsi), sizeof(first))) {
+      co_return Syscall::EFAULT;
+    }
+    if (first != '\0') co_return Syscall::ENOSYS;
+
+    auto *out = reinterpret_cast<void *>(c.rdx);
+    if (c.rdi == Syscall::AT_FDCWD) {
+      auto cwd = t->process->get_cwd();
+      LinuxStat stat{};
+      co_await statNode(cwd.operator->(), stat);
+      if (!write_user(out, &stat, sizeof(stat))) co_return Syscall::EFAULT;
+      co_return 0;
+    }
+
+    co_return co_await statFd(t, c.rdi, out);
+  }
   case Syscall::CLOSE: {
     // close(fd)
     uint64_t fd = c.rdi;
@@ -793,6 +972,28 @@ sync<uint64_t> dispatch(TCB *t) {
     t->process->set_cwd(res.file);
 
     co_return 0;
+  }
+  case Syscall::ARCH_PRCTL: {
+    uint32_t op = static_cast<uint32_t>(c.rdi);
+    uint64_t addr = c.rsi;
+
+    if (op == Syscall::ARCH_SET_FS) {
+      if (addr >= VMM::VA_END) co_return Syscall::EPERM;
+
+      // Resume loads this thread's saved FS base.
+      c.fs_base = addr;
+      co_return 0;
+    }
+
+    if (op == Syscall::ARCH_GET_FS) {
+      uint64_t base = c.fs_base;
+      if (!write_user(reinterpret_cast<void *>(addr), &base, sizeof(base))) {
+        co_return Syscall::EFAULT;
+      }
+      co_return 0;
+    }
+
+    co_return Syscall::EINVAL;
   }
   case Syscall::GETPPID: { co_return t->process->ppid; }
   case Syscall::GETTID: { co_return t->tid; }
@@ -866,15 +1067,44 @@ sync<uint64_t> dispatch(TCB *t) {
     if (res.error) co_return res.error;
     if (!co_await res.file->is_file()) co_return Syscall::EACCES;
 
-    char **kargv = copy_strings(argv);
-    if (kargv == nullptr) co_return Syscall::EFAULT;
-    char **kenvp = copy_strings(envp);
+    uint64_t budget = impl::PROCESS_STACK_SIZE;
+    int64_t copy_error = Syscall::EFAULT;
+    char **kargv = copy_strings(argv, budget, copy_error);
+    if (kargv == nullptr) co_return copy_error;
+    char **kenvp = copy_strings(envp, budget, copy_error);
     if (kenvp == nullptr) {
       impl::free_strings(kargv);
-      co_return Syscall::EFAULT;
+      co_return copy_error;
     }
 
-    co_return co_await t->process->exec(t, res.file, kargv, kenvp);
+    // Linux's executed name for a path relative to an explicit directory fd.
+    // Keep the lookup path above unchanged; this name is only for AT_EXECFN.
+    struct ExecName { char bytes[PATH_MAX + 32]; };
+    UniqueRef<ExecName> execname;
+    if (path[0] != '/' && dir_fd != Syscall::AT_FDCWD) {
+      execname = UniqueRef<ExecName>{new ExecName};
+      char *out = execname->bytes;
+      constexpr char prefix[] = "/dev/fd/";
+      memcpy(out, prefix, sizeof(prefix) - 1);
+      out += sizeof(prefix) - 1;
+      char digits[20];
+      unsigned n = 0;
+      do {
+        digits[n++] = '0' + dir_fd % 10;
+        dir_fd /= 10;
+      } while (dir_fd);
+      while (n) *out++ = digits[--n];
+      *out++ = '/';
+      memcpy(out, path, strlen(path) + 1);
+      path = execname->bytes;
+    }
+
+    co_return co_await t->process->exec(t, res.file, path, kargv, kenvp);
+  }
+  case Syscall::SET_TID_ADDRESS: {
+    // remember where to write 0 when the thread exits
+    t->clear_tid_addr = c.rdi;
+    co_return t->tid;
   }
   case Syscall::MPROTECT: {
     const uintptr_t addr = c.rdi;

@@ -33,16 +33,22 @@ constexpr uint64_t WRITE = 1;        // write(fd, buf, len), to the console
 constexpr uint64_t OPEN = 2;         // open(path, flags, mode)
 constexpr uint64_t CLOSE = 3;        // close(fd)
 constexpr uint64_t POLL = 7;
+constexpr uint64_t FSTAT = 5;        // fstat(fd, statbuf)
 constexpr uint64_t LSEEK = 8;        // lseek(fd, offset, whence)
 constexpr uint64_t MMAP = 9;         // mmap(addr, length, prot, flags, fd,
                                      //      offset), anonymous or MAP_PRIVATE
                                      //      file (MAP_FILE is 0)
+
+constexpr uint64_t SET_TID_ADDRESS = 218; // set_tid_address(tidptr)
+
 constexpr uint64_t MUNMAP = 11;      // munmap(addr, length)
 constexpr uint64_t BRK = 12;
 constexpr uint64_t MINCORE = 27;
 constexpr uint64_t MADVISE = 28;
 constexpr uint64_t RT_SIGACTION = 13;
 constexpr uint64_t RT_SIGRETURN = 15;
+constexpr uint64_t PREAD64 = 17; // pread64(fd, buf, len, offset)
+constexpr uint64_t WRITEV = 20;
 constexpr uint64_t NANOSLEEP = 35;
 constexpr uint64_t ALARM = 37;
 constexpr uint64_t KILL = 62;
@@ -57,6 +63,7 @@ constexpr uint64_t WAIT4 = 61;       // wait4(pid, status, options, rusage),
 constexpr uint64_t GETCWD = 79;      // getcwd(buf, size), returns bytes including NUL
 constexpr uint64_t CHDIR = 80;       // chdir(path)
 constexpr uint64_t GETPPID = 110;    // getppid()
+constexpr uint64_t ARCH_PRCTL = 158; // arch_prctl(op, addr)
 constexpr uint64_t REBOOT = 169;     // reboot(magic, magic2, cmd, arg), all
                                      //      actions shut down
 constexpr uint64_t GETTID = 186;     // gettid()
@@ -65,6 +72,7 @@ constexpr uint64_t EXIT_GROUP = 231; // exit_group(code), the whole process
 constexpr uint64_t OPENAT = 257;     // openat(dirfd, path, flags, mode),
                                      //      ignore permissions and write to
                                      //      files
+constexpr uint64_t NEWFSTATAT = 262; // newfstatat(dirfd, path, statbuf, flags)
 constexpr uint64_t DUP3 = 292;       // dup3(oldFd, newFd, flags)
 constexpr uint64_t PIPE2 = 293;      // pipe2(pipefd[2], flags)
 constexpr uint64_t EXECVEAT = 322;   // execveat(dirfd, path, argv, envp,
@@ -98,6 +106,9 @@ constexpr uint64_t AT_FDCWD = -100;
 constexpr uint64_t AT_SYMLINK_NOFOLLOW = 0x100;
 constexpr uint64_t AT_EMPTY_PATH = 0x1000;
 
+constexpr uint32_t ARCH_SET_FS = 0x1002;
+constexpr uint32_t ARCH_GET_FS = 0x1003;
+
 constexpr uint32_t FUTEX_WAIT = 0;
 constexpr uint32_t FUTEX_WAKE = 1;
 constexpr uint32_t FUTEX_PRIVATE_FLAG = 128;
@@ -121,8 +132,12 @@ constexpr uint64_t CLONE_PARENT_SETTID = 0x100000;
 constexpr uint64_t CLONE_CHILD_CLEARTID = 0x200000;
 
 // error results
+constexpr int64_t EPERM = -1;
 constexpr int64_t ENOENT = -2;
 constexpr int64_t ESRCH = -3;
+constexpr int64_t EIO = -5;
+constexpr int64_t E2BIG = -7;
+constexpr int64_t ENOEXEC = -8;
 constexpr int64_t EBADF = -9;
 constexpr int64_t ECHILD = -10;
 constexpr int64_t EAGAIN = -11;
@@ -143,6 +158,7 @@ constexpr int64_t ENAMETOOLONG = -36;
 constexpr int64_t ENOSYS = -38;
 constexpr int64_t ELOOP = -40;
 constexpr int64_t EOVERFLOW = -75;
+constexpr int64_t ELIBBAD = -80;
 
 constexpr uint64_t RUSAGE_STRUCT_SIZE = 152;
 

@@ -1,0 +1,13 @@
+PASS: rw_to_r_keeps_data
+PASS: write_after_r_faults
+PASS: r_to_rw_writable_again
+PASS: untouched_pages
+PASS: neighbors_keep_perms
+PASS: prot_none_blocks_then_restores
+PASS: file_backed_split_keeps_offsets
+PASS: exec_on_and_off
+PASS: shared_r_to_rw
+PASS: fork_cow_after_mprotect
+PASS: bad_args_change_nothing
+PASS: many_splits_and_merges
+*** PASS: mprotect

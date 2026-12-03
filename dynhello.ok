@@ -1,0 +1,3 @@
+running /bin/hello (dynamically linked)
+hello from a dynamic program
+PASS: dynamic hello exited with status 0

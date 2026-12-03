@@ -165,16 +165,204 @@ uint64_t TCB::provision_tid() {
   return current_tid++;
 }
 
+namespace {
+struct ExecFiles {
+    ELF::Info mainInfo{};
+    ELF::Info interpInfo{};
+    StrongRef<Node> interpFile{};
+};
+
+//check both files before tearing down the old process
+sync<int64_t> prepareExec(StrongRef<Node> file, StrongRef<Node> cwd, ExecFiles &files) {
+    files.mainInfo = co_await ELF::parse(file);
+    if (!files.mainInfo.ok) co_return Syscall::ENOEXEC;
+    if (!files.mainInfo.hasInterp) co_return 0;
+
+    auto result = co_await fs->find(cwd, files.mainInfo.interp);
+    if (result.error) co_return result.error;
+    if (!co_await result.file->is_file()) co_return Syscall::EACCES;
+
+    files.interpFile = result.file;
+    files.interpInfo = co_await ELF::parse(files.interpFile);
+    if (!files.interpInfo.ok || !files.interpInfo.isPie || files.interpInfo.hasInterp) {
+        co_return Syscall::ELIBBAD;
+    }
+    co_return 0;
+}
+
+struct AuxEntry {
+    uint64_t type;
+    uint64_t value;
+};
+
+struct StackInfo {
+    uint64_t argc = 0;
+    uint64_t envc = 0;
+    uint64_t size = 0;
+    uint64_t random[2]{};
+};
+
+//include the terminating auxv entry in the count
+constexpr uint64_t AUX_COUNT = 15;
+
+bool measureStack(const char *path, char *const argv[], char *const envp[],
+                  uint64_t stackSize, StackInfo &stack) {
+    //use the same aligned capacity as setup_stack
+    const uint64_t capacity = stackSize & ~uint64_t(15);
+    const uint64_t fixed = 3 * sizeof(uint64_t) + AUX_COUNT * sizeof(AuxEntry) + sizeof(stack.random);
+    if (capacity < fixed) return false;
+    uint64_t remaining = capacity - fixed;
+    auto account = [&remaining](uint64_t bytes) {
+        if (bytes > remaining) return false;
+        remaining -= bytes;
+        return true;
+    };
+
+    if (!account(strlen(path) + 1)) return false;
+    while (argv[stack.argc]) {
+        if (!account(sizeof(uint64_t)) || !account(strlen(argv[stack.argc]) + 1)) {
+            return false;
+        }
+        ++stack.argc;
+    }
+    while (envp[stack.envc]) {
+        if (!account(sizeof(uint64_t)) || !account(strlen(envp[stack.envc]) + 1)) {
+            return false;
+        }
+        ++stack.envc;
+    }
+
+    const uint64_t bytes = capacity - remaining;
+    stack.size = (bytes + 15) & ~uint64_t(15);
+    return stack.size <= capacity;
+}
+
+//get real random bytes before tearing down the old process
+bool fillRandom(StackInfo &stack) {
+    uint32_t a, b, c, d;
+    cpuid(1, 0, &a, &b, &c, &d);
+    if (!(c & (1u << 30))) return false;
+
+    for (auto &word : stack.random) {
+        unsigned char ready = 0;
+        for (int attempt = 0; attempt < 10 && !ready; ++attempt) {
+            asm volatile("rdrand %0; setc %1" : "=&r"(word), "=qm"(ready) : : "cc");
+        }
+        if (!ready) return false;
+    }
+    return true;
+}
+
+uintptr_t writeStack(TCB *t, const char *path, char *const argv[], char *const envp[],
+                     const StackInfo &stack, const ELF::Loaded &mainImage, uint64_t interpBias) {
+    uintptr_t top = t->context.rsp;
+    ASSERT(top >= t->stack_base && stack.size <= top - t->stack_base);
+    const uintptr_t start = top - stack.size;
+    auto *words = reinterpret_cast<uint64_t *>(start);
+
+    //copy strings from the top so we can write their pointers directly below
+    auto copyString = [&top](const char *str) {
+        const uint64_t len = strlen(str) + 1;
+        top -= len;
+        memcpy(reinterpret_cast<void *>(top), str, len);
+        return top;
+    };
+
+    *words++ = stack.argc;
+    for (uint64_t i = 0; i < stack.argc; ++i) *words++ = copyString(argv[i]);
+    *words++ = 0;
+    for (uint64_t i = 0; i < stack.envc; ++i) *words++ = copyString(envp[i]);
+    *words++ = 0;
+
+    const uintptr_t execName = copyString(path);
+    top -= sizeof(stack.random);
+    memcpy(reinterpret_cast<void *>(top), stack.random, sizeof(stack.random));
+
+    //this kernel has one root identity
+    const AuxEntry aux[] = {
+        {3, mainImage.phdr},    //at_phdr
+        {4, mainImage.phent},   //at_phent
+        {5, mainImage.phnum},   //at_phnum
+        {6, FRAME_SIZE},        //at_pagesz
+        {7, interpBias},        //at_base needs the interpreter's load bias
+        {9, mainImage.entry},   //at_entry still points to the main executable
+        {11, 0},               //at_uid
+        {12, 0},               //at_euid
+        {13, 0},               //at_gid
+        {14, 0},               //at_egid
+        {17, 100},             //at_clktck
+        {23, 0},               //at_secure
+        {25, top},             //at_random
+        {31, execName},        //at_execfn keeps the path separate from argv[0]
+        {0, 0}                 //at_null
+    };
+    static_assert(sizeof(aux) == AUX_COUNT * sizeof(AuxEntry));
+    ASSERT(reinterpret_cast<uintptr_t>(words) + sizeof(aux) <= top);
+    memcpy(words, aux, sizeof(aux));
+    return start;
+}
+
+//map both images before choosing a spot for the stack
+sync<bool> startExec(TCB *t, StrongRef<Node> file, const ExecFiles &files,
+                     const char *path, char *const argv[], char *const envp[],
+                     const StackInfo &stack, uint64_t stackSize) {
+    CCB::current()->current_thread = t;
+    auto mainImage = co_await ELF::map(file, files.mainInfo, ELF::PLACE_MAIN);
+    if (!mainImage.ok) co_return false;
+    t->process->as->heap_start = t->process->as->heap_break = mainImage.end;
+
+    uint64_t entry = mainImage.entry;
+    uint64_t interpBias = 0;
+    if (files.mainInfo.hasInterp) {
+        auto interpImage = co_await ELF::map(files.interpFile, files.interpInfo, ELF::PLACE_INTERP);
+        if (!interpImage.ok) co_return false;
+        entry = interpImage.entry;
+        interpBias = interpImage.bias;
+    }
+
+    int prot = VMM::PROT_READ | VMM::PROT_WRITE;
+    if (files.mainInfo.stackExec) prot |= VMM::PROT_EXEC;
+    if (!co_await t->setup_stack(stackSize, prot)) co_return false;
+
+    const uintptr_t sp = writeStack(t, path, argv, envp, stack, mainImage, interpBias);
+    t->context = UserContext{};
+    t->context.rip = entry;
+    t->context.rsp = sp;
+    t->context.rflags = FORCED_FLAGS;
+    co_return true;
+}
+} // namespace
+
 sync<StrongRef<TCB>> PCB::create(StrongRef<Node> init, uint64_t stack_size) {
-  StrongRef<PCB> pcb{new PCB{provision_pid()}};
-  pcb->self = WeakRef{pcb};
-  pcb->cwd = fs->root;
-  { LockGuard g{pid_lock}; process_table.put(pcb->pid, WeakRef{pcb}); }
+    StrongRef<PCB> pcb{new PCB{provision_pid()}};
+    pcb->self = WeakRef{pcb};
+    pcb->cwd = fs->root;
+    { LockGuard g{pid_lock}; process_table.put(pcb->pid, WeakRef{pcb}); }
 
-  StrongRef<TCB> thread = co_await pcb->create_thread(stack_size);
-  co_await thread->load_and_enter(init);
+    StrongRef<TCB> thread = co_await pcb->create_thread();
+    if (thread == nullptr) {
+        pcb->finish(127);
+        co_return StrongRef<TCB>{};
+    }
 
-  co_return thread;
+    char path[] = "/sbin/init";
+    char *argv[] = {path, nullptr};
+    char *envp[] = {nullptr};
+    ExecFiles files{};
+    StackInfo stack{};
+    const int64_t error = co_await prepareExec(init, pcb->get_cwd(), files);
+    bool ready = !error && measureStack(path, argv, envp, stack_size, stack) && fillRandom(stack);
+    if (ready) {
+        ready = co_await startExec(thread.operator->(), init, files, path, argv, envp, stack, stack_size);
+    }
+    if (!ready) {
+        thread->zombie = true;
+        pcb->finish(127);
+        CCB::current()->current_thread = nullptr;
+        drop_to_kernel_cr3();
+        co_return StrongRef<TCB>{};
+    }
+    co_return thread;
 }
 
 sync<StrongRef<PCB>> PCB::fork(const UserContext &ctx) {
@@ -217,7 +405,22 @@ void free_strings(char **v) {
     delete[] v;
 }
 
-sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, char **argv, char **envp) {
+sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, const char *path, char **argv, char **envp) {
+    ExecFiles files{};
+    StackInfo stack{};
+    int64_t error = co_await prepareExec(file, get_cwd(), files);
+    if (!error && !measureStack(path, argv, envp, PROCESS_STACK_SIZE, stack)) {
+        error = Syscall::E2BIG;
+    }
+    if (!error && !fillRandom(stack)) {
+        error = Syscall::EIO;
+    }
+    if (error) {
+        free_strings(argv);
+        free_strings(envp);
+        co_return error;
+    }
+
     for (TCB *s = leader; s; s = s->next_process) {
         if (s == t || s->zombie) continue;
         co_await s->clear_tid();
@@ -258,42 +461,7 @@ sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, char **argv, char **envp)
     }
     set_cr3(as->cr3_phys());
 
-    uint64_t entry = co_await ELF::load(file);
-    bool ok = entry != 0 && co_await t->setup_stack(PROCESS_STACK_SIZE);
-
-    if (ok) {
-        // strings go at the top of the stack, then argc, argv, NULL, envp, NULL
-        char *p = (char*)t->context.rsp;
-        uint64_t argc = 0, envc = 0;
-        while (argv[argc]) argc++;
-        while (envp[envc]) envc++;
-
-        auto *ptrs = new uint64_t[argc + envc];
-        for (uint64_t i = argc + envc; i-- > 0;) {
-            char *s = i < argc ? argv[i] : envp[i - argc];
-            uint64_t len = strlen(s) + 1;
-            p -= len;
-            memcpy(p, s, len);
-            ptrs[i] = (uint64_t)p;
-        }
-
-        // argc, argv, NULL, envp, NULL, auxv (empty: AT_NULL, 0)
-        uint64_t words = argc + envc + 5;
-        uint64_t *sp = (uint64_t*)((uintptr_t)(p - words * sizeof(uint64_t)) & ~uintptr_t(15));
-        sp[0] = argc;
-        for (uint64_t i = 0; i < argc; i++) sp[1 + i] = ptrs[i];
-        sp[1 + argc] = 0;
-        for (uint64_t i = 0; i < envc; i++) sp[2 + argc + i] = ptrs[argc + i];
-        sp[2 + argc + envc] = 0;
-        sp[3 + argc + envc] = 0;
-        sp[4 + argc + envc] = 0;
-        delete[] ptrs;
-
-        t->context = UserContext{};
-        t->context.rip = entry;
-        t->context.rsp = (uintptr_t)sp;
-        t->context.rflags = FORCED_FLAGS;
-    }
+    const bool ok = co_await startExec(t, file, files, path, argv, envp, stack, PROCESS_STACK_SIZE);
 
     free_strings(argv);
     free_strings(envp);
@@ -306,7 +474,7 @@ sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, char **argv, char **envp)
     co_return 0;
 }
 
-sync<StrongRef<TCB>> PCB::create_thread(uint64_t stack_size)
+sync<StrongRef<TCB>> PCB::create_thread()
 {
     if (get_cr3() != as->cr3_phys()) set_cr3(as->cr3_phys());
 
@@ -317,7 +485,6 @@ sync<StrongRef<TCB>> PCB::create_thread(uint64_t stack_size)
 
     StrongRef t{new TCB{pcb, TCB::provision_tid()}};
     t->self = WeakRef{t};
-    if (!co_await t->setup_stack(stack_size)) co_return StrongRef<TCB>{};
     t->anchor = t;
 
     if (leader == nullptr) leader = tail = t.operator->();

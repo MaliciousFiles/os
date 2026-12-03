@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "structures/aslr.h"
 #include "async/future.h"
 #include "lib/shared.h"
 #include "async/spin_lock.h"
@@ -541,9 +542,9 @@ private:
     SpinLock forkLock;
 public:
     sync<StrongRef<PCB>> fork(const UserContext &ctx);
-    sync<uint64_t> exec(TCB *t, StrongRef<Node> file, char **argv, char **envp);
+    sync<uint64_t> exec(TCB *t, StrongRef<Node> file, const char *path, char **argv, char **envp);
     sync<uint64_t> wait_child(uint64_t pid, bool &found);
-    sync<StrongRef<TCB>> create_thread(uint64_t stack_size);
+    sync<StrongRef<TCB>> create_thread();
     void finish(uint64_t exit_code);
 
     PCB(const PCB &) = delete;
@@ -606,50 +607,44 @@ struct TCB {
 
     // Only stacks allocated by setup_stack are kernel-owned. clone3 stacks
     // are caller-owned and must not be unmapped by the thread-exit path.
-    uint64_t stack_base = 0, stack_size = 0;
+    uint64_t stack_base = 0, stack_size = 0, guard_size = 0;
 
     TCB(StrongRef<PCB> process, uint64_t tid)
         : tid(tid), process(process) {
         context.rflags = FORCED_FLAGS;
     }
 
-    sync<bool> setup_stack(uint64_t stack_size) {
+    sync<bool> setup_stack(uint64_t stack_size, int prot = VMM::PROT_READ | VMM::PROT_WRITE) {
         CCB::current()->current_thread = this;
 
-        this->stack_size = stack_size + FRAME_SIZE;
-        stack_base = (uintptr_t)co_await VMM::mmap(
-            (void*)(0x700000000000ull - tid * 0x1000000ull), this->stack_size, VMM::PROT_NONE,
-            VMM::MAP_PRIVATE | VMM::MAP_ANONYMOUS, {}, 0);
-        if ((void *)stack_base == VMM::MAP_FAILED) co_return false;
+        this->stack_size = stack_size;
+        this->guard_size = FRAME_SIZE;
 
-        void *usable = (void*)(stack_base + FRAME_SIZE);
-        void *mapped = co_await VMM::mmap(usable, stack_size, VMM::PROT_READ | VMM::PROT_WRITE,
+        // aslr: slide stack down rand num of pages (>=256mb)
+        uint64_t slide = 0;
+        if (ASLR_ON) slide = (aslrRandom() % 0x10000) * 4096ull;
+        void *hint = (void*)(0x700000000000ull - tid * 0x1000000ull - slide);
+
+        // reserve guard + stack as PROT_NONE, then open up everything above the guard page
+        auto reservation = (uintptr_t)co_await VMM::mmap(
+            hint, guard_size + stack_size, VMM::PROT_NONE,
+            VMM::MAP_PRIVATE | VMM::MAP_ANONYMOUS, {}, 0);
+        if ((void *)reservation == VMM::MAP_FAILED) co_return false;
+
+        stack_base = reservation + guard_size;
+        void *mapped = co_await VMM::mmap((void*)stack_base, stack_size, prot,
             VMM::MAP_PRIVATE | VMM::MAP_ANONYMOUS | VMM::MAP_FIXED, {}, 0);
-        if (mapped != usable) {
-            co_await VMM::munmap((void*)stack_base, this->stack_size);
+        if (mapped != (void*)stack_base) {
+            co_await VMM::munmap((void*)reservation, guard_size + stack_size);
             co_return false;
         }
-        uintptr_t stack_top = (stack_base + this->stack_size) & ~uintptr_t(15);
+        uintptr_t stack_top = (stack_base + stack_size) & ~uintptr_t(15);
         context.rsp = stack_top;
         co_return true;
     }
 
     TCB(StrongRef<PCB> process, const UserContext &parent_ctx, uint64_t tid)
         : context(parent_ctx), tid(tid), process(process) {}
-
-    sync<void> load_and_enter(StrongRef<Node> file) {
-        CCB::current()->current_thread = this; // all memory operations should operate with this thread
-        context.rip = co_await ELF::load(file);
-        constexpr char name[] = "/sbin/init";
-        uintptr_t arg = context.rsp - sizeof(name);
-        memcpy((void*)arg, name, sizeof(name));
-        // argc, argv[0], NULL, envp NULL, AT_NULL.
-        uint64_t *sp = (uint64_t*)((arg - 6 * sizeof(uint64_t)) & ~uintptr_t(15));
-        for (int i = 0; i < 6; i++) sp[i] = 0;
-        sp[0] = 1;
-        sp[1] = arg;
-        context.rsp = (uintptr_t)sp;
-    }
 
     [[noreturn]] void resume();
 };
