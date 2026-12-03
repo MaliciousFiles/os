@@ -12,10 +12,19 @@ static int fail(const char *message, size_t length) {
 
 int main(void) {
   struct graphics_surface surface;
+  if (graphics_surface_init(&surface, 0) < 0)
+    return fail("demo2: graphics_surface_init failed\n",
+                sizeof("demo2: graphics_surface_init failed\n") - 1);
+
   const int32_t width = (int32_t)surface.display.width;
   const int32_t height = (int32_t)surface.display.height;
   int32_t scale = width / WIDTH;
   if (height / HEIGHT < scale) scale = height / HEIGHT;
+  if (scale < 1) {
+    graphics_surface_destroy(&surface);
+    return fail("demo2: display is too small\n",
+                sizeof("demo2: display is too small\n") - 1);
+  }
 
   const int32_t image_width = WIDTH * scale;
   const int32_t image_height = HEIGHT * scale;
@@ -24,20 +33,25 @@ int main(void) {
   const struct timespec delay = {0, 16666667}; // about 60 frames per second.
 
   for (uint32_t frame = 0; frame < FRAME_COUNT; ++frame) {
-    for (int32_t y = 0; y < height; ++y) {
-      uint32_t *row = (uint32_t *)(surface.pixels + (size_t)y * surface.stride);
-      for (int32_t x = 0; x < width; ++x) row[x] = 0xFF000000;
-
-      if (y < top || y >= top + image_height) continue;
-      const int32_t source_y = (y - top) / scale;
+    graphics_surface_clear(&surface, 0x000000);
+    for (int32_t source_y = 0; source_y < HEIGHT; ++source_y) {
       for (int32_t x = 0; x < WIDTH; ++x) {
         const uint32_t bit = (uint32_t)source_y * WIDTH + (uint32_t)x;
         if (frames[frame][bit / 8] & (uint8_t)(0x80u >> (bit % 8))) {
           const int32_t pixel_x = left + x * scale;
-          for (int32_t dx = 0; dx < scale; ++dx)
-            row[pixel_x + dx] = 0xFFFFFFFF;
+          for (int32_t dy = 0; dy < scale; ++dy) {
+            uint32_t *row = (uint32_t *)(surface.pixels +
+                (size_t)(top + source_y * scale + dy) * surface.stride);
+            for (int32_t dx = 0; dx < scale; ++dx)
+              row[pixel_x + dx] = 0xFFFFFFFF;
+          }
         }
       }
+    }
+    if (graphics_surface_present(&surface) < 0) {
+      graphics_surface_destroy(&surface);
+      return fail("demo2: graphics present failed\n",
+                  sizeof("demo2: graphics present failed\n") - 1);
     }
     if (frame == 0) {
       const char started[] = "Bad Apple started\n";
