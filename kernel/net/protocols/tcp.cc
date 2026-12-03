@@ -142,11 +142,74 @@ sync<int64_t> TcpSocketFile::sendto(const IoBuffer &data, uint64_t len, int flag
 }
 
 sync<int64_t> TcpSocketFile::recvfrom(IoBuffer &data, uint64_t len, int flags, SockAddr *src) {
-    // TODO
+    if (len == 0) co_return 0;
+    bool waitall = (flags & MSG_WAITALL) && !(flags & MSG_PEEK);
+    uint64_t got = 0;
+
+    LockGuard g{tcb_lock};
+    while (true) {
+        if (!rcv_queue.empty()) {
+            uint64_t n = rcv_queue.peek(0, len - got, [&data, &got](const char *bytes, uint64_t count) mutable {
+                data.write(got, bytes, count);
+                got += count;
+            });
+            if (flags & MSG_PEEK) break;
+            rcv_queue.discard(n);
+            maybe_send_window_update();
+        }
+        if (got == len || (got > 0 && !waitall)) break;
+
+        // nothing (more) to read; anything already copied is returned instead of an error
+        if (has_error()) {
+            if (got) break;
+            co_return take_error();
+        }
+        if (state == CLOSE || state == LISTEN) {
+            if (got || was_connected) break; // after a reset whose error was already reported: EOF
+            co_return Syscall::ENOTCONN;
+        }
+        // TODO: FIN received -> break (EOF)
+        if (flags & MSG_DONTWAIT) {
+            if (got) break;
+            co_return Syscall::EAGAIN;
+        }
+        co_await has_data.wait(tcb_lock);
+        if (impl::current_thread_dead()) {
+            if (got) break;
+            co_return Syscall::EINTR;
+        }
+    }
+
+    if (src) *src = from_inet(dst_ip, dst_port);
+    co_return int64_t(got);
 }
 
 uint32_t TcpSocketFile::poll_mask() {
-    // TODO: implement polling
+    LockGuard g{tcb_lock};
+    return mask_locked();
+}
+
+uint32_t TcpSocketFile::mask_locked() {
+    uint32_t mask = 0;
+    if (has_error()) mask |= Poll::ERR;
+    if (!rcv_queue.empty()) mask |= Poll::IN | Poll::RDNORM;
+
+    switch (state) {
+        case LISTEN: {
+            LockGuard g{aq_lock}; // lock order: tcb_lock -> own aq_lock
+            if (aq_head != nullptr) mask |= Poll::IN | Poll::RDNORM;
+            break;
+        }
+        case ESTABLISHED:
+            mask |= Poll::OUT | Poll::WRNORM; // TODO: only with send buffer space
+            break;
+        case CLOSE:
+            if (was_connected) mask |= Poll::HUP;
+            break;
+        default:
+            break;
+    }
+    return mask;
 }
 
 int64_t TcpSocketFile::bind(const SockAddr &addr) {
@@ -254,6 +317,8 @@ void TcpSocketFile::enqueue_accept(StrongRef<OpenFile> sock) {
     aq_tail = s;
 
     aq_push.trigger();
+    // can't take our tcb_lock for mask_locked here (the child holds its own: wrong order), but this is the only change
+    poll_queue.notify(Poll::IN | Poll::RDNORM);
 }
 
 // called on a child that dies in SYN_RECV, to free its slot in the listener's backlog
@@ -357,18 +422,13 @@ void TcpSocketFile::abort(int64_t errno, bool unbind) {
     }
 
     set_error(errno);
+
+    // blocked readers see the error; pollers see ERR/HUP
+    has_data.trigger();
+    poll_queue.notify(mask_locked());
 }
 
 void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, const Ipv4Info &info) {
-    auto flags = (header.cwr ? CWR : 0)
-        | (header.ece ? ECE : 0)
-        | (header.urg ? URG : 0)
-        | (header.ack ? ACK : 0)
-        | (header.psh ? PSH : 0)
-        | (header.rst ? RST : 0)
-        | (header.syn ? SYN : 0)
-        | (header.fin ? FIN : 0);
-
     LockGuard g{tcb_lock};
 
     if (state == LISTEN) {
@@ -418,6 +478,7 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
             snd_una = header.ack_num;
             snd_wnd = header.window;
             state = ESTABLISHED;
+            was_connected = true;
 
             // rcv_nxt is set, so this ACK acknowledges their SYN
             if (auto errno = transmit(prepare_packet(ACK))) {
@@ -426,6 +487,8 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
                 return;
             }
             wait_for_syn_ack.set(0);
+            poll_queue.notify(mask_locked()); // OUT: how a nonblocking connect learns it finished
+            // TODO: data on a SYN-ACK is ignored (rare); the peer will retransmit it
         }
         // TODO: SYN without ACK is a simultaneous open; dropped until we can retransmit SYNs
     } else if (state == SYN_RECV) {
@@ -458,21 +521,137 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
             snd_una = header.ack_num;
             snd_wnd = header.window;
             state = ESTABLISHED;
+            was_connected = true;
+
+            // the final ACK of the handshake may already carry data; queue it before accept() can see us
+            process_segment(packet, header, info);
 
             ((TcpSocketFile*)p.operator->())->enqueue_accept(StrongRef{self});
         }
     } else if (state == ESTABLISHED) {
-        if (flags == ACK) {
-            // TODO:
-        } else if (flags & RST && seq_eq(header.seq_num, rcv_nxt)) { // valid RST
-            abort(Syscall::ECONNRESET, !child);
-        } else if (flags & RST && seq_in_win(header.seq_num)) { // stale/invalid; send Challenge ACK
+        process_segment(packet, header, info);
+    }
+}
+
+void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &h, const Ipv4Info &info) {
+    // 1. is any of it inside our receive window? (FIN counts as a sequence number; SYN can't be here legitimately)
+    uint32_t seg_len = packet->length() + h.fin;
+    uint32_t rcv_wnd = seq_lt(rcv_nxt, buf_right_edge) ? buf_right_edge - rcv_nxt : 0;
+    bool acceptable;
+    if (seg_len == 0) acceptable = rcv_wnd == 0 ? seq_eq(h.seq_num, rcv_nxt) : seq_in_win(h.seq_num);
+    else acceptable = rcv_wnd != 0 && (seq_in_win(h.seq_num) || seq_in_win(h.seq_num + seg_len - 1));
+    if (!acceptable) {
+        // old retransmission or out of window: tell them where we are (unless it's a RST)
+        if (!h.rst) transmit(prepare_packet(ACK));
+        return;
+    }
+
+    // 2. RST (RFC 5961 3.2): exact match resets, anything else in the window gets a challenge ACK
+    if (h.rst) {
+        if (seq_eq(h.seq_num, rcv_nxt)) abort(Syscall::ECONNRESET, !child);
+        else transmit(prepare_packet(ACK));
+        return;
+    }
+
+    // 3. SYN on a synchronized connection (RFC 5961 4.2): challenge ACK
+    if (h.syn) {
+        transmit(prepare_packet(ACK));
+        return;
+    }
+
+    // 4. every segment after the handshake must carry an ACK
+    if (!h.ack) return;
+
+    // 5. ACK
+    if (seq_lt(snd_nxt, h.ack_num)) { // acknowledges something we never sent
+        transmit(prepare_packet(ACK));
+        return;
+    }
+    if (seq_lt(snd_una, h.ack_num)) {
+        snd_una = h.ack_num;
+        // TODO: free acknowledged bytes from the send buffer, restart the retransmit timer
+    }
+    // ack < snd_una is an old reordered ACK: ignore its ack and window, still take its data
+    if (seq_le(snd_una, h.ack_num)) snd_wnd = h.window; // TODO: SND.WL1/WL2
+
+    // TODO: URG
+
+    // 6. data
+    uint32_t len = packet->length();
+    if (len == 0) return; // pure ACK: never ACK it (TODO: FIN without data, teardown)
+
+    uint32_t seq = h.seq_num;
+    if (seq_lt(seq, rcv_nxt)) { // front overlaps what we already have
+        uint32_t dup = rcv_nxt - seq;
+        if (dup >= len) { // all old: our ACK was probably lost
             transmit(prepare_packet(ACK));
+            return;
         }
+        packet->strip(dup);
+        seq = rcv_nxt;
+    }
+    packet->truncate(buf_right_edge - seq); // nothing past the window
 
-        if (seq_in_win(header.seq_num)) {
+    if (seq_eq(seq, rcv_nxt)) {
+        append_in_order(*packet.operator->());
+        drain_ooo(); // may have just filled a gap
+        has_data.trigger();
+        poll_queue.notify(mask_locked());
+    } else {
+        queue_ooo(seq, packet); // past a gap: our ACK below is a duplicate ACK
+    }
 
+    // TODO: FIN (teardown)
+
+    transmit(prepare_packet(ACK)); // immediately, for every data segment; TODO: delayed ACK
+}
+
+void TcpSocketFile::append_in_order(Packet &packet) {
+    const uint8_t *src = packet.data();
+    uint64_t n = rcv_queue.append(packet.length(), [&src](char *dst, uint64_t count) {
+        memcpy(dst, src, count);
+        src += count;
+    });
+    rcv_nxt += n;
+}
+
+void TcpSocketFile::queue_ooo(uint32_t seq, UniqueRef<Packet> &packet) {
+    // each queued segment pins a whole frame: charge frames, not bytes, against the buffer
+    if ((uint64_t)(ooo_count + 1) * FRAME_SIZE > (uint64_t)buf_limit) return; // drop; the peer will retransmit
+
+    OooSegment **at = &ooo_head;
+    while (*at && seq_lt((*at)->seq, seq)) at = &(*at)->next;
+    // same start and no longer than what we have: a duplicate
+    if (*at && seq_eq((*at)->seq, seq) && (*at)->packet->length() >= packet->length()) return;
+
+    *at = new OooSegment{*at, seq, packet}; // copying a UniqueRef takes ownership
+    ooo_count += 1;
+}
+
+void TcpSocketFile::drain_ooo() {
+    // overlaps are resolved here: trim each segment's front against rcv_nxt, drop it if nothing is left
+    while (ooo_head && seq_le(ooo_head->seq, rcv_nxt)) {
+        auto *s = ooo_head;
+        ooo_head = s->next;
+        ooo_count -= 1;
+
+        uint32_t dup = rcv_nxt - s->seq;
+        if (dup < s->packet->length()) {
+            s->packet->strip(dup);
+            append_in_order(*s->packet.operator->());
         }
+        delete s;
+    }
+}
+
+// after the reader frees space: if the window would open by a worthwhile amount, tell the peer
+void TcpSocketFile::maybe_send_window_update() {
+    if (state != ESTABLISHED) return; // TODO: also CLOSE_WAIT etc. (teardown)
+
+    uint32_t new_edge = rcv_nxt + std::min(rcv_free_space(), MAX_WIRE_WND);
+    uint32_t thresh = std::min<uint32_t>(rcv_mss, buf_limit / 2); // same SWS rule as compute_rcv_wnd
+    if (seq_lt(buf_right_edge, new_edge) && new_edge - buf_right_edge >= thresh) {
+        transmit(prepare_packet(ACK));
     }
 }
 

@@ -191,6 +191,7 @@ public:
   // connection, say). Reading it clears it.
   void set_error(int64_t error) { __atomic_store_n(&pending_error, error, __ATOMIC_RELEASE); }
   int64_t take_error() { return __atomic_exchange_n(&pending_error, 0, __ATOMIC_ACQ_REL); }
+  [[nodiscard]] bool has_error() const { return __atomic_load_n(&pending_error, __ATOMIC_ACQUIRE) != 0; }
 
 protected:
   // The SOL_SOCKET options this layer only stores (and reports back). A

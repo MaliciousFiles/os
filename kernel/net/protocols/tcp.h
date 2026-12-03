@@ -7,6 +7,8 @@
 #include "lib/shared.h"
 #include "net/packet.h"
 #include "net/socket.h"
+#include "net/byte_queue.h"
+#include "async/event.h"
 #include "machine/random.cc"
 
 namespace Net {
@@ -88,7 +90,7 @@ private:
     static bool seq_le(uint32_t a, uint32_t b) { return (int32_t)(a - b) <= 0; }
     static bool seq_ge(uint32_t a, uint32_t b) { return (int32_t)(a - b) >= 0; }
 
-    // everything below up to buffer is guarded by tcb_lock, as is state
+    // the sequence variables below, the receive side, and state are guarded by tcb_lock
     SpinLock tcb_lock{};
 
     uint32_t snd_una = 0; // oldest unacknowledged sequence number
@@ -119,13 +121,20 @@ private:
     // child side: owning link to the next child in the listener's accept queue
     StrongRef<OpenFile> aq_next{};
 
-    struct PendingPacket { PendingPacket *next; uint32_t seq_num, len; } *pending = nullptr;
-
-    int buf_size = 0;
+    // receive side, guarded by tcb_lock
+    static constexpr uint64_t MAX_RCVBUF = 4 * 1024 * 1024;
+    static constexpr uint32_t MAX_WIRE_WND = 65535; // no window scaling yet
+    ByteQueue rcv_queue{MAX_RCVBUF}; // in-order bytes the user hasn't read; buf_limit is the real limit
     int buf_limit = 0;
-    int buf_head = 0, buf_len = 0;
     uint32_t buf_right_edge = 0; // RCV.NXT + RCV.WND as last advertised
-    uint8_t *buffer = nullptr;
+    Event has_data{};
+
+    // out-of-order segments, sorted by seq; whole packets, no copy
+    struct OooSegment { OooSegment *next; uint32_t seq; UniqueRef<Packet> packet; };
+    OooSegment *ooo_head = nullptr;
+    uint32_t ooo_count = 0;
+
+    bool was_connected = false; // reached ESTABLISHED at some point
 
     Route cur_route{};
 
@@ -133,37 +142,23 @@ private:
     [[nodiscard]] FourHash four_hash() const { return {src_ip, src_port, dst_ip, dst_port}; }
 
     TcpSocketFile() : NetSockFile(SOCK_STREAM, PROTO_TCP) {
-        buffer = (uint8_t*)malloc(options.rcvbuf);
-        buf_size = buf_limit = options.rcvbuf;
-        buf_len = 0;
+        buf_limit = std::min<int>(options.rcvbuf, MAX_RCVBUF);
     }
 
     void adjust_rcvbuf(int rcvbuf) {
         LockGuard g{tcb_lock};
-
-        if (rcvbuf > buf_size) {
-            auto new_buf = (uint8_t*)malloc(rcvbuf);
-            if (!new_buf) return;
-
-            if (buf_len > buf_size-buf_head) { // wraps around
-                memcpy(new_buf, buffer+buf_head, buf_size-buf_head);
-                memcpy(new_buf+(buf_size-buf_head), buffer, buf_len-(buf_size-buf_head));
-                buf_head = 0;
-            } else {
-                memcpy(new_buf, buffer+buf_head, buf_len);
-                buf_head = 0;
-            }
-
-            free(buffer);
-            buffer = new_buf;
-            buf_limit = buf_size = rcvbuf;
-        } else {
-            buf_limit = rcvbuf;
-        }
+        buf_limit = std::min<int>(rcvbuf, MAX_RCVBUF);
     }
 
+    // caller holds tcb_lock
+    uint32_t rcv_free_space() const {
+        uint64_t used = rcv_queue.size();
+        return (uint64_t)buf_limit > used ? buf_limit - used : 0;
+    }
+
+    // caller holds tcb_lock
     uint16_t compute_rcv_wnd() {
-        uint32_t free_space = (buf_limit > buf_len) ? (buf_limit - buf_len) : 0;
+        uint32_t free_space = rcv_free_space();
 
         // don't open the window for tiny increments
         uint32_t sws_thresh = std::min<uint32_t>(rcv_mss, buf_limit / 2);
@@ -171,7 +166,7 @@ private:
 
         // never move the right edge backward
         uint32_t old_wnd = ((int32_t)(buf_right_edge - rcv_nxt) > 0) ? (buf_right_edge - rcv_nxt) : 0;
-        uint32_t wnd = std::max(free_space, old_wnd);
+        uint32_t wnd = std::min(std::max(free_space, old_wnd), MAX_WIRE_WND);
 
         // update right edge
         auto wire_wnd = (uint16_t)wnd;
@@ -210,7 +205,23 @@ private:
     static void send_rst(const TcpHeader &h, uint32_t data_len, const Ipv4Info &info);
 
     void handle_packet(UniqueRef<Packet> packet, TcpHeader header, const Ipv4Info &info);
+
+    // caller holds tcb_lock for all of these
+    void process_segment(UniqueRef<Packet> &packet, const TcpHeader &header, const Ipv4Info &info);
+    void append_in_order(Packet &packet);
+    void queue_ooo(uint32_t seq, UniqueRef<Packet> &packet);
+    void drain_ooo();
+    void maybe_send_window_update();
+    uint32_t mask_locked();
 public:
+    ~TcpSocketFile() override {
+        while (ooo_head) {
+            auto *next = ooo_head->next;
+            delete ooo_head;
+            ooo_head = next;
+        }
+    }
+
     static void tcp_handler(UniqueRef<Packet> packet, const Ipv4Info &info);
 
     static int64_t create(int type, int protocol, StrongRef<OpenFile> &out) {
