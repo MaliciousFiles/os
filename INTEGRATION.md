@@ -2,7 +2,8 @@
 
 This is a local integration of PRs 1–7, not a claim that Minecraft or a Linux
 JVM already runs. Exact upstream revisions and merge commits are recorded in
-[INTEGRATED_GROUPS.md](INTEGRATED_GROUPS.md). No changes have been pushed.
+[INTEGRATED_GROUPS.md](INTEGRATED_GROUPS.md). The initial integration was
+published to `main` at `8b3ecfd` after approval.
 
 ## Merge order and per-PR changes
 
@@ -165,7 +166,7 @@ home checkout. Source the course environment before builds:
 ```sh
 source /u/mtr2462/cs439h/.env
 make -s build/kernel.elf -j16
-make -s -C user ../integration_waits.dir/sbin/init
+make -s -C user ../tests/regression/integration_waits.dir/sbin/init
 make -s integration_waits.test
 make -s -f tests/audio/Makefile -j4 run
 make -s -C tests/audio/hardware run
@@ -195,12 +196,14 @@ SMP=1 (one virtual CPU) and SMP=4 (four virtual CPUs), with clean shutdown.
 - Check debug logs for `PROCESSOR SHUTDOWN` as well as stdout: an output-only
   comparison can hide a panic after init prints its expected output. The base
   Makefile now enforces this check.
-- A full `make test` also runs `demo2` (Bad Apple), `graphics_demo`,
+- Before the test-directory cleanup, a full `make test` also ran `demo2` (Bad Apple), `graphics_demo`,
   `graphics_test`, and `window_test`. These timed out at 30 seconds; they are
   not passing finite regressions. The old harness falsely passed the three
   with empty expected output. No demo code was removed or rewritten here.
   In particular, the source of `graphics_test` reads an uninitialized
   `graphics_surface` and loops forever; that demo needs graphics-group review.
+  They now live in `tests/demos/` and are explicitly selected with
+  `TESTS_DIR=tests/demos`; default `make test` runs the 19 finite regressions.
 - The finite integration regression also passed using the VNC display backend.
 
 ## Remaining work (not implemented here)
@@ -222,7 +225,7 @@ needed. After rebuilding the custom QEMU with VNC support:
 ssh -L 5901:127.0.0.1:5901 user@server
 
 # Server: source the course environment and run in the integration tree.
-make graphics_demo.test QEMU_DISPLAY=vnc=127.0.0.1:1 QEMU_TIMEOUT=300
+make graphics_demo.test TESTS_DIR=tests/demos QEMU_DISPLAY=vnc=127.0.0.1:1 QEMU_TIMEOUT=300
 ```
 
 Connect a laptop VNC viewer to `127.0.0.1:5901`. It receives graphics and sends

@@ -4,7 +4,7 @@ UTCS_ID ?= $(shell pwd | sed -e 's/.*_//')
 
 MY_TESTS = ${addprefix ${UTCS_ID},${TEST_EXTS}}
 
-TESTS_DIR ?= .
+TESTS_DIR ?= tests/regression
 
 # Separate output directories prevent test-set collisions
 TESTS_SET := ${patsubst /%,%,${patsubst ./%,%,${patsubst %/,%,${TESTS_DIR}}}}
@@ -393,5 +393,5 @@ format:
 	find kernel -name '*.cc' -o -name '*.h' | xargs clang-format -i
 
 
--include ${shell find build -name '*.d' 2> /dev/null}
+-include ${shell find -H build -name '*.d' 2> /dev/null}
 -include *.d

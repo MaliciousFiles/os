@@ -25,7 +25,7 @@ installation. Normal `make` commands need no QEMU overrides. There is no
 fallback to the incompatible system/course emulators. VNC support is enabled
 for graphics/input demos; tests default to `QEMU_DISPLAY=none`, retaining the
 guest framebuffer and input devices. For a remotely viewable test, use
-`make graphics_demo.test QEMU_DISPLAY=vnc=127.0.0.1:1 QEMU_TIMEOUT=120` and
+`make graphics_demo.test TESTS_DIR=tests/demos QEMU_DISPLAY=vnc=127.0.0.1:1 QEMU_TIMEOUT=120` and
 connect a VNC viewer through an SSH tunnel to port 5901. Firmware is installed
 alongside the executable. Host shared libraries are
 still required: this is not a portable, statically linked distribution.

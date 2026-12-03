@@ -11,7 +11,7 @@ Repository: `MaliciousFiles/os`.
 
 Pre-integration `main`: `807f9d105cfdc240787a49caca032b9213ba4bce`
 (`update .gitignore`). This is the fixed starting revision for the integration,
-even if `main` advances later. The original local `main` still points here.
+even if `main` advances later.
 
 ## Group revisions
 
@@ -43,4 +43,5 @@ git diff 9d7c484152da07d5c1b0266db80e50d8d2ba8d11 origin/pr/7
 
 If the branch was rebased, inspect the histories rather than assuming every
 commit in the range is new work. Fetching and comparing do not change the
-remote. This integration has not been pushed and has not changed remote PRs.
+remote. The initial integration was published to `main` at `8b3ecfd` after
+approval; the remote PR branches were not modified.

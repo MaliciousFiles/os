@@ -6,10 +6,10 @@ set -e
 #   mac: finder -> go -> connect to server (cmd k) -> vnc://localhost:{port}
 # default port is 5957 for VNC_DISPLAY
 #
-# Usage: ./display_qemu [test], default: input, from TESTS_DIR=input_tests
+# Usage: ./display_qemu [test], default: input, from TESTS_DIR=tests/input
 
 TEST=${1:-input}
-export TESTS_DIR=${TESTS_DIR:-input_tests}
+export TESTS_DIR=${TESTS_DIR:-tests/input}
 VNC_DISPLAY=${VNC_DISPLAY:-57}
 VNC_PORT=$((5900 + VNC_DISPLAY))
 
