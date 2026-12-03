@@ -56,10 +56,6 @@ int graphics_surface_init(struct graphics_surface *surface, uint32_t format) {
     return -1;
   }
   surface->size = surface->stride * (size_t)surface->display.height;
-  if (surface->size > SIZE_MAX - (GRAPHICS_PAGE_SIZE - 1)) {
-    errno = EOVERFLOW;
-    return -1;
-  }
   surface->mapping_size =
       (surface->size + GRAPHICS_PAGE_SIZE - 1) & ~(size_t)(GRAPHICS_PAGE_SIZE - 1);
   surface->pixels = mmap(NULL, surface->mapping_size, PROT_READ | PROT_WRITE,
@@ -251,7 +247,7 @@ int graphics_surface_blit(struct graphics_surface *surface, int32_t x,
 
 int graphics_surface_present(struct graphics_surface *surface) {
   if (!valid_surface(surface)) {
-    errno = EINVAL;
+    //errno = EINVAL;
     return -1;
   }
   return graphics_present(surface->pixels, surface->stride, surface->format);

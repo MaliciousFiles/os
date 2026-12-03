@@ -4,6 +4,7 @@ namespace Graphics {
 
 FrameBuffer fb{};
 bool ready = false;
+BlockingLock present_lock{};
 SpinLock draw_lock{};
 
 bool init(const limine_framebuffer *framebuffer) {

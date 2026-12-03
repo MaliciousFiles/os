@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include "async/spin_lock.h"
+#include "async/mutex.h"
 #include "machine/limine.h"
 
 struct FrameBuffer {
@@ -25,6 +25,9 @@ struct FrameBuffer {
 namespace Graphics {
 extern FrameBuffer fb;
 extern bool ready;
+// Serializes complete framebuffer-changing syscalls. Waiters suspend instead
+// of spinning while another present copies a frame.
+extern BlockingLock present_lock;
 extern SpinLock draw_lock;
 
 // Userspace pixels are byte arrays, not physical addresses. BGRA matches the

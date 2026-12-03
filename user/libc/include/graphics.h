@@ -66,8 +66,8 @@ int graphics_surface_blit(struct graphics_surface *surface, int32_t x,
                           uint32_t source_width, uint32_t source_height,
                           size_t source_stride, uint32_t source_format);
 
-// Present the whole surface to the primary framebuffer. This is the operation
-// a GLFW/LWJGL swap-buffers hook should call for an OSMesa-rendered surface.
+// Present the whole surface to the primary framebuffer. This should like
+// do stuff or smth
 int graphics_surface_present(struct graphics_surface *surface);
 int graphics_surface_present_rect(struct graphics_surface *surface,
                                   uint32_t x, uint32_t y, uint32_t width,

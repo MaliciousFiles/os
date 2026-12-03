@@ -372,8 +372,10 @@ sync<uint64_t> poll_input_fds(TCB *t, uintptr_t user_fds, uint64_t nfds, int tim
 sync<uint64_t> dispatch(TCB *t) {
   UserContext &c = t->context;
   switch (c.rax) {
-  case Syscall::GRAPHICS_FILL:
+  case Syscall::GRAPHICS_FILL: {
+    auto present_guard = co_await Graphics::present_lock;
     co_return Graphics::fill(uint32_t(c.rdi)) ? 0 : Syscall::ENODEV;
+  }
   case Syscall::GRAPHICS_GET_INFO: {
     // you'll never guess what this syscall does
     if (!Graphics::ready) co_return Syscall::ENODEV;
@@ -382,9 +384,12 @@ sync<uint64_t> dispatch(TCB *t) {
       co_return Syscall::EFAULT;
     co_return 0;
   }
-  case Syscall::GRAPHICS_PRESENT:
+  case Syscall::GRAPHICS_PRESENT: {
+    auto present_guard = co_await Graphics::present_lock;
     co_return present_graphics(c.rdi, c.rsi, uint32_t(c.rdx));
+  }
   case Syscall::GRAPHICS_PRESENT_RECT: {
+    auto present_guard = co_await Graphics::present_lock;
     const uint64_t origin = c.r10;
     co_return present_graphics_region(c.rdi, c.rsi, uint32_t(c.rdx),
                                       uint32_t(origin), uint32_t(origin >> 32),

@@ -271,14 +271,14 @@ LIMINE_FILES := limine.conf limine/limine-bios.sys limine/BOOTX64.EFI
 # every disk image has 4K blocks
 BLOCK_SIZE = 4096
 
-MKFS = mkfs.ext2 -q -b ${BLOCK_SIZE} -i ${BLOCK_SIZE} -d ${TESTS_DIR}/$*.dir  -I 128 -t ext2 ${TEST_BUILD}$*.data 10m
+MKFS = mkfs.ext2 -q -b ${BLOCK_SIZE} -i ${BLOCK_SIZE} -d ${TESTS_DIR}/$*.dir  -I 128 -t ext2 ${TEST_BUILD}$*.data
 
 # (made again when the test's init is: make -C tN.dir builds it)
 ${TEST_DATA} : ${TEST_BUILD}%.data : Makefile ${TESTS_DIR}/%.dir/sbin/init
 	@mkdir -p ${TEST_BUILD}
 	@rm -f ${TEST_BUILD}$*.data
-	(${MKFS} -E revision=0 2> /dev/null) || ${MKFS} -r 0
 	truncate -s ${RAMDISK_BYTES} ${TEST_BUILD}$*.data
+	(${MKFS} -E revision=0 2> /dev/null) || ${MKFS} -r 0
 
 
 ${BOOT_IMAGE}: Makefile limine/limine ${KERNEL} ${LIMINE_FILES}
