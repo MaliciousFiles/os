@@ -1,6 +1,6 @@
 .idea/
 *.debug
-/build/
+build/
 .nfs*
 *.data
 *.cycles
@@ -20,3 +20,5 @@ my_submission/
 /graphics_demo.*
 !/graphics_demo.ok
 /image.debug
+build/
+image.debug
