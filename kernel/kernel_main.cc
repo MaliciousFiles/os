@@ -24,6 +24,7 @@
 #include "filesystem/ramdisk.h"
 #include "lib/shared.h"
 #include "io/ps2.h"
+#include "machine/ioapic.h"
 
 #include "net/virtio_driver.h"
 
@@ -32,6 +33,7 @@ namespace impl { StrongRef<Ext2> fs; StrongRef<AC97Driver> ac97; }
 using namespace impl;
 
 async<void> kernel_main() {
+    IOAPIC::init(PA{IOAPIC::Q35_BASE}, 0);
     PS2::start_interrupts();
     ac97 = StrongRef<AC97Driver>::make();
     const bool audio_ready = co_await ac97->initialize();

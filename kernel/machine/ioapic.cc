@@ -77,6 +77,25 @@ void IOAPIC::routePciMasked(uint32_t gsi, uint8_t vector, uint32_t destinationAp
     (void)readRegister(reg);
 }
 
+void IOAPIC::routeIsa(uint32_t gsi, uint8_t vector, uint32_t destinationApicId, bool masked) {
+    LockGuard guard{registerLock};
+
+    ASSERT(vector >= 0x20 && vector < 0xFF);
+
+    ASSERT(destinationApicId < 0xFF);
+
+    const uint32_t reg = lowRegister(gsi);
+
+    writeRegister(reg, readRegister(reg) | MASKED);
+    (void)readRegister(reg);
+
+    writeRegister(reg + 1, destinationApicId << 24);
+
+    writeRegister(reg, uint32_t(vector) | (masked ? MASKED : 0));
+
+    (void)readRegister(reg);
+}
+
 void IOAPIC::setMasked(uint32_t gsi, bool masked) {
     LockGuard guard{registerLock};
 

@@ -5,9 +5,15 @@
 #include "async/sync.h"
 #include "user/libc/include/input_event.h"
 
+class PollQueue;
+
 namespace PS2 {
 
 bool events_ready();
+
+// open input files' poll queues, notified when an event arrives
+void add_listener(PollQueue *queue);
+void remove_listener(PollQueue *queue);
 uint64_t dropped_events();
 
 sync<uint64_t> read_events(char *buf, uint64_t len, bool nonblocking = false);

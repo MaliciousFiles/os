@@ -12,6 +12,7 @@
 #include "structures/idt.h"
 #include "machine/x86_64.h"
 #include "memory/vmm.h"
+#include "machine/ioapic.h"
 
 extern "C" void ps2Handler_();
 namespace {
@@ -28,7 +29,13 @@ uint64_t input_count = 0;
 uint64_t input_dropped = 0;
 
 SpinLock input_lock;
-::Event input_available;
+impl::SignalEvent input_available;
+
+struct Listener {
+    PollQueue *queue;
+    Listener *next;
+};
+Listener *listeners = nullptr; // input_lock
 
 bool wait_then_write() {
     for (uint64_t i = 0; i < MAX_TRIES; i++) {
@@ -96,7 +103,7 @@ bool set_mouse_rate(uint8_t rate){
     return mouse_command(0xF3) && mouse_command(rate);
 }
 
-constexpr uint8_t INPUT_VECTOR = 0x40;
+constexpr uint8_t INPUT_VECTOR = IOAPIC::PS2_VECTOR;
 constexpr uint64_t RAW_CAPACITY = 1024;
 
 struct RawByte {
@@ -112,26 +119,10 @@ uint64_t raw_dropped = 0;
 SpinLock raw_lock;
 ::Event raw_available;
 
-volatile uint32_t* ioapic = nullptr;
 bool input_started = false;
 
-uint32_t ioapic_read(uint32_t reg){
-    ioapic[0] = reg;
-    return ioapic[4];
-}
-
-void ioapic_write(uint32_t reg, uint32_t value){
-    ioapic[0] = reg;
-    ioapic[4] = value;
-}
-
 void route_input_irq(uint32_t irq, uint32_t destination, bool masked){
-    uint32_t reg = 0x10 + 2*irq;
-
-    ioapic_write(reg, ioapic_read(reg) | (1u << 16));
-    ioapic_write(reg + 1, destination << 24);
-
-    ioapic_write(reg, INPUT_VECTOR | (masked ? (1u << 16) : 0));
+    IOAPIC::routeIsa(irq, INPUT_VECTOR, destination, masked);
 }
 
 void capture_bytes(){
@@ -296,9 +287,6 @@ void PS2::start_interrupts(){
     ASSERT(!input_started);
     input_started = true;
 
-    // QEMU q35's I/O APIC.
-    ioapic = reinterpret_cast<volatile uint32_t*>(VMM::map_device(PA{0xFEC00000}, 4096).va());
-
     bool was_disabled = disable();
 
     uint32_t destination = impl::CCB::current()->apic_id;
@@ -373,6 +361,29 @@ void PS2::handle_event(Event event) {
 
     input_count++;
     input_available.trigger();
+    for (auto *l = listeners; l; l = l->next) l->queue->notify(Poll::IN | Poll::RDNORM);
+}
+
+void PS2::add_listener(PollQueue *queue) {
+    auto *l = new Listener{queue, nullptr};
+    LockGuard guard{input_lock};
+    l->next = listeners;
+    listeners = l;
+}
+
+void PS2::remove_listener(PollQueue *queue) {
+    Listener *found = nullptr;
+    {
+        LockGuard guard{input_lock};
+        for (auto **p = &listeners; *p; p = &(*p)->next) {
+            if ((*p)->queue == queue) {
+                found = *p;
+                *p = found->next;
+                break;
+            }
+        }
+    }
+    delete found;
 }
 
 bool PS2::events_ready() {
@@ -396,7 +407,7 @@ sync<uint64_t> PS2::read_events(char *buf, uint64_t len, bool nonblocking) {
     while(input_count == 0){
         if(nonblocking) co_return Syscall::EAGAIN;
 
-        co_await input_available.wait(input_lock);
+        if (co_await input_available.wait(input_lock)) co_return Syscall::EINTR;
 
         if(impl::current_thread_dead()) co_return 0;
     }

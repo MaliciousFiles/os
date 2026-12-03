@@ -85,13 +85,18 @@ public:
 void spawn_close_cleanup(StrongRef<OpenFile> f);
 
 class InputFile : public OpenFile {
-    bool nonblocking;
-
 public:
-    explicit InputFile(bool nonblocking) : OpenFile(INPUT, true, false), nonblocking(nonblocking) {}
+    explicit InputFile(bool nonblocking) : OpenFile(INPUT, true, false) {
+        set_nonblocking(nonblocking);
+        PS2::add_listener(&poll_queue);
+    }
+
+    ~InputFile() override { PS2::remove_listener(&poll_queue); }
+
+    uint32_t poll_mask() override { return PS2::events_ready() ? Poll::IN | Poll::RDNORM : 0; }
 
     sync<uint64_t> read(char *buf, uint64_t len) override{
-        co_return co_await PS2::read_events(buf, len, nonblocking);
+        co_return co_await PS2::read_events(buf, len, is_nonblocking());
     }
 
     sync<uint64_t> write(char *, uint64_t) override{

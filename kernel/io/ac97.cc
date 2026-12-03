@@ -118,8 +118,7 @@ sync<bool> AC97Driver::initialize() {
         device->write(PCI_COMMAND, command | COMMAND_IO | COMMAND_BUS_MASTER);
 
 
-        IOAPIC::init(PA{0xFEC00000ULL}, 0);
-        IOAPIC::routePciMasked(21, 0x40, impl::CCB::current()->apic_id);
+        IOAPIC::routePciMasked(21, IOAPIC::AC97_VECTOR, impl::CCB::current()->apic_id);
         LockGuard guard{queueLock};
         mixerBase = mixer.port;
         busMasterBase = busMaster.port;

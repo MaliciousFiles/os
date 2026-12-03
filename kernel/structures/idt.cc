@@ -2,6 +2,7 @@
 #include "gdt.h"
 #include "machine/machine.h"
 #include "machine/x86_64.h"
+#include "machine/ioapic.h"
 #include <cstdint>
 
 namespace impl {
@@ -39,7 +40,7 @@ void IDT::init_system() {
   // init_core points the APIC at spurious_index
   IDT::interrupt(impl::spurious_index, (uintptr_t)spuriousHandler_);
   IDT::interrupt(TIMER_VECTOR, (uintptr_t)timerHandler_);
-  IDT::interrupt(0x40, uintptr_t(ac97Handler_));
+  IDT::interrupt(IOAPIC::AC97_VECTOR, uintptr_t(ac97Handler_));
 
   // PIC IRQs overlap exception vectors
   outb(0x21, 0xff);
