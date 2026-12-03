@@ -89,6 +89,11 @@ QEMU_DEBUG ?= # -d int
 # User networking matches eth0's static 10.0.2.15/24 configuration.
 # Set QEMU_NET_FLAGS= to disable the NIC when needed.
 QEMU_NET_FLAGS ?= -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=on
+QEMU_AUDIO ?=
+ifneq ($(strip $(QEMU_AUDIO)),)
+QEMU_AUDIO_FLAGS = -audiodev ${QEMU_AUDIO},id=audio0 \
+	-device AC97,audiodev=audio0,bus=pcie.0,addr=0x5
+endif
 
 # Local QEMU supports both TCG x2APIC and user networking (see qemu_build/).
 QEMU_PREFER = ${CURDIR}/qemu_build/qemu-system-x86_64
@@ -100,7 +105,8 @@ QEMU_CONFIG_FLAGS = -accel ${QEMU_ACCEL} \
 	            -smp ${QEMU_SMP} \
 	            -m ${QEMU_MEM} \
 	            ${QEMU_NET_FLAGS} \
-	            ${QEMU_DEBUG}
+	            ${QEMU_DEBUG} \
+	            ${QEMU_AUDIO_FLAGS}
 
 # COM1 input is consumed during boot
 qemu_console_flags = -chardev file,id=console,path=$2,input-path=${TEST_BUILD}$1.console \
@@ -145,6 +151,7 @@ help:
 	@echo "    qemu acceleration flag   : QEMU_ACCEL       (${QEMU_ACCEL})"
 	@echo "    qemu command             : QEMU_CMD         (${QEMU_CMD})"
 	@echo "    qemu cpu                 : QEMU_CPU         (${QEMU_CPU})"
+	@echo "    host audio backend       : QEMU_AUDIO       (${QEMU_AUDIO})"
 	@echo "    simulated memory         : QEMU_MEM         (${QEMU_MEM})"
 	@echo "    number of cores          : QEMU_SMP         (${QEMU_SMP})"
 	@echo "    timeout                  : QEMU_TIMEOUT     (${QEMU_TIMEOUT})"

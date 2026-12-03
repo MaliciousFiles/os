@@ -103,6 +103,7 @@ public:
   PhysMem();
   void register_core_cache(uint32_t id, CoreCache &cache);
   PPN alloc(); // Zeroed order-0 frame. Panics on exhaustion.
+  PPN allocBelow4G(); // Zeroed order-0 frame below 4 GiB (32-bit DMA).
   std::optional<PPN> try_alloc(unsigned order = 0); // Zeroed block.
   void free(PPN ppn, unsigned order = 0); // Same base and order as allocated.
   void split_allocation(PPN ppn, unsigned order); // Convert an owned block to order-0 frames.

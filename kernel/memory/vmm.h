@@ -4,7 +4,7 @@
 
 #include "async/async.h"
 #include "filesystem/ext2.h"
-#include "physmem.h"
+#include "memory/physmem.h"
 #include "lib/shared.h"
 #include "async/sync.h"
 
@@ -76,7 +76,8 @@ inline VPN::VPN(VA va)
 
 namespace impl
 {
-void map(VPN vpn, PPN ppn, bool user, bool write, bool no_execute, uint64_t root = 0);
+void map(VPN vpn, PPN ppn, bool user, bool write, bool no_execute,
+         uint64_t root = 0, bool uncached = false);
 
 inline void invlpg(void *addr) {
   asm volatile("invlpg (%0)" : : "r"(addr) : "memory");
@@ -256,7 +257,8 @@ struct PageTableEntry
   bool present : 1;
   bool write : 1;
   bool user : 1;
-  uint16_t unused_1 : 2;
+  bool write_through : 1;
+  bool cache_disable : 1;
   bool accessed : 1;
   bool dirty : 1;
   bool large_page : 1; // Directory size bit. At the 4 KiB level this bit is PAT.
@@ -318,6 +320,6 @@ static_assert(HEAP_BYTES % (UINT64_C(1) << 30) == 0);
 static_assert(((DEVICE_START_VAL + DEVICE_BYTES - 1) >> 39) ==
               (HEAP_START_VAL >> 39));
 
-extern VA map_device(PA pa, uint64_t bytes);
+extern VA map_device(PA pa, uint64_t bytes, bool uncached = false);
 
 } // namespace VMM

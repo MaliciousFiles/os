@@ -1458,7 +1458,8 @@ sync<void> VMM::truncate_file(StrongRef<Node> file, uint32_t length) {
   }
 }
 
-void impl::map(VPN vpn, PPN ppn, bool user, bool write, bool no_execute, uint64_t root)
+void impl::map(VPN vpn, PPN ppn, bool user, bool write, bool no_execute,
+               uint64_t root, bool uncached)
 {
   LockGuard g(page_table_lock);
   auto* layer = root ? (VMM::PageTableEntry*)root : base_page_table();
@@ -1484,7 +1485,15 @@ void impl::map(VPN vpn, PPN ppn, bool user, bool write, bool no_execute, uint64_
   VMM::PageTableEntry *entry = layer + ((index & mask) >> 27);
   ASSERT(!entry->present);
 
-  *entry = { .present = true, .write = write, .user = user, .ppn = ppn.ppn(), .no_execute = no_execute };
+  *entry = {
+    .present = true,
+    .write = write,
+    .user = user,
+    .write_through = uncached,
+    .cache_disable = uncached,
+    .ppn = ppn.ppn(),
+    .no_execute = no_execute
+  };
   pte_count(PTE_ppn(layer))++;
   invlpg((void *)VA{vpn}.va());
 }
@@ -1845,9 +1854,13 @@ SpinLock map_device_lock{};
 uint64_t map_device_used = 0;
 } // namespace
 
-VA VMM::map_device(PA pa, uint64_t bytes) {
+VA VMM::map_device(PA pa, uint64_t bytes, bool uncached) {
   using namespace impl;
   ASSERT(pa.pa() % FRAME_SIZE == 0 && bytes % FRAME_SIZE == 0);
+
+  if (uncached) {
+    ASSERT(((rdmsr(0x277) >> 24) & 0xFFu) == 0);
+  }
 
   // the next unused byte of the region
   LockGuard g{map_device_lock};
@@ -1856,7 +1869,8 @@ VA VMM::map_device(PA pa, uint64_t bytes) {
   const VA start{DEVICE_START.va() + map_device_used};
   map_device_used += bytes;
   for (uint64_t i = 0; i < bytes; i += FRAME_SIZE) {
-    map(VPN{VA{start.va() + i}}, PPN{PA{pa.pa() + i}}, false, true, false);
+    map(VPN{VA{start.va() + i}}, PPN{PA{pa.pa() + i}}, false, true,
+        false, 0, uncached);
   }
   return start;
 }

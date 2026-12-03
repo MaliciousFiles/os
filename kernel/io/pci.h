@@ -25,6 +25,11 @@ struct Bar {
   uint64_t bytes;
 };
 
+struct IoBar {
+  uint16_t port;
+  uint32_t size;
+};
+
 class Function {
   uint32_t address; // CONFIG_ADDRESS without the register offset
 
@@ -39,6 +44,8 @@ public:
   uint16_t device_id() const { return uint16_t(read(0x00) >> 16); }
 
   Bar bar(uint32_t n) const;
+
+  IoBar io_bar(uint32_t n) const;
 };
 
 std::optional<Function> find(uint16_t vendor_id, uint16_t device_id);

@@ -24,3 +24,5 @@ my_submission/
 image.debug
 
 /IMPLEMENTATION_NOTES.md
+ac97-test.wav
+tests/audio/hardware/*.dir/sbin/init

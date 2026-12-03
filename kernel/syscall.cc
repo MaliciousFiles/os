@@ -43,6 +43,8 @@ extern "C" void syscallHandler_();
 
 namespace {
 
+impl::AudioOpenController audio0;
+
 // SYSRET adds 8 for SS, 16 for CS
 constexpr uint64_t SYSRET_BASE = (GDT::USER_DS & ~3) - 8;
 static_assert((SYSRET_BASE + 8) == (GDT::USER_DS & ~3));
@@ -514,6 +516,7 @@ sync<uint64_t> dispatch(TCB *t) {
     if (!file->wr) co_return Syscall::EBADF;
 
     if (file->type == impl::SOCKET) co_return co_await Net::socket_write(file, buf, len);
+    if (file->type == impl::AUDIO) co_return co_await file->write(buf, len);
     co_return co_await buffered_io(file.operator->(), buf, len, true);
   }
   case Syscall::WRITEV: {
@@ -1048,6 +1051,11 @@ sync<uint64_t> dispatch(TCB *t) {
         co_return t->process->fd_table.open(input, (flags & Syscall::O_CLOEXEC) != 0);
     }
 
+    if (impl::AudioOpenController::matches_path(path)) {
+      if (impl::ac97 == nullptr || !impl::ac97->usable()) co_return Syscall::ENODEV;
+      co_return audio0.open_with_flags(t->process->fd_table, flags, impl::ac97);
+    }
+
     StrongRef<Node> dir = t->process->get_cwd();
     if (path[0] != '/' && dir_fd != Syscall::AT_FDCWD) {
       auto file = t->process->fd_table.get(dir_fd);
@@ -1195,6 +1203,32 @@ sync<uint64_t> dispatch(TCB *t) {
     if (ready > 0 && !write_user((void *)c.rsi, ready_events_results, ready * sizeof(impl::EPoll)))
       co_return Syscall::EFAULT;
     co_return ready;
+  }
+  case Syscall::IOCTL: {
+    const uint64_t fd = c.rdi;
+    const uint32_t request = static_cast<uint32_t>(c.rsi);
+    void *const argument = reinterpret_cast<void *>(c.rdx);
+
+    auto file = t->process->fd_table.get(fd);
+    if (file == nullptr) co_return Syscall::EBADF;
+    if (file->type != impl::AUDIO) co_return Syscall::ENOTTY;
+
+    auto *audio = static_cast<impl::AudioFile *>(file.operator->());
+
+    switch (request) {
+    case AudioABI::GET_INFO_V1: {
+      if (impl::current_thread_dead()) co_return Syscall::ESRCH;
+      const AudioABI::Info info = audio->get_info();
+      if (!write_user(argument, &info, sizeof(info))) co_return Syscall::EFAULT;
+      if (impl::current_thread_dead()) co_return Syscall::ESRCH;
+      co_return 0;
+    }
+    case AudioABI::STOP:
+      audio->stop();
+      co_return 0;
+    default:
+      co_return Syscall::ENOTTY;
+    }
   }
   case Syscall::DUP3: {
     uint64_t oldFd = c.rdi;

@@ -19,6 +19,9 @@
 #include "structures/aslr.h"
 #include "async/atomic.h"
 #include "async/future.h"
+#include "async/mutex.h"
+#include "io/audio_user_io.h"
+#include "io/playback_state.h"
 #include "lib/shared.h"
 #include "async/spin_lock.h"
 #include "machine/user_context.h"
@@ -31,8 +34,10 @@
 #include "async/event.h"
 #include "async/interruptible.h"
 #include "async/poll_queue.h"
+#include "io/audio_abi.h"
 #include "io/console.h"
 #include "memory/vmm.h"
+#include "io/ac97.h"
 #include "io/ps2.h"
 
 namespace impl
@@ -42,7 +47,7 @@ struct TCB;
 bool current_thread_dead();
 bool current_signal_pending();
 
-enum FileType { SEEKING, CONSOLE, PIPE, INPUT, SOCKET, EPOLL, EVENTFD, TIMERFD };
+enum FileType { SEEKING, CONSOLE, PIPE, INPUT, SOCKET, EPOLL, EVENTFD, TIMERFD, AUDIO };
 
 class SeekingFile;
 
@@ -178,6 +183,129 @@ public:
 
         co_return len;
     }
+};
+
+class AudioFile : public OpenFile {
+    StrongRef<PlaybackState> playback_;
+    StrongRef<AC97Driver> hardware_;
+    BlockingLock writer_lock_;
+
+    SpinLock lifecycle_lock_;
+    bool closed_ = false;
+
+    sync<void> close_cleanup() override {
+        LockGuard g{lifecycle_lock_};
+        closed_ = true;
+        playback_->stop();
+        co_return;
+    }
+
+public:
+    explicit AudioFile(StrongRef<PlaybackState> playback)
+            : AudioFile(playback, {}) {}
+
+    AudioFile(StrongRef<PlaybackState> playback, StrongRef<AC97Driver> hardware)
+            : OpenFile(AUDIO, false, true), playback_(playback), hardware_(hardware) {
+        ASSERT(playback_ != nullptr);
+    }
+
+    AudioABI::Info get_info() {
+        LockGuard g{lifecycle_lock_};
+        const auto current = playback_->snapshot();
+
+        AudioABI::Info info{};
+
+        info.version = AudioABI::VERSION;
+        info.struct_bytes = sizeof(info);
+
+        info.sample_rate = 48000;
+        info.channels = 2;
+        info.sample_format = AudioABI::FORMAT_S16_LE;
+        info.frame_bytes = sizeof(PlaybackState::PCMFrame);
+
+        info.capacity_frames = current.capacity_frames;
+        info.reserved_frames = current.reserved_frames;
+        info.generation = current.generation;
+
+        switch (current.phase) {
+        case PlaybackState::Phase::ACCEPTING:
+            info.state = AudioABI::STATE_ACCEPTING;
+            break;
+        case PlaybackState::Phase::STOPPED:
+            info.state = AudioABI::STATE_STOPPED;
+            break;
+        case PlaybackState::Phase::FAILED:
+            info.state = AudioABI::STATE_FAILED;
+            break;
+        }
+
+        if (hardware_ == nullptr)
+            info.flags |= AudioABI::FLAG_SOFTWARE_ONLY;
+        if (closed_)
+            info.flags |= AudioABI::FLAG_CLOSED;
+
+        return info;
+    }
+
+    sync<uint64_t> read(char *, uint64_t) override {
+        co_return static_cast<uint64_t>(Syscall::EBADF);
+    }
+
+    sync<uint64_t> write(char *user_src, uint64_t byte_count) override {
+        if (byte_count == 0)
+            co_return 0;
+
+        uint64_t gen;
+        {
+            LockGuard g{lifecycle_lock_};
+            if (closed_)
+                co_return static_cast<uint64_t>(Syscall::EPIPE);
+            gen = playback_->snapshot().generation;
+        }
+
+        auto writer = co_await writer_lock_;
+
+        {
+            LockGuard g{lifecycle_lock_};
+            if (closed_)
+                co_return static_cast<uint64_t>(Syscall::EPIPE);
+        }
+
+        const int64_t res = co_await audio_write_from_user(
+                *playback_.operator->(), gen, user_src, byte_count);
+        if (res <= 0 || hardware_ == nullptr)
+            co_return static_cast<uint64_t>(res);
+
+        PlaybackState::ConsumerBuffer period;
+        if (!playback_->try_take_ready(period))
+            co_return static_cast<uint64_t>(Syscall::EPIPE);
+
+        const bool submitted = co_await hardware_->submitAudio(
+                reinterpret_cast<const int16_t *>(period.data), period.frame_count);
+        const bool completed = playback_->complete_period(period.ticket);
+        ASSERT(completed);
+
+        if (!submitted) {
+            playback_->fail(gen);
+            co_return static_cast<uint64_t>(Syscall::EIO);
+        }
+
+        co_return static_cast<uint64_t>(res);
+    }
+
+    void stop() {
+        LockGuard g{lifecycle_lock_};
+        playback_->stop();
+    }
+
+    bool rearm_after_quiesce() {
+        LockGuard g{lifecycle_lock_};
+        if (closed_)
+            return false;
+        return playback_->rearm_after_quiesce();
+    }
+
+    PlaybackState::Snapshot snapshot() { return playback_->snapshot(); }
 };
 
 struct PipePage {
@@ -500,8 +628,8 @@ struct FileDescriptorTable {
         if (newFd >= soft_limit) return Syscall::EBADF;
 
         if (newFd >= capacity) resize(newFd+1);
-        if (!is_free(newFd)) do_close(newFd);
 
+        // Assignment acquires the new file before releasing the displaced one
         table[newFd] = FileDescriptor{table[oldFd].file, cloexec};
         free_fds[newFd/64] &= ~(1ull << (newFd % 64));
 
@@ -573,6 +701,74 @@ struct FileDescriptorTable {
         find_next();
 
         next_fd = parent.next_fd;
+    }
+};
+
+class AudioOpenController {
+    struct Gate {
+        SpinLock lock;
+        bool busy = false;
+    };
+
+    StrongRef<Gate> gate_{new Gate};
+
+public:
+    AudioOpenController() = default;
+
+    AudioOpenController(const AudioOpenController &) = delete;
+    AudioOpenController &operator=(const AudioOpenController &) = delete;
+
+    static bool matches_path(const char *path) {
+        constexpr char device_path[] = "/dev/audio0";
+
+        for (uint64_t i = 0; i < sizeof(device_path); ++i) {
+            if (path[i] != device_path[i])
+                return false;
+        }
+
+        return true;
+    }
+    int64_t open_with_flags(FileDescriptorTable &table, uint64_t flags,
+                                                    StrongRef<AC97Driver> hardware = {}) {
+        if (flags & Syscall::O_DIRECTORY)
+            return Syscall::ENOTDIR;
+
+        const uint64_t access_mode = flags & 0b11;
+
+        if (access_mode != Syscall::O_WRONLY)
+            return Syscall::EINVAL;
+
+        constexpr uint64_t allowed_flags =
+                Syscall::O_WRONLY | Syscall::O_CLOEXEC | Syscall::O_NOFOLLOW;
+
+        if (flags & ~allowed_flags)
+            return Syscall::EINVAL;
+
+        return open(table, (flags & Syscall::O_CLOEXEC) != 0, hardware);
+    }
+
+    int64_t open(FileDescriptorTable &table, bool cloexec,
+                              StrongRef<AC97Driver> hardware = {}) {
+        auto gate = gate_;
+
+        {
+            LockGuard g{gate->lock};
+            if (gate->busy)
+                return Syscall::EBUSY;
+
+            gate->busy = true;
+        }
+
+        StrongRef<OpenFile> file{new AudioFile(
+                StrongRef<PlaybackState>{new PlaybackState}, hardware)};
+
+        file.free_hook([gate] {
+            LockGuard g{gate->lock};
+            ASSERT(gate->busy);
+            gate->busy = false;
+        });
+
+        return static_cast<int64_t>(table.open(file, cloexec));
     }
 };
 

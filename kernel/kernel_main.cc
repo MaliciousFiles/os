@@ -26,12 +26,16 @@
 #include "io/ps2.h"
 
 #include "net/virtio_driver.h"
-namespace impl { StrongRef<Ext2> fs; }
+
+namespace impl { StrongRef<Ext2> fs; StrongRef<AC97Driver> ac97; }
 
 using namespace impl;
 
 async<void> kernel_main() {
     PS2::start_interrupts();
+    ac97 = StrongRef<AC97Driver>::make();
+    const bool audio_ready = co_await ac97->initialize();
+
     StrongRef<BlockIO> ide{new RamDisk(0)};
     Net::virtio_net_init();
     fs = co_await Ext2::mount(ide);
@@ -41,6 +45,9 @@ async<void> kernel_main() {
 
     StrongRef<TCB> thread = co_await PCB::create(init, PROCESS_STACK_SIZE);
     ASSERT(thread != nullptr);
+    // create leaves init as this core's thread; kernel_main's own waits
+    // (e.g. the AC97 drain after init exits) must not be owned by it
+    CCB::current()->current_thread = nullptr;
     StrongRef<PCB> process = thread->process;
     ASSERT(process != nullptr);
 
@@ -57,5 +64,15 @@ async<void> kernel_main() {
 
     KPRINT("init exited: ?\n", Dec(exit_code));
     co_await fs->flush();
+
+    if (audio_ready) {
+        if (co_await ac97->drainDMA()) {
+            if (ac97->completion_count() != 0)
+                co_await impl::sleep_until(rdtsc() + Sys::tsc_hz / 10);
+        } else {
+            KPRINT("AC97: DMA did not drain before shutdown\n");
+        }
+    }
+
     mark_system_done();
 }

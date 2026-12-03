@@ -145,6 +145,25 @@ uint64_t PhysMem::find_ppn_index(uint64_t ppn) const {
   return frame_count;
 }
 
+PPN PhysMem::allocBelow4G() {
+  // The buddy allocator has no address-constrained path: set aside frames
+  // above 4 GiB (linked through their own memory) until one is below.
+  constexpr uint64_t limit = (UINT64_C(1) << 32) >> LOG_FRAME_SIZE;
+  uint64_t rejected = 0;
+  std::optional<PPN> page;
+  while ((page = try_alloc()) && page->ppn() >= limit) {
+    *(uint64_t *)VA{PA{*page}}.va() = rejected;
+    rejected = page->ppn();
+  }
+  while (rejected) {
+    uint64_t next = *(uint64_t *)VA{PA{PPN{rejected}}}.va();
+    free(PPN{rejected});
+    rejected = next;
+  }
+  if (!page) KPANIC("?\n", "out of frames below 4 GiB");
+  return *page;
+}
+
 uint64_t PhysMem::ppn_index(uint64_t ppn) {
   uint64_t index = find_ppn_index(ppn);
   if (index == frame_count) KPANIC("PPN not in usable memmap: ?\n", ppn);
