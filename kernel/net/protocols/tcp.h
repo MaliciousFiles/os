@@ -71,7 +71,8 @@ private:
 
     State state = CLOSE;
 
-    bool child = false;
+    bool child = false; // set once at creation; parent may expire, this doesn't
+    WeakRef<OpenFile> parent{}; // the listener that spawned us (children only)
 
     Ipv4Addr src_ip = 0;
     uint16_t src_port = 0;
@@ -91,11 +92,17 @@ private:
 
     uint32_t rcv_mss = 0; // TODO
 
+    // listener side, all guarded by aq_lock
     uint32_t backlog_length = 0;
-    uint32_t waiting_length = 0;
+    uint32_t syn_queue_len = 0;    // children in SYN_RECV
+    uint32_t accept_queue_len = 0; // established children waiting for accept()
     SpinLock aq_lock{};
-    TcpSocketFile *aq_head = nullptr, *aq_next = nullptr, *aq_tail = nullptr;
+    StrongRef<OpenFile> aq_head{}; // owning; each child owns the next through aq_next
+    TcpSocketFile *aq_tail = nullptr;
     Event aq_push{};
+
+    // child side: owning link to the next child in the listener's accept queue
+    StrongRef<OpenFile> aq_next{};
 
     struct PendingPacket { PendingPacket *next; uint32_t seq_num, len; } *pending = nullptr;
 
@@ -164,7 +171,18 @@ private:
 
     int64_t transmit(UniqueRef<Packet> packet);
 
-    void send_syn_ack(const Route &r, const TcpHeader &header, const Ipv4Info &info);
+    // the only way to create a TcpSocketFile: one ref count, self always set
+    static StrongRef<OpenFile> make_socket(TcpSocketFile *&out) {
+        out = new TcpSocketFile{};
+        StrongRef ref{(OpenFile*)out};
+        out->self = WeakRef{ref};
+        return ref;
+    }
+
+    void enqueue_accept(StrongRef<OpenFile> sock);
+    void leave_syn_queue();
+
+    int64_t send_syn_ack(const Route &r, const TcpHeader &header, const Ipv4Info &info);
     void abort(int64_t errno, bool unbind);
 
     enum Flags : uint8_t { CWR = 1, ECE = 2, URG = 4, ACK = 8, PSH = 16, RST = 32, SYN = 64, FIN = 128 };
@@ -182,7 +200,8 @@ public:
         if (type != SOCK_STREAM) return Syscall::EPROTONOSUPPORT;
         if (protocol != 0 && protocol != PROTO_TCP) return Syscall::EPROTONOSUPPORT; // 0 defaults to normal TCP
 
-        out = StrongRef<OpenFile>{new TcpSocketFile{}};
+        TcpSocketFile *sock;
+        out = make_socket(sock);
         return 0;
     }
 

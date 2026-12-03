@@ -209,7 +209,6 @@ int64_t TcpSocketFile::listen(int backlog) {
 sync<int64_t> TcpSocketFile::accept(StrongRef<OpenFile> &out, SockAddr *peer, bool nonblock) {
     if (state != LISTEN) co_return Syscall::EINVAL;
 
-    TcpSocketFile *sock;
     while (true) {
         LockGuard g{aq_lock};
 
@@ -219,16 +218,44 @@ sync<int64_t> TcpSocketFile::accept(StrongRef<OpenFile> &out, SockAddr *peer, bo
             continue;
         }
 
-        sock = aq_head;
-        aq_head = aq_head->aq_next;
-        waiting_length -= 1;
+        out = aq_head;
+        auto *sock = (TcpSocketFile*)out.operator->();
+        aq_head = sock->aq_next;
+        sock->aq_next = nullptr;
+        if (aq_head == nullptr) aq_tail = nullptr;
+        accept_queue_len -= 1;
         break;
     }
 
-    out = StrongRef{(OpenFile*)sock};
-    *peer = from_inet(sock->src_ip, sock->src_port);
+    auto *sock = (TcpSocketFile*)out.operator->();
+    *peer = from_inet(sock->dst_ip, sock->dst_port);
 
     co_return 0;
+}
+
+// called on the listener by a child that just reached ESTABLISHED
+void TcpSocketFile::enqueue_accept(StrongRef<OpenFile> sock) {
+    auto *s = (TcpSocketFile*)sock.operator->();
+
+    LockGuard g{aq_lock};
+    syn_queue_len -= 1;
+    accept_queue_len += 1;
+
+    if (aq_tail) aq_tail->aq_next = sock;
+    else aq_head = sock;
+    aq_tail = s;
+
+    aq_push.trigger();
+}
+
+// called on a child that dies in SYN_RECV, to free its slot in the listener's backlog
+void TcpSocketFile::leave_syn_queue() {
+    StrongRef p{parent};
+    if (p == nullptr) return;
+    auto *listener = (TcpSocketFile*)p.operator->();
+
+    LockGuard g{listener->aq_lock};
+    listener->syn_queue_len -= 1;
 }
 
 sync<int64_t> TcpSocketFile::connect(const SockAddr &addr, bool nonblock) {
@@ -270,7 +297,7 @@ int64_t TcpSocketFile::shutdown(int how) {
     // TODO
 }
 
-void TcpSocketFile::send_syn_ack(const Route &r, const TcpHeader &header, const Ipv4Info &info) {
+int64_t TcpSocketFile::send_syn_ack(const Route &r, const TcpHeader &header, const Ipv4Info &info) {
     state = SYN_RECV;
     src_ip = info.dst;
     src_port = header.dst_port;
@@ -279,15 +306,11 @@ void TcpSocketFile::send_syn_ack(const Route &r, const TcpHeader &header, const 
     ack_num = header.seq_num+1;
     cur_route = r;
 
-    if (transmit(prepare_packet(SYN | ACK))) { // failed transmission; drop
-        delete this;
-        return;
-    }
+    if (auto errno = transmit(prepare_packet(SYN | ACK))) return errno;
 
-    {
-        LockGuard g{connection_lock};
-        connections.put(four_hash(), StrongRef{self});
-    }
+    LockGuard g{connection_lock};
+    connections.put(four_hash(), StrongRef{self});
+    return 0;
 }
 
 void TcpSocketFile::abort(int64_t errno, bool unbind) { // TODO: seterrno always just is_nonblocking()?
@@ -327,16 +350,23 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
 
             {
                 LockGuard g{aq_lock};
-                if (waiting_length >= backlog_length) return; // silently drop
-                waiting_length += 1;
+                // silently drop; the client will retransmit, maybe after accept() has made room
+                if (accept_queue_len >= backlog_length || syn_queue_len >= backlog_length) return;
+                syn_queue_len += 1;
             }
 
-            auto sock = new TcpSocketFile;
+            TcpSocketFile *sock;
+            auto ref = make_socket(sock);
             sock->child = true;
+            sock->parent = self;
             sock->options = options;
             sock->net_options = net_options;
             sock->tcp_options = tcp_options;
-            sock->send_syn_ack(r, header, info);
+
+            if (sock->send_syn_ack(r, header, info) != 0) {
+                LockGuard g{aq_lock};
+                syn_queue_len -= 1;
+            }
         }
     } else if (state == SYN_SENT) {
         if (flags == (SYN | ACK)) {
@@ -354,17 +384,19 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
         }
     } else if (state == SYN_RECV) {
         if (flags == ACK) {
+            StrongRef p{parent};
+            if (p == nullptr) { // listener closed; nobody will ever accept us
+                transmit(prepare_packet(RST));
+                abort(Syscall::ECONNABORTED, false);
+                return;
+            }
+
             state = ESTABLISHED;
-
-            LockGuard g{aq_lock};
-
-            if (aq_tail) aq_tail = aq_tail->aq_next = this;
-            else aq_tail = aq_head = this;
-
-            aq_push.trigger();
+            ((TcpSocketFile*)p.operator->())->enqueue_accept(StrongRef{self});
         } else if ((flags == RST && seq_in_win(header.seq_num))
                 || (flags == (RST|ACK) && header.ack_num == seq_num)) {
             // not even in accepted queue; just silently drop
+            leave_syn_queue();
             abort(Syscall::ECONNREFUSED, false);
         }
     } else if (state == ESTABLISHED) {
