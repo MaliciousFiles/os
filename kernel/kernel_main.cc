@@ -31,17 +31,15 @@
 #include "lib/print.h"
 #include "filesystem/ramdisk.h"
 #include "lib/shared.h"
-#include "machine/ioapic.h"
+
 
 namespace impl { StrongRef<Ext2> fs; StrongRef<AC97Driver> ac97; }
 
 using namespace impl;
 
 async<void> kernel_main() {
-    IOAPIC::init(PA{0xFEC00000ULL}, 0);
-
     ac97 = StrongRef<AC97Driver>::make();
-    ASSERT(co_await ac97->initialize());
+    const bool audio_ready = co_await ac97->initialize();
 
     StrongRef<BlockIO> ide{new RamDisk(0)};
     fs = co_await Ext2::mount(ide);
@@ -68,8 +66,14 @@ async<void> kernel_main() {
     KPRINT("init exited: ?\n", Dec(exit_code));
     co_await fs->flush();
 
-    ASSERT(co_await ac97->drainDMA());
-    co_await impl::sleep_until(rdtsc() + Sys::tsc_hz / 10);
+    if (audio_ready) {
+        if (co_await ac97->drainDMA()) {
+            if (ac97->completion_count() != 0)
+                co_await impl::sleep_until(rdtsc() + Sys::tsc_hz / 10);
+        } else {
+            KPRINT("AC97: DMA did not drain before shutdown\n");
+        }
+    }
 
     mark_system_done();
 }

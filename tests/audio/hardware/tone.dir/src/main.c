@@ -1,11 +1,14 @@
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #define SAMPLE_RATE 48000
 #define TOTAL_FRAMES SAMPLE_RATE
 #define FRAMES_PER_WRITE 1024
+#define AUDIO_STOP 0x00004102UL
 
 struct StereoFrame {
   int16_t left;
@@ -14,6 +17,16 @@ struct StereoFrame {
 
 int main(void) {
   int audio = open("/dev/audio0", O_WRONLY);
+#ifdef EXPECT_NO_AUDIO
+  if (audio == -1 && errno == ENODEV) {
+    puts("audio endpoint unavailable as expected");
+    return 0;
+  }
+  if (audio >= 0)
+    close(audio);
+  puts("expected ENODEV without AC97");
+  return 1;
+#else
   if (audio < 0) {
     puts("audio open failed");
 
@@ -55,11 +68,30 @@ int main(void) {
     generated += count;
   }
 
+  if (ioctl(audio, AUDIO_STOP, NULL) != 0) {
+    puts("audio stop failed");
+    close(audio);
+    return 3;
+  }
+
+  if (write(audio, frames, sizeof(frames[0])) != -1 || errno != EPIPE) {
+    puts("expected EPIPE after audio stop");
+    close(audio);
+    return 4;
+  }
+
   if (close(audio) != 0) {
     puts("audio close failed");
-    return 3;
+    return 4;
+  }
+
+  audio = open("/dev/audio0", O_WRONLY);
+  if (audio < 0 || close(audio) != 0) {
+    puts("audio reopen failed");
+    return 5;
   }
 
   puts("audio tone submitted");
   return 0;
+#endif
 }

@@ -2,4 +2,4 @@
 build/
 ac97-test.wav
 image.debug
-tests/audio/hardware/tone.dir/sbin/init
+tests/audio/hardware/*.dir/sbin/init

@@ -57,8 +57,8 @@ The userspace ABI remains fixed at 48 kHz, stereo, interleaved signed 16-bit lit
 
 - `kernel/kernel_main.cc`
   - Awaits asynchronous driver initialization.
-  - Initializes IOAPIC/AC'97 before launching userspace.
-  - Drains DMA before shutdown so submitted audio reaches the backend.
+  - Probes AC'97 before launching userspace; absent or unsupported devices leave `/dev/audio0` unavailable without blocking boot. AC'97 configures only its own IOAPIC route.
+  - Drains DMA before shutdown if audio initialized. Drain failures are logged rather than asserted.
 
 - `kernel/memory/physmem.*`, `kernel/memory/vmm.*`, `kernel/io/pci.*`, `kernel/machine/ioapic.*`, and `kernel/structures/idt.cc`
   - Supply the merged driver's DMA-below-4-GiB allocation, physical/virtual mapping support, PCI lookup and BAR access, IOAPIC masking/routing, and AC'97 interrupt vector registration.
@@ -66,8 +66,8 @@ The userspace ABI remains fixed at 48 kHz, stereo, interleaved signed 16-bit lit
 ### Build and test integration
 
 - `Makefile`
-  - Adds QEMU's AC'97 device and WAV audio backend.
-  - Makes the capture path configurable through `AUDIO_WAV`, allowing isolated tests.
+  - Keeps audio off by default for existing QEMU launches.
+  - Attaches AC'97 when `QEMU_AUDIO` is set, for example `QEMU_AUDIO=wav,path=ac97-test.wav` or `QEMU_AUDIO=coreaudio` on a host with that backend.
 
 - `tests/audio/playback_state_test.cc`
   - Defines a null `impl::ac97` in the software-only test kernel because that kernel intentionally replaces normal `kernel_main.cc`.
@@ -80,7 +80,8 @@ The userspace ABI remains fixed at 48 kHz, stereo, interleaved signed 16-bit lit
   - Uses the WAV container's sample rate for duration because QEMU may resample the 48 kHz guest stream to its 44.1 kHz host voice.
 
 - `tests/audio/hardware/Makefile`
-  - Builds the freestanding userspace sample, runs it with the normal kernel and AC'97 device, checks console output through the standard test harness, and validates the actual WAV capture.
+  - Builds the freestanding userspace sample, verifies `STOP` rejects further writes and the device can be reopened, and checks the WAV capture.
+  - Boots the normal kernel without AC'97, checks that opening `/dev/audio0` returns `ENODEV`, and requires normal shutdown in both runs.
 
 ## Running the tests
 
@@ -97,6 +98,10 @@ make -C tests/audio/hardware run
 ```
 
 The hardware test writes its capture to `build/audio-hardware/tone.wav`. That file can be played on the host for an audible check in addition to the automated signal validation.
+
+## Minecraft handoff
+
+See the [OpenAL Soft overlay and guest smoke test](../ports/openal-soft/README.md) for building and packaging the native library, selecting `audio0` through LWJGL, and confirming playback before starting Minecraft. The kernel WAV test does not run OpenAL Soft or Minecraft. A guest C/C++/pthread runtime and a loader for the Minecraft team's target image are still required.
 
 ## Current hardware assumptions
 

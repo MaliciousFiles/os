@@ -1,7 +1,9 @@
 SHELL := /bin/sh
 ROOT := $(abspath ../../..)
 TESTS_DIR := tests/audio/hardware
-INIT := tone.dir/sbin/init
+TONE_SOURCE := tone.dir/src/main.c
+INITS := tone.dir/sbin/init no_audio.dir/sbin/init
+RESULTS := $(ROOT)/build/$(TESTS_DIR)
 WAV := $(ROOT)/build/audio-hardware/tone.wav
 CC ?= gcc
 
@@ -16,18 +18,24 @@ LDFLAGS := -static -nostdlib -no-pie -s -Wl,--build-id=none \
            -Wl,-z,noexecstack -Wl,-z,noseparate-code
 
 .PHONY: all run clean
-all: $(INIT)
+all: $(INITS)
 
-$(INIT): tone.dir/src/main.c $(LIBC) $(TESTING) $(HEADERS)
+no_audio.dir/sbin/init: CPPFLAGS += -DEXPECT_NO_AUDIO
+$(INITS): $(TONE_SOURCE) $(LIBC) $(TESTING) $(HEADERS) Makefile
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBC) $(TESTING)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBC) $(TESTING)
 
-run: $(INIT)
+run: all
 	@mkdir -p $(dir $(WAV))
-	rm -f $(WAV)
-	$(MAKE) -C $(ROOT) -s tone.test TESTS_DIR=$(TESTS_DIR) AUDIO_WAV=$(WAV) QEMU_TIMEOUT=20
+	rm -f $(WAV) $(RESULTS)/tone.out $(RESULTS)/no_audio.out
+	$(MAKE) -C $(ROOT) -s tone.test TESTS_DIR=$(TESTS_DIR) QEMU_AUDIO=wav,path=$(WAV) QEMU_TIMEOUT=20
+	grep -qx pass $(RESULTS)/tone.result
+	grep -q 'PROCESSOR SHUTDOWN' $(RESULTS)/tone.debug
 	python3 validate_wav.py $(WAV)
+	$(MAKE) -C $(ROOT) -s no_audio.test TESTS_DIR=$(TESTS_DIR) QEMU_AUDIO= QEMU_TIMEOUT=20
+	grep -qx pass $(RESULTS)/no_audio.result
+	grep -q 'PROCESSOR SHUTDOWN' $(RESULTS)/no_audio.debug
 
 clean:
-	rm -f $(INIT) $(WAV)
-	rm -rf $(ROOT)/build/$(TESTS_DIR)
+	rm -f $(INITS) $(WAV)
+	rm -rf $(RESULTS)

@@ -100,7 +100,11 @@ QEMU_MEM ?= 128m
 QEMU_TIMEOUT ?= 10
 QEMU_TIMEOUT_CMD ?= timeout
 QEMU_DEBUG ?= # -d int
-AUDIO_WAV ?= ac97-test.wav
+QEMU_AUDIO ?=
+ifneq ($(strip $(QEMU_AUDIO)),)
+QEMU_AUDIO_FLAGS = -audiodev ${QEMU_AUDIO},id=audio0 \
+	-device AC97,audiodev=audio0,bus=pcie.0,addr=0x5
+endif
 
 QEMU_PREFER = ~gheith/public/tools26/bin/qemu-system-x86_64
 QEMU_CMD ?= ${shell (test -x ${QEMU_PREFER} && echo ${QEMU_PREFER}) || echo qemu-system-x86_64}
@@ -111,8 +115,7 @@ QEMU_CONFIG_FLAGS = -accel ${QEMU_ACCEL} \
 	            -smp ${QEMU_SMP} \
 	            -m ${QEMU_MEM} \
 	            ${QEMU_DEBUG} \
-				-audiodev wav,id=audio0,path=${AUDIO_WAV} \
-				-device AC97,audiodev=audio0,bus=pcie.0,addr=0x5
+	            ${QEMU_AUDIO_FLAGS}
 
 # The console (user programs' read and write): the second serial port (COM2).
 # It reads TEST_BUILD/tN.console (TESTS_DIR/tN.in, if there is one, then ^D:
@@ -162,6 +165,7 @@ help:
 	@echo "    qemu acceleration flag   : QEMU_ACCEL       (${QEMU_ACCEL})"
 	@echo "    qemu command             : QEMU_CMD         (${QEMU_CMD})"
 	@echo "    qemu cpu                 : QEMU_CPU         (${QEMU_CPU})"
+	@echo "    host audio backend       : QEMU_AUDIO       (${QEMU_AUDIO})"
 	@echo "    simulated memory         : QEMU_MEM         (${QEMU_MEM})"
 	@echo "    number of cores          : QEMU_SMP         (${QEMU_SMP})"
 	@echo "    timeout                  : QEMU_TIMEOUT     (${QEMU_TIMEOUT})"

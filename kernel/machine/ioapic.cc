@@ -55,12 +55,7 @@ void IOAPIC::init(PA physicalBase, uint32_t firstGsi) {
 
     ASSERT(pinCount <= 120);
 
-    for (uint32_t pin = 0; pin < pinCount; pin++) {
-        const uint32_t reg = 0x10 + 2 * pin;
-        writeRegister(reg, readRegister(reg) | MASKED);
-    }
 
-    (void)readRegister(1);
 }
 
 void IOAPIC::routePciMasked(uint32_t gsi, uint8_t vector, uint32_t destinationApicId) {

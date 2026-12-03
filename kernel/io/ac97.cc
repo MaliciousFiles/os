@@ -66,7 +66,12 @@ constexpr uint16_t AC97_VENDOR_ID = 0x8086;
 constexpr uint16_t AC97_DEVICE_ID = 0x2415;
 constexpr uint32_t PCI_COMMAND = 0x4;
 
-AC97Driver::AC97Driver() : device(PCI::find(AC97_VENDOR_ID, AC97_DEVICE_ID)) {}
+AC97Driver::AC97Driver() {
+    const PCI::Function candidate{0, 5, 0};
+    if (candidate.read(0) == (uint32_t{AC97_DEVICE_ID} << 16 | AC97_VENDOR_ID)
+        && ((candidate.read(0x3c) >> 8) & 0xffu) == 1)
+        device = candidate;
+}
 
 AC97Driver::~AC97Driver() {
 
@@ -113,6 +118,7 @@ sync<bool> AC97Driver::initialize() {
         device->write(PCI_COMMAND, command | COMMAND_IO | COMMAND_BUS_MASTER);
 
 
+        IOAPIC::init(PA{0xFEC00000ULL}, 0);
         IOAPIC::routePciMasked(21, 0x40, impl::CCB::current()->apic_id);
         LockGuard guard{queueLock};
         mixerBase = mixer.port;
