@@ -44,11 +44,6 @@ static uint32_t triangle_color(uint32_t frame) {
 
 int main(void) {
   struct graphics_surface surface;
-  if (surface.display.width < 16 || surface.display.height < 16) {
-    const char error[] = "unsupported framebuffer dimensions\n";
-    graphics_surface_destroy(&surface);
-    return report_error(error, sizeof(error) - 1);
-  }
 
   const int32_t width = (int32_t)surface.display.width;
   const int32_t height = (int32_t)surface.display.height;

@@ -127,16 +127,6 @@ static void draw_nested_shapes(struct graphics_surface *surface,
 
 int main(void) {
   struct graphics_surface surface;
-  /*if (graphics_surface_init(&surface, 0) < 0) {
-    const char error[] = "graphics_surface_init failed\n";
-    return report_error(error, sizeof(error) - 1);
-  }
-
-  if (surface.display.width < 32 || surface.display.height < 32) {
-    const char error[] = "unsupported framebuffer dimensions\n";
-    graphics_surface_destroy(&surface);
-    return report_error(error, sizeof(error) - 1);
-  }*/
 
   const int32_t width = (int32_t)surface.display.width;
   const int32_t height = (int32_t)surface.display.height;

@@ -1,0 +1,53 @@
+#include <graphics.h>
+#include <stdint.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "badapple.h"
+
+static int fail(const char *message, size_t length) {
+  write(2, message, length);
+  return 1;
+}
+
+int main(void) {
+  struct graphics_surface surface;
+  const int32_t width = (int32_t)surface.display.width;
+  const int32_t height = (int32_t)surface.display.height;
+  int32_t scale = width / WIDTH;
+  if (height / HEIGHT < scale) scale = height / HEIGHT;
+
+  const int32_t image_width = WIDTH * scale;
+  const int32_t image_height = HEIGHT * scale;
+  const int32_t left = (width - image_width) / 2;
+  const int32_t top = (height - image_height) / 2;
+  const struct timespec delay = {0, 16666667}; // about 60 frames per second.
+
+  for (uint32_t frame = 0; frame < FRAME_COUNT; ++frame) {
+    for (int32_t y = 0; y < height; ++y) {
+      uint32_t *row = (uint32_t *)(surface.pixels + (size_t)y * surface.stride);
+      for (int32_t x = 0; x < width; ++x) row[x] = 0xFF000000;
+
+      if (y < top || y >= top + image_height) continue;
+      const int32_t source_y = (y - top) / scale;
+      for (int32_t x = 0; x < WIDTH; ++x) {
+        const uint32_t bit = (uint32_t)source_y * WIDTH + (uint32_t)x;
+        if (frames[frame][bit / 8] & (uint8_t)(0x80u >> (bit % 8))) {
+          const int32_t pixel_x = left + x * scale;
+          for (int32_t dx = 0; dx < scale; ++dx)
+            row[pixel_x + dx] = 0xFFFFFFFF;
+        }
+      }
+    }
+    if (frame == 0) {
+      const char started[] = "Bad Apple started\n";
+      write(1, started, sizeof(started) - 1);
+    }
+    nanosleep(&delay, 0);
+  }
+
+  graphics_surface_destroy(&surface);
+  const char complete[] = "Bad Apple finished\n";
+  write(1, complete, sizeof(complete) - 1);
+  return 0;
+}
