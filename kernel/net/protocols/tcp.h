@@ -130,6 +130,12 @@ private:
     uint64_t rto_due = 0;    // 0 = off
     uint64_t close_due = 0;  // TIME_WAIT, orphaned FIN_WAIT2
     uint64_t linger_due = 0; // SO_LINGER timeout; set to 0 when it fires
+    uint64_t dack_due = 0;   // delayed ACK
+    uint64_t ka_due = 0;     // keepalive
+
+    uint32_t unacked_bytes = 0; // in-order bytes received since our last ACK
+    uint64_t last_rcv = 0;      // last segment from the peer
+    uint32_t ka_probes = 0;
     uint32_t rto_retries = 0;
     uint64_t rto_first = 0; // first send of the data being retried (TCP_USER_TIMEOUT)
 
@@ -281,7 +287,7 @@ private:
     void process_segment(UniqueRef<Packet> &packet, const TcpHeader &header, const Ipv4Info &info);
     void append_in_order(Packet &packet);
     void queue_ooo(uint32_t seq, UniqueRef<Packet> &packet, bool fin);
-    void drain_ooo();
+    bool drain_ooo();
     void maybe_send_window_update();
     void try_send();
     UniqueRef<Packet> queue_payload(uint32_t offset, uint32_t n);
@@ -289,10 +295,15 @@ private:
     void rtt_sample(uint64_t r);
     uint64_t rto_max();
     uint64_t next_due() const {
+        const uint64_t dues[] = {rto_due, close_due, linger_due, dack_due, ka_due};
         uint64_t due = 0;
-        for (uint64_t d : {rto_due, close_due, linger_due}) if (d && (!due || d < due)) due = d;
+        for (uint64_t d : dues) if (d && (!due || d < due)) due = d;
         return due;
     }
+    bool ka_state() const { return state == ESTABLISHED || state == CLOSE_WAIT || state == FIN_WAIT1 || state == FIN_WAIT2; }
+    void keepalive_changed();
+    void ka_rearm(uint64_t from);
+    void on_keepalive(uint64_t now);
     // bytes of snd_queue in flight (snd_nxt - snd_una minus an unacked FIN)
     uint32_t data_in_flight() const {
         uint32_t flight = snd_nxt - snd_una;
@@ -372,6 +383,15 @@ protected:
     SpinLock tcp_options_lock;
 public:
     int64_t setsockopt(int level, int name, const uint8_t *value, uint32_t len) override {
+        int64_t r = set_option(level, name, value, len);
+        bool ka = (level == SOL_SOCKET && name == SO_KEEPALIVE)
+                  || (level == IPPROTO_TCP && (name == TCP_KEEPIDLE || name == TCP_KEEPINTVL));
+        if (r == 0 && ka) keepalive_changed();
+        return r;
+    }
+
+private:
+    int64_t set_option(int level, int name, const uint8_t *value, uint32_t len) {
         if (level == SOL_SOCKET && name == SO_RCVBUF) {
             int rcvbuf;
             {
@@ -424,6 +444,7 @@ public:
         return NetSockFile::setsockopt(level, name, value, len);
     }
 
+public:
     int64_t getsockopt(int level, int name, uint8_t *value, uint32_t &len) override {
         if (level != IPPROTO_TCP) return NetSockFile::getsockopt(level, name, value, len);
         {

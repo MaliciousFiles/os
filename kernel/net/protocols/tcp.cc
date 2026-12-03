@@ -17,6 +17,7 @@ constexpr uint64_t CLOCK_G_MS = 10;
 constexpr uint32_t MAX_RETRIES = 15;    // Linux tcp_retries2
 constexpr uint32_t SYNACK_RETRIES = 5; // Linux tcp_synack_retries
 constexpr uint64_t TIME_WAIT_MS = 60000; // 2MSL, fixed like Linux
+constexpr uint64_t DELAYED_ACK_MS = 40;  // Linux's minimum
 
 // one per port, then the buckets are just each IP double-bound to that port
 SpinLock listening_lock;
@@ -579,7 +580,7 @@ void TcpSocketFile::finish() {
         LockGuard g{connection_lock};
         connections.remove(four_hash());
     }
-    rto_due = close_due = 0; // lazy cancel (linger_due belongs to close_cleanup)
+    rto_due = close_due = dack_due = ka_due = 0; // lazy cancel (linger_due belongs to close_cleanup)
     if (orphaned) release_binding();
 
     state_change.trigger();
@@ -714,6 +715,8 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
             ack_advanced();
             state = ESTABLISHED;
             was_connected = true;
+            last_rcv = rdtsc();
+            ka_rearm(last_rcv);
 
             if (auto errno = transmit(prepare_packet(ACK))) {
                 abort(errno);
@@ -755,6 +758,8 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
             ack_advanced();
             state = ESTABLISHED;
             was_connected = true;
+            last_rcv = rdtsc();
+            ka_rearm(last_rcv);
             state_change.trigger();
 
             // final ACK may carry data
@@ -771,6 +776,9 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
 }
 
 void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &h, const Ipv4Info &info) {
+    last_rcv = rdtsc(); // anything from the peer means it's alive
+    ka_probes = 0;
+
     // 1. acceptability
     uint32_t seg_len = packet->length() + h.fin;
     uint32_t rcv_wnd = seq_lt(rcv_nxt, buf_right_edge) ? buf_right_edge - rcv_nxt : 0;
@@ -872,17 +880,28 @@ void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &
         fin = false;
     }
 
-    if (seq_eq(seq, rcv_nxt)) {
-        append_in_order(*packet.operator->());
-        if (fin) receive_fin();
-        else drain_ooo();
-        has_data.trigger();
-        poll_queue.notify(mask_locked());
-    } else {
-        queue_ooo(seq, packet, fin); // ACK below is a dup ACK
+    if (!seq_eq(seq, rcv_nxt)) {
+        queue_ooo(seq, packet, fin);
+        transmit(prepare_packet(ACK)); // dup ACK: never delayed
+        return;
     }
 
-    transmit(prepare_packet(ACK)); // TODO: delayed ACK
+    uint32_t before = rcv_nxt;
+    append_in_order(*packet.operator->());
+    bool filled = false;
+    if (fin) receive_fin();
+    else filled = drain_ooo();
+    unacked_bytes += rcv_nxt - before;
+    has_data.trigger();
+    poll_queue.notify(mask_locked());
+
+    // RFC 5681: ACK at least every second full segment; gaps filled and FINs right away
+    if (fin || filled || unacked_bytes >= 2 * rcv_mss) {
+        transmit(prepare_packet(ACK));
+    } else if (!dack_due) {
+        dack_due = rdtsc() + ms_to_tsc(DELAYED_ACK_MS);
+        arm_timer();
+    }
 }
 
 void TcpSocketFile::append_in_order(Packet &packet) {
@@ -911,7 +930,9 @@ void TcpSocketFile::queue_ooo(uint32_t seq, UniqueRef<Packet> &packet, bool fin)
     ooo_count += 1;
 }
 
-void TcpSocketFile::drain_ooo() {
+// true if it delivered anything
+bool TcpSocketFile::drain_ooo() {
+    bool delivered = false;
     // overlaps resolved here
     while (ooo_head && seq_le(ooo_head->seq, rcv_nxt)) {
         auto *s = ooo_head;
@@ -926,11 +947,13 @@ void TcpSocketFile::drain_ooo() {
         }
         bool fin = s->fin && dup <= len;
         delete s;
+        delivered = true;
         if (fin) {
             receive_fin();
             break; // nothing comes after a FIN
         }
     }
+    return delivered;
 }
 
 // window update after a read
@@ -1067,6 +1090,11 @@ void TcpSocketFile::on_timer() {
         linger_due = 0; // close_cleanup sees the timeout
         state_change.trigger();
     }
+    if (dack_due && dack_due <= now) {
+        dack_due = 0;
+        if (state != CLOSE) transmit(prepare_packet(ACK));
+    }
+    if (ka_due && ka_due <= now) on_keepalive(now);
     arm_timer(); // whatever is still due
 }
 
@@ -1115,6 +1143,65 @@ void TcpSocketFile::on_rto(uint64_t now) {
     rto_due = now + rto;
 }
 
+// SO_KEEPALIVE / TCP_KEEPIDLE / TCP_KEEPINTVL changed
+void TcpSocketFile::keepalive_changed() {
+    LockGuard g{tcb_lock};
+    if (ka_state()) ka_rearm(last_rcv);
+}
+
+// ka_due = from + idle, or off
+void TcpSocketFile::ka_rearm(uint64_t from) {
+    bool on;
+    {
+        LockGuard g{options_lock};
+        on = options.keepalive;
+    }
+    int idle;
+    {
+        LockGuard g{tcp_options_lock};
+        idle = tcp_options.keepidle;
+    }
+    ka_due = on ? from + ms_to_tsc(1000 * (uint64_t)std::max(idle, 1)) : 0;
+    arm_timer(); // may move earlier
+}
+
+void TcpSocketFile::on_keepalive(uint64_t now) {
+    ka_due = 0;
+    if (!ka_state()) return;
+
+    bool on;
+    {
+        LockGuard g{options_lock};
+        on = options.keepalive;
+    }
+    if (!on) return;
+    uint64_t idle, intvl;
+    int cnt;
+    {
+        LockGuard g{tcp_options_lock};
+        idle = ms_to_tsc(1000 * (uint64_t)std::max(tcp_options.keepidle, 1));
+        intvl = ms_to_tsc(1000 * (uint64_t)std::max(tcp_options.keepintvl, 1));
+        cnt = tcp_options.keepcnt;
+    }
+
+    if (snd_una != snd_nxt) { // in flight: the RTO timer watches the peer
+        ka_due = now + idle;
+        return;
+    }
+    if (now - last_rcv < idle) { // traffic since: wait out the rest
+        ka_due = last_rcv + idle;
+        return;
+    }
+    if (ka_probes >= (uint32_t)std::max(cnt, 1)) {
+        abort(Syscall::ETIMEDOUT);
+        return;
+    }
+    // an already-acked seq: a live peer must answer with an ACK
+    transmit(prepare_packet_at(snd_una - 1, ACK));
+    ka_probes += 1;
+    ka_due = now + intvl;
+}
+
 int64_t TcpSocketFile::getsockname(SockAddr &out) {
     out = from_inet(src_ip, src_port);
     return 0;
@@ -1147,6 +1234,9 @@ UniqueRef<Packet> TcpSocketFile::prepare_packet(uint8_t flags, UniqueRef<Packet>
 }
 
 UniqueRef<Packet> TcpSocketFile::prepare_packet_at(uint32_t seq, uint8_t flags, UniqueRef<Packet> payload, uint16_t mss) {
+    // carries rcv_nxt: counts as the delayed ACK
+    unacked_bytes = 0;
+    dack_due = 0;
     return build_segment(src_ip, src_port, dst_ip, dst_port, seq, rcv_nxt, flags, compute_rcv_wnd(), payload, mss);
 }
 }
