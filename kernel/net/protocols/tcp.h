@@ -7,6 +7,7 @@
 #include "lib/shared.h"
 #include "net/packet.h"
 #include "net/socket.h"
+#include "net/netif.h"
 #include "net/byte_queue.h"
 #include "async/event.h"
 #include "machine/random.cc"
@@ -18,7 +19,7 @@ struct TcpHeader {
     uint16_t dst_port;
     uint32_t seq_num;
     uint32_t ack_num;
-    // bitfields are allocated LSB-first, so each byte's fields are listed low bit to high bit
+    // bitfields are LSB-first
     uint8_t reserved : 4; // should be zeroed for now
     uint8_t data_off : 4;
     bool fin : 1;
@@ -73,8 +74,8 @@ private:
 
     State state = CLOSE;
 
-    bool child = false; // set once at creation; parent may expire, this doesn't
-    WeakRef<OpenFile> parent{}; // the listener that spawned us (children only)
+    bool child = false; // outlives parent
+    WeakRef<OpenFile> parent{}; // our listener
 
     Ipv4Addr src_ip = 0;
     uint16_t src_port = 0;
@@ -82,7 +83,7 @@ private:
     Ipv4Addr dst_ip = 0;
     uint16_t dst_port = 0;
 
-    // the binding as registered in bindings; src_ip may later be narrowed from IPV4_ANY by connect
+    // key in bindings (src_ip may be narrowed later)
     TwoHash bound_key{};
 
     static bool seq_eq(uint32_t a, uint32_t b) { return a == b; }
@@ -90,7 +91,7 @@ private:
     static bool seq_le(uint32_t a, uint32_t b) { return (int32_t)(a - b) <= 0; }
     static bool seq_ge(uint32_t a, uint32_t b) { return (int32_t)(a - b) >= 0; }
 
-    // the sequence variables below, the receive side, and state are guarded by tcb_lock
+    // guards state, seq vars, send/receive sides
     SpinLock tcb_lock{};
 
     uint32_t snd_una = 0; // oldest unacknowledged sequence number
@@ -107,34 +108,52 @@ private:
 
     Future<int64_t> wait_for_syn_ack;
 
-    uint32_t rcv_mss = 536; // RFC default until we parse the peer's MSS option
+    static constexpr uint16_t DEFAULT_MSS = 536;
+    uint32_t rcv_mss = DEFAULT_MSS; // ours, advertised
+    uint32_t snd_mss = DEFAULT_MSS; // min(peer's, ours)
 
-    // listener side, all guarded by aq_lock
+    // MTU - IPv4 - TCP headers
+    uint16_t route_mss() const {
+        if (!cur_route.netif) return DEFAULT_MSS;
+        return (uint16_t)std::min<uint32_t>(cur_route.netif->mtu - 40, 65535);
+    }
+
+    // 0 = absent
+    struct SegOptions { uint16_t mss = 0; };
+    static bool parse_options(const uint8_t *p, uint32_t len, SegOptions &out);
+
+    // listener side, aq_lock
     uint32_t backlog_length = 0;
     uint32_t syn_queue_len = 0;    // children in SYN_RECV
     uint32_t accept_queue_len = 0; // established children waiting for accept()
     SpinLock aq_lock{};
-    StrongRef<OpenFile> aq_head{}; // owning; each child owns the next through aq_next
+    StrongRef<OpenFile> aq_head{}; // owning chain via aq_next
     TcpSocketFile *aq_tail = nullptr;
     Event aq_push{};
 
-    // child side: owning link to the next child in the listener's accept queue
+    // child side
     StrongRef<OpenFile> aq_next{};
 
-    // receive side, guarded by tcb_lock
+    // receive side
     static constexpr uint64_t MAX_RCVBUF = 4 * 1024 * 1024;
     static constexpr uint32_t MAX_WIRE_WND = 65535; // no window scaling yet
-    ByteQueue rcv_queue{MAX_RCVBUF}; // in-order bytes the user hasn't read; buf_limit is the real limit
+    ByteQueue rcv_queue{MAX_RCVBUF}; // limit is buf_limit
     int buf_limit = 0;
-    uint32_t buf_right_edge = 0; // RCV.NXT + RCV.WND as last advertised
+    uint32_t buf_right_edge = 0; // last advertised RCV.NXT + RCV.WND
     Event has_data{};
 
-    // out-of-order segments, sorted by seq; whole packets, no copy
+    // out-of-order, sorted by seq
     struct OooSegment { OooSegment *next; uint32_t seq; UniqueRef<Packet> packet; };
     OooSegment *ooo_head = nullptr;
     uint32_t ooo_count = 0;
 
-    bool was_connected = false; // reached ESTABLISHED at some point
+    // send side
+    static constexpr uint64_t MAX_SNDBUF = 4 * 1024 * 1024;
+    ByteQueue snd_queue{MAX_SNDBUF}; // starts at snd_una
+    int snd_limit = 0;
+    Event has_space{}; // also: handshake done
+
+    bool was_connected = false;
 
     Route cur_route{};
 
@@ -143,11 +162,24 @@ private:
 
     TcpSocketFile() : NetSockFile(SOCK_STREAM, PROTO_TCP) {
         buf_limit = std::min<int>(options.rcvbuf, MAX_RCVBUF);
+        snd_limit = std::min<int>(options.sndbuf, MAX_SNDBUF);
     }
 
     void adjust_rcvbuf(int rcvbuf) {
         LockGuard g{tcb_lock};
         buf_limit = std::min<int>(rcvbuf, MAX_RCVBUF);
+    }
+
+    void adjust_sndbuf(int sndbuf) {
+        LockGuard g{tcb_lock};
+        snd_limit = std::min<int>(sndbuf, MAX_SNDBUF);
+        has_space.trigger();
+    }
+
+    // caller holds tcb_lock
+    uint32_t snd_free_space() const {
+        uint64_t used = snd_queue.size();
+        return (uint64_t)snd_limit > used ? snd_limit - used : 0;
     }
 
     // caller holds tcb_lock
@@ -179,7 +211,7 @@ private:
 
     int64_t transmit(UniqueRef<Packet> packet);
 
-    // the only way to create a TcpSocketFile: one ref count, self always set
+    // only way to create one: sets self
     static StrongRef<OpenFile> make_socket(TcpSocketFile *&out) {
         out = new TcpSocketFile{};
         StrongRef ref{(OpenFile*)out};
@@ -191,27 +223,30 @@ private:
     void leave_syn_queue();
 
     int64_t bind_locked(const SockAddr &addr);
-    int64_t send_syn_ack(const Route &r, const TcpHeader &header, const Ipv4Info &info);
+    int64_t send_syn_ack(const Route &r, const TcpHeader &header, const SegOptions &opts, const Ipv4Info &info);
     void abort(int64_t errno, bool unbind); // caller holds tcb_lock
 
     enum Flags : uint8_t { CWR = 1, ECE = 2, URG = 4, ACK = 8, PSH = 16, RST = 32, SYN = 64, FIN = 128 };
-    // caller holds tcb_lock. prepare_packet takes the next sequence number(s) and advances snd_nxt;
-    // prepare_packet_at resends at an explicit seq and leaves snd_nxt alone
-    UniqueRef<Packet> prepare_packet(uint8_t flags, const IoBuffer &data = IoBuffer{0});
-    UniqueRef<Packet> prepare_packet_at(uint32_t seq, uint8_t flags, const IoBuffer &data = IoBuffer{0});
+    // caller holds tcb_lock
+    // - prepare_packet advances snd_nxt; _at doesn't (resends)
+    // - payload: packet holding the data, header gets prepended
+    // - mss != 0: add MSS option
+    UniqueRef<Packet> prepare_packet(uint8_t flags, UniqueRef<Packet> payload = {}, uint16_t mss = 0);
+    UniqueRef<Packet> prepare_packet_at(uint32_t seq, uint8_t flags, UniqueRef<Packet> payload = {}, uint16_t mss = 0);
     static UniqueRef<Packet> build_segment(Ipv4Addr src_ip, uint16_t src_port, Ipv4Addr dst_ip, uint16_t dst_port,
                                            uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
-                                           const IoBuffer &data = IoBuffer{0});
+                                           UniqueRef<Packet> payload = {}, uint16_t mss = 0);
     static void send_rst(const TcpHeader &h, uint32_t data_len, const Ipv4Info &info);
 
-    void handle_packet(UniqueRef<Packet> packet, TcpHeader header, const Ipv4Info &info);
+    void handle_packet(UniqueRef<Packet> packet, TcpHeader header, const SegOptions &opts, const Ipv4Info &info);
 
-    // caller holds tcb_lock for all of these
+    // caller holds tcb_lock
     void process_segment(UniqueRef<Packet> &packet, const TcpHeader &header, const Ipv4Info &info);
     void append_in_order(Packet &packet);
     void queue_ooo(uint32_t seq, UniqueRef<Packet> &packet);
     void drain_ooo();
     void maybe_send_window_update();
+    void try_send();
     uint32_t mask_locked();
 public:
     ~TcpSocketFile() override {
@@ -286,6 +321,18 @@ public:
                 rcvbuf = options.rcvbuf;
             }
             adjust_rcvbuf(rcvbuf);
+            return 0;
+        }
+
+        if (level == SOL_SOCKET && name == SO_SNDBUF) {
+            int sndbuf;
+            if (auto errno = set_int(sndbuf, value, len)) return errno;
+            if (sndbuf <= 0) return Syscall::EINVAL;
+            {
+                LockGuard g{options_lock};
+                options.sndbuf = sndbuf;
+            }
+            adjust_sndbuf(sndbuf);
             return 0;
         }
 
