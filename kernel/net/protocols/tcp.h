@@ -92,7 +92,8 @@ private:
 
     // teardown
     bool fin_pending = false; // close()/SHUT_WR: FIN goes after the queued data
-    bool fin_sent = false;
+    bool fin_sent = false;    // FIN in [snd_una, snd_nxt)
+    bool fin_ever = false;    // FIN sent at least once (at snd_max - 1)
     bool rcv_fin = false;     // their FIN arrived (in order)
     bool rd_shut = false;     // SHUT_RD: discard incoming data
     bool orphaned = false;    // no fds left
@@ -110,12 +111,23 @@ private:
     uint32_t snd_wnd = 0; // peer's advertised window
     uint32_t rcv_nxt = 0; // next sequence number we expect
 
-    void init_iss() { snd_una = snd_nxt = (uint32_t)random(); }
+    // congestion control (NewReno, RFC 5681/6582), bytes
+    uint32_t snd_max = 0;       // highest snd_nxt sent; RTO rewinds snd_nxt to snd_una
+    uint32_t cwnd = 0;
+    uint32_t ssthresh = ~0u;
+    uint32_t bytes_acked = 0;   // congestion avoidance: +1 MSS per cwnd acked
+    uint32_t dupacks = 0;
+    bool in_recovery = false;
+    uint32_t recover = 0;       // snd_max when recovery / the last RTO started
+    uint64_t last_send = 0;     // restart after idle
+    uint32_t initial_cwnd() const { return 10 * snd_mss; } // RFC 6928
+
+    void init_iss() { snd_una = snd_nxt = snd_max = recover = (uint32_t)random(); }
 
     // RCV.NXT <= seq < RCV.NXT + RCV.WND
     bool seq_in_win(uint32_t seq) const { return seq_ge(seq, rcv_nxt) && seq_lt(seq, buf_right_edge); }
     // SND.UNA < ack <= SND.NXT
-    bool ack_acceptable(uint32_t ack) const { return seq_lt(snd_una, ack) && seq_le(ack, snd_nxt); }
+    bool ack_acceptable(uint32_t ack) const { return seq_lt(snd_una, ack) && seq_le(ack, snd_max); }
 
     Event state_change{}; // any state transition
 
@@ -319,6 +331,9 @@ private:
     void arm_timer();
     void on_timer();
     void on_rto(uint64_t now);
+    void cc_on_ack(uint32_t acked);
+    void cc_on_dupack();
+    void retransmit_head();
     uint32_t mask_locked();
 public:
     ~TcpSocketFile() override {

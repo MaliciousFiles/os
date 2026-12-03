@@ -717,6 +717,7 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
             was_connected = true;
             last_rcv = rdtsc();
             ka_rearm(last_rcv);
+            cwnd = initial_cwnd();
 
             if (auto errno = transmit(prepare_packet(ACK))) {
                 abort(errno);
@@ -760,6 +761,7 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
             was_connected = true;
             last_rcv = rdtsc();
             ka_rearm(last_rcv);
+            cwnd = initial_cwnd();
             state_change.trigger();
 
             // final ACK may carry data
@@ -812,18 +814,25 @@ void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &
     if (!h.ack) return;
 
     // 5. ACK
-    if (seq_lt(snd_nxt, h.ack_num)) { // acks unsent data
+    if (seq_lt(snd_max, h.ack_num)) { // acks unsent data
         transmit(prepare_packet(ACK));
         return;
     }
-    if (seq_lt(snd_una, h.ack_num)) {
-        snd_queue.discard(std::min<uint64_t>(h.ack_num - snd_una, snd_queue.size())); // FIN has no byte
+    bool advanced = seq_lt(snd_una, h.ack_num);
+    if (advanced) {
+        uint32_t acked = h.ack_num - snd_una;
+        snd_queue.discard(std::min<uint64_t>(acked, snd_queue.size())); // FIN has no byte
         snd_una = h.ack_num;
+        if (seq_lt(snd_nxt, snd_una)) { // originals got through after an RTO rewind
+            snd_nxt = snd_una;
+            if (fin_ever && snd_nxt == snd_max) fin_sent = true;
+        }
         ack_advanced();
+        cc_on_ack(acked);
         has_space.trigger();
         poll_queue.notify(mask_locked());
 
-        if (fin_sent && snd_una == snd_nxt) { // our FIN is acked
+        if (fin_ever && snd_una == snd_max) { // our FIN is acked
             if (state == FIN_WAIT1) {
                 state = FIN_WAIT2;
                 if (orphaned) {
@@ -845,6 +854,11 @@ void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &
         }
     }
     if (state == TIME_WAIT) return; // nothing new can arrive
+    // RFC 5681 duplicate ACK: nothing new, data outstanding, same window
+    if (!advanced && h.ack_num == snd_una && snd_una != snd_max && packet->length() == 0 && !h.fin
+        && h.window == snd_wnd) {
+        cc_on_dupack();
+    }
     if (seq_le(snd_una, h.ack_num)) {
         snd_wnd = h.window; // TODO: SND.WL1/WL2
         if (snd_wnd == 0) rto_retries = 0; // answered a zero-window probe: peer's alive
@@ -976,17 +990,21 @@ void TcpSocketFile::try_send() {
         cork = tcp_options.cork;
     }
 
+    // RFC 5681 4.1: idle longer than an RTO, don't burst the old cwnd
+    if (snd_una == snd_max && last_send && rdtsc() - last_send > rto) cwnd = std::min(cwnd, initial_cwnd());
+
     while (true) {
         uint32_t in_flight = data_in_flight();
         uint64_t unsent = snd_queue.size() - in_flight;
         if (unsent == 0) {
             if (fin_pending && !fin_sent) { // nothing left to carry it: bare FIN
-                fin_sent = true;
+                fin_sent = fin_ever = true;
                 transmit(prepare_packet(ACK | FIN));
             }
             break;
         }
-        uint32_t room = snd_wnd > in_flight ? snd_wnd - in_flight : 0;
+        uint32_t wnd = std::min(snd_wnd, cwnd);
+        uint32_t room = wnd > in_flight ? wnd - in_flight : 0;
         uint32_t n = std::min<uint64_t>({unsent, snd_mss, room});
         if (n == 0) {
             // zero window, nothing in flight: the RTO timer sends probes
@@ -1006,7 +1024,7 @@ void TcpSocketFile::try_send() {
 
         bool last = n == unsent;
         bool fin = last && fin_pending;
-        if (fin) fin_sent = true;
+        if (fin) fin_sent = fin_ever = true;
         transmit(prepare_packet(ACK | (last ? PSH : 0) | (fin ? FIN : 0), queue_payload(in_flight, n)));
         if (fin) break;
     }
@@ -1029,7 +1047,7 @@ void TcpSocketFile::ack_advanced() {
         rtt_timing = false;
     }
     rto_retries = 0;
-    rto_due = snd_una == snd_nxt ? 0 : now + rto; // stop, or restart (lazy)
+    rto_due = snd_una == snd_max ? 0 : now + rto; // stop, or restart (lazy)
     if (rto_due) {
         rto_first = now;
         arm_timer();
@@ -1125,13 +1143,15 @@ void TcpSocketFile::on_rto(uint64_t now) {
         transmit(prepare_packet_at(snd_una, SYN | ACK, {}, rcv_mss));
     } else if (state == ESTABLISHED || state == CLOSE_WAIT || state == FIN_WAIT1
                || state == CLOSING || state == LAST_ACK) {
-        uint32_t data = data_in_flight();
-        if (data > 0) { // oldest segment only, until congestion control
-            uint32_t n = std::min(snd_mss, data);
-            bool fin = fin_sent && n == data;
-            transmit(prepare_packet_at(snd_una, ACK | (n == data ? PSH : 0) | (fin ? FIN : 0), queue_payload(0, n)));
-        } else if (fin_sent && snd_una != snd_nxt) { // just the FIN
-            transmit(prepare_packet_at(snd_una, ACK | FIN));
+        if (snd_una != snd_max) { // RFC 5681: one segment, slow start again from snd_una
+            ssthresh = std::max((snd_max - snd_una) / 2, 2 * snd_mss);
+            cwnd = snd_mss;
+            bytes_acked = dupacks = 0;
+            in_recovery = false;
+            recover = snd_max;
+            snd_nxt = snd_una;
+            fin_sent = false;
+            try_send();
         } else if (!snd_queue.empty()) { // zero-window probe: 1 byte past the window
             transmit(prepare_packet(ACK, queue_payload(0, 1)));
         } else {
@@ -1141,6 +1161,50 @@ void TcpSocketFile::on_rto(uint64_t now) {
         return;
     }
     rto_due = now + rto;
+}
+
+// snd_una advanced by acked
+void TcpSocketFile::cc_on_ack(uint32_t acked) {
+    dupacks = 0;
+    if (in_recovery) {
+        if (seq_ge(snd_una, recover)) { // full ACK: done
+            in_recovery = false;
+            cwnd = ssthresh;
+        } else { // partial ACK (RFC 6582): another hole in this window
+            retransmit_head();
+            cwnd = cwnd > acked ? cwnd - acked : 0;
+            if (acked >= snd_mss) cwnd += snd_mss;
+        }
+        return;
+    }
+    if (cwnd < ssthresh) {
+        cwnd += std::min(acked, snd_mss); // slow start
+    } else if ((bytes_acked += acked) >= cwnd) { // congestion avoidance
+        bytes_acked -= cwnd;
+        cwnd += snd_mss;
+    }
+}
+
+void TcpSocketFile::cc_on_dupack() {
+    dupacks += 1;
+    if (in_recovery) { // each dup ACK: a segment left the network
+        cwnd += snd_mss;
+        try_send();
+    } else if (dupacks == 3 && seq_lt(recover, snd_una)) { // fast retransmit
+        ssthresh = std::max((snd_max - snd_una) / 2, 2 * snd_mss);
+        recover = snd_max;
+        in_recovery = true;
+        retransmit_head();
+        cwnd = ssthresh + 3 * snd_mss;
+    }
+}
+
+// resend the segment at snd_una, without moving snd_nxt
+void TcpSocketFile::retransmit_head() {
+    uint32_t sent = snd_max - snd_una - (fin_ever ? 1 : 0); // bytes sent at least once
+    uint32_t n = std::min(snd_mss, sent);
+    bool fin = fin_ever && n == sent;
+    transmit(prepare_packet_at(snd_una, ACK | (fin ? FIN : 0), queue_payload(0, n)));
 }
 
 // SO_KEEPALIVE / TCP_KEEPIDLE / TCP_KEEPINTVL changed
@@ -1184,7 +1248,7 @@ void TcpSocketFile::on_keepalive(uint64_t now) {
         cnt = tcp_options.keepcnt;
     }
 
-    if (snd_una != snd_nxt) { // in flight: the RTO timer watches the peer
+    if (snd_una != snd_max) { // in flight: the RTO timer watches the peer
         ka_due = now + idle;
         return;
     }
@@ -1216,10 +1280,12 @@ UniqueRef<Packet> TcpSocketFile::prepare_packet(uint8_t flags, UniqueRef<Packet>
     uint32_t len = payload == nullptr ? 0 : payload->length();
     uint32_t seq = snd_nxt;
     snd_nxt += len + !!(flags & SYN) + !!(flags & FIN);
+    bool fresh = seq_ge(seq, snd_max); // not a go-back-N resend
+    if (seq_lt(snd_max, snd_nxt)) snd_max = snd_nxt;
 
     if (snd_nxt != seq) { // uses sequence space: time it, make sure it's retransmitted
         uint64_t now = rdtsc();
-        if (!rtt_timing) {
+        if (!rtt_timing && fresh) {
             rtt_timing = true;
             rtt_seq = snd_nxt;
             rtt_start = now;
@@ -1237,6 +1303,7 @@ UniqueRef<Packet> TcpSocketFile::prepare_packet_at(uint32_t seq, uint8_t flags, 
     // carries rcv_nxt: counts as the delayed ACK
     unacked_bytes = 0;
     dack_due = 0;
+    if (payload != nullptr && payload->length()) last_send = rdtsc();
     return build_segment(src_ip, src_port, dst_ip, dst_port, seq, rcv_nxt, flags, compute_rcv_wnd(), payload, mss);
 }
 }
