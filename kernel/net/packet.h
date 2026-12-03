@@ -61,6 +61,9 @@ struct Packet {
   // Starts over empty, with the full headroom (to fill a received frame)
   void reset(uint32_t headroom = HEADROOM) { head = tail = headroom; }
 
+  //phys addr of data() for a device to dma to or from, one phys frame
+  PA data_pa() const { return PA{PA{frame}.pa() + head}; }
+
 private:
   PPN frame;
   uint8_t *buf;

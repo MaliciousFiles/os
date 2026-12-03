@@ -1,6 +1,6 @@
 #pragma once
 
 namespace Net {
-// Finds the virtio-net card (if QEMU has one) and prints its MAC.
+//sets up card and gets it ready to transmit 
 void virtio_net_init();
 }

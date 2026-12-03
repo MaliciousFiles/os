@@ -1,9 +1,13 @@
 #include "net/virtio_driver.h"
+#include "async/async.h"
 #include "io/pci.h"
 #include "lib/print.h"
 #include "machine/machine.h"
 #include "memory/physmem.h"
 #include "memory/vmm.h"
+#include "net/byte_order.h"
+#include "net/netif.h"
+#include "structures/pcb.h" // impl::sleep_until
 
 namespace Net {
 
@@ -136,6 +140,11 @@ struct VirtqDesc {
   uint16_t next;
 };
 
+// VirtqDesc flags
+// constexpr uint16_t VIRTQ_DESC_F_NEXT = 1;
+// read vs write flag:
+constexpr uint16_t VIRTQ_DESC_F_WRITE = 2;
+
 // driver to card ring that says which descriptors are ready for the card to use
 struct VirtqAvail {
   uint16_t flags;
@@ -219,15 +228,265 @@ bool setupQueue(volatile VirtioCommonConfig *common,
   return true;
 }
 
+// give card a buffer, return descriptor index to look in or -1 if full
+int submit(Virtqueue &q, PA buffer, uint32_t len, uint16_t flags) {
+
+  // num still needing to be processed
+  const uint16_t outstanding = uint16_t(q.avail->idx - q.used->idx);
+  if (outstanding >= q.size) {
+    return -1;
+  }
+
+  // fill in the descriptors for the buffer into the queue
+  const uint16_t slot = q.avail->idx % q.size;
+  q.desc[slot].addr = buffer.pa();
+  q.desc[slot].len = len;
+  q.desc[slot].flags = flags;
+  q.desc[slot].next = 0;
+
+  q.avail->ring[slot] = slot;
+
+  q.avail->idx = uint16_t(q.avail->idx + 1);
+  *q.doorbell = q.index;
+
+  return slot;
+}
+
+struct PacketQueue {
+
+  // actual queue stuff + tracking array
+  Virtqueue &q;
+  UniqueRef<Packet> packets[QUEUE_MAX];
+
+  // push packet data into the queue for processing
+  void push(UniqueRef<Packet> packet, uint32_t len, uint16_t flags) {
+    const uint16_t slot = q.avail->idx % q.size;
+
+    // still full, so drop
+    if (packets[slot] != nullptr)
+      return;
+
+    if (submit(q, packet->data_pa(), len, flags) < 0)
+      return;
+    packets[slot] = packet;
+  }
+
+  // the next packet the card is done with, and the bytes it wrote
+  UniqueRef<Packet> pop(uint32_t &len) {
+    UniqueRef<Packet> packet;
+    if (q.last_used == q.used->idx)
+      return packet;
+    volatile VirtqUsedElem &e = q.used->ring[q.last_used % q.size];
+    len = e.len;
+    packet = packets[e.id];
+    q.last_used++;
+    return packet;
+  }
+};
+
+
+constexpr uint32_t NET_HEADER_BYTES = 12;
+
+struct Mac {
+  uint8_t bytes[6];
+};
+constexpr Mac MAC_BROADCAST{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
+
+struct [[gnu::packed]] EthernetHeader {
+  Mac dst;
+  Mac src;
+  uint16_t type; // big-endian
+};
+constexpr uint16_t ETHERTYPE_IPV4 = 0x0800;
+constexpr uint16_t ETHERTYPE_ARP = 0x0806;
+
+// "who has ip" and "ip is at mac" -- multi-byte fields big-endian
+struct [[gnu::packed]] ArpPacket {
+  uint16_t hardware_type; // 1 = Ethernet
+  uint16_t protocol_type; // ETHERTYPE_IPV4
+  uint8_t hardware_len;
+  uint8_t protocol_len;
+  uint16_t op;            // ARP_REQUEST or ARP_REPLY
+  Mac sender_mac;
+  uint32_t sender_ip;
+  Mac target_mac;
+  uint32_t target_ip;
+};
+constexpr uint16_t ARP_REQUEST = 1;
+constexpr uint16_t ARP_REPLY = 2;
+
+class VirtioNet final : public NetIf {
+public:
+  // from hardcoded qemu network - usr network always 10.0.2.0/24,
+  // we're 10.0.2.15, gateway is 10.0.2.2
+  explicit VirtioNet(volatile uint8_t *mac_bytes)
+      : NetIf("eth0", ipv4(10, 0, 2, 15), ipv4(255, 255, 255, 0), 1500) {
+    gateway = ipv4(10, 0, 2, 2);
+    for (int i = 0; i < 6; i++)
+      mac.bytes[i] = mac_bytes[i];
+  }
+
+  Mac mac;
+  PacketQueue rx{rx_queue};
+  PacketQueue tx{tx_queue};
+
+  // called by ip_output
+  void transmit(UniqueRef<Packet> packet, Ipv4Addr next_hop) override {
+    LockGuard g{lock};
+
+    // easy case, just send it to everyone
+    if (next_hop == IPV4_BROADCAST || is_multicast(next_hop) ||
+        next_hop == (addr | ~netmask)) {
+      send(packet, MAC_BROADCAST, ETHERTYPE_IPV4);
+      return;
+    }
+
+    for (auto &entry : arp_cache) {
+      if (entry.ip == next_hop) {
+        send(packet, entry.mac, ETHERTYPE_IPV4);
+        return;
+      }
+    }
+
+    for (Waiting &w : waiting) {
+      // if we dont know mac put in waiting list if there's some space in there,
+      // drop if not
+      if (w.packet == nullptr) {
+        w.ip = next_hop;
+        w.packet = packet;
+        break;
+      }
+    }
+    // who we goin to?
+    sendArpRequest(ARP_REQUEST, MAC_BROADCAST, next_hop);
+  }
+
+  // hands every frame the card received up the stack (called by rx_task)
+  void poll_rx() {
+    while (true) {
+      uint32_t len = 0;
+      UniqueRef<Packet> frame;
+      {
+        LockGuard g{lock};
+        frame = rx.pop(len);
+        if (frame != nullptr) { // give the card a fresh buffer in its place
+          rx.push(UniqueRef<Packet>{new Packet()}, Packet::MAX_PAYLOAD,
+                  VIRTQ_DESC_F_WRITE);
+        }
+      }
+      if (frame == nullptr)
+        return;
+
+      frame->append(len); // what the card wrote: virtio header + Ethernet frame
+      frame->strip(NET_HEADER_BYTES);
+      const uint16_t type = ntoh16(((EthernetHeader *)frame->data())->type);
+      frame->strip(sizeof(EthernetHeader));
+
+      if (type == ETHERTYPE_IPV4) {
+        ip_input(frame, *this); // without the lock
+      } else if (type == ETHERTYPE_ARP) {
+        LockGuard g{lock};
+        handle_arp(frame);
+      }
+    }
+  }
+
+private:
+  SpinLock lock;
+
+  struct ArpEntry {
+    Ipv4Addr ip = 0;
+    Mac mac;
+  };
+  ArpEntry arp_cache[16];
+  uint32_t arp_next = 0; // entry to replace next
+
+  struct Waiting {
+    Ipv4Addr ip = 0;
+    UniqueRef<Packet> packet; // empty = free slot
+  };
+
+   // packets waiting for an ARP reply
+
+  Waiting waiting[8];
+  // adds the Ethernet and virtio headers and gives the frame to the card
+  void send(UniqueRef<Packet> packet, const Mac &dst, uint16_t type) {
+    uint32_t unused;
+
+    while (tx.pop(unused) != nullptr) {
+    }
+
+    auto *eth = (EthernetHeader *)packet->prepend(sizeof(EthernetHeader));
+    eth->dst = dst;
+    eth->src = mac;
+    eth->type = hton16(type);
+    __builtin_memset(packet->prepend(NET_HEADER_BYTES), 0, NET_HEADER_BYTES);
+
+    const uint32_t len = packet->length(); // read before push takes the packet
+    tx.push(packet, len, 0);
+  }
+
+  void sendArpRequest(uint16_t op, const Mac &to, Ipv4Addr target_ip) {
+    UniqueRef<Packet> packet{new Packet()};
+    auto *arp = (ArpPacket *)packet->append(sizeof(ArpPacket));
+    arp->hardware_type = hton16(1);
+    arp->protocol_type = hton16(ETHERTYPE_IPV4);
+    arp->hardware_len = 6;
+    arp->protocol_len = 4;
+    arp->op = hton16(op);
+    arp->sender_mac = mac;
+    arp->sender_ip = hton32(addr);
+    arp->target_mac = (op == ARP_REQUEST) ? Mac{} : to;
+    arp->target_ip = hton32(target_ip);
+    send(packet, to, ETHERTYPE_ARP);
+  }
+
+  // remember the sender, send what was waiting for it, answer requests for us
+  void handle_arp(UniqueRef<Packet> &packet) {
+    const auto *arp = (const ArpPacket *)packet->data();
+    const Ipv4Addr ip = ntoh32(arp->sender_ip);
+    const Mac sender_mac = arp->sender_mac;
+
+    ArpEntry *entry = &arp_cache[arp_next];
+    for (auto &e : arp_cache) {
+      if (e.ip == ip)
+        entry = &e;
+    }
+    if (entry == &arp_cache[arp_next])
+      arp_next = (arp_next + 1) % 16;
+    *entry = {ip, sender_mac};
+
+    for (auto &w : waiting) {
+      if (w.packet != nullptr && w.ip == ip) {
+        send(w.packet, sender_mac, ETHERTYPE_IPV4); // moves it out of the slot
+      }
+    }
+
+    if (ntoh16(arp->op) == ARP_REQUEST && ntoh32(arp->target_ip) == addr) {
+      sendArpRequest(ARP_REPLY, sender_mac, ip);
+    }
+  }
+};
+
+//check for received frames each ms, sleeps if not 
+async<void> rx_task(VirtioNet *nic) {
+  while (true) {
+    nic->poll_rx();
+    co_await impl::sleep_until(rdtsc() + Sys::tsc_hz / 1000);
+  }
+}
+
 } // namespace
 
 void virtio_net_init() {
   auto nic = PCI::find(VIRTIO_VENDOR_ID, VIRTIO_NET_DEVICE_ID);
   if (!nic.has_value()) {
-    return;
+    nic = PCI::find(VIRTIO_VENDOR_ID, 0x1000);
+    if (!nic.has_value())
+      return;
   }
 
-  //let card anwer its bars and read or write ram itself
+  // let card anwer its bars and read or write ram itself
   const uint32_t command = nic->read(PCI_COMMAND) & 0xFFFF;
   nic->write(PCI_COMMAND,
              command | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER);
@@ -309,8 +568,8 @@ void virtio_net_init() {
   }
 
   // test print for now
-  KPRINT("virtio-net queues: rx size ?, tx size ?\n", Dec(rx_queue.size),
-         Dec(tx_queue.size));
+  // KPRINT("virtio-net queues: rx size ?, tx size ?\n",
+  // Dec(rx_queue.size),Dec(tx_queue.size));
 
   // tell the card the driver is ready
   common->device_status = common->device_status | STATUS_DRIVER_OK;
@@ -318,8 +577,21 @@ void virtio_net_init() {
   // first 6 bytes = mac
   // test print for now
   volatile uint8_t *mac = regs.device;
-  KPRINT("virtio-net MAC ?:?:?:?:?:?\n", mac[0], mac[1], mac[2], mac[3], mac[4],
-         mac[5]);
+  // KPRINT("virtio-net MAC ?:?:?:?:?:?\n", mac[0], mac[1], mac[2], mac[3],
+  // mac[4], mac[5]);
+
+  // the interface IPv4 sends through
+  VirtioNet *eth0 = new VirtioNet(mac);
+
+  // buffers for card to receive into and checking task
+  for (uint16_t i = 0; i < rx_queue.size; i++) {
+    eth0->rx.push(UniqueRef<Packet>{new Packet()}, Packet::MAX_PAYLOAD,
+                  VIRTQ_DESC_F_WRITE);
+  }
+  rx_task(eth0);
+
+  register_netif(eth0);
+  KPRINT("virtio-net: eth0 up, 10.0.2.15/24 gateway 10.0.2.2\n");
 }
 
 } // namespace Net
