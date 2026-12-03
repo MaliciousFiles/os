@@ -6,7 +6,8 @@ Build once from the repository root (no administrator access needed):
 bash qemu_build/build.sh
 ```
 
-The script sources `../.env` itself. It builds official **QEMU 9.0.0**
+The script sources `../.env` itself (`COURSE_ENV=/path/to/.env` overrides this
+for worktrees outside the course directory). It builds official **QEMU 9.0.0**
 (x2APIC under TCG) with the **SLIRP revision pinned by that release**
 (`26be815b86e8d49add8c9a8b320239b9594ff03d`) for `-netdev user`.
 Both source archives are SHA-256 checked. Meson comes from the QEMU release;
@@ -21,11 +22,16 @@ xz, sha256sum, flock, and GLib/pixman development packages.
 
 The Makefile uses `qemu_build/qemu-system-x86_64`, a launcher for this temporary
 installation. Normal `make` commands need no QEMU overrides. There is no
-fallback to the incompatible system/course emulators. Builds are headless;
-firmware is installed alongside the executable. Host shared libraries are
+fallback to the incompatible system/course emulators. VNC support is enabled
+for graphics/input demos; tests default to `QEMU_DISPLAY=none`, retaining the
+guest framebuffer and input devices. For a remotely viewable test, use
+`make graphics_demo.test QEMU_DISPLAY=vnc=127.0.0.1:1 QEMU_TIMEOUT=120` and
+connect a VNC viewer through an SSH tunnel to port 5901. Firmware is installed
+alongside the executable. Host shared libraries are
 still required: this is not a portable, statically linked distribution.
 
-Re-running the script reuses a completed installation or resumes a failed
+Re-running the script reuses a VNC-capable completed installation (older builds
+are upgraded) or resumes a failed
 build. Temporary storage is local to the machine and may be cleared; run the
 script again on a new host or after cleanup. It never builds or runs kernel
 tests. No automatic deletion is performed; the temporary tree is exclusively

@@ -32,7 +32,7 @@ KERNEL = build/kernel.elf
 
 # ivshmem BAR requires power-of-two ramdisk size
 BOOT_IMAGE = build/boot.img
-RAMDISK_BYTES = 16M
+RAMDISK_BYTES = 128M
 
 # QEMU's disks for the test whose disk image is $1
 qemu_disk_flags = -drive file=${BOOT_IMAGE},index=0,media=disk,format=raw,file.locking=off \
@@ -83,13 +83,18 @@ QEMU_ACCEL ?= tcg,thread=multi
 QEMU_CPU ?= max
 QEMU_SMP ?= 4
 QEMU_MEM ?= 128m
-QEMU_TIMEOUT ?=
+QEMU_TIMEOUT ?= 30
 QEMU_TIMEOUT_CMD ?= timeout
 QEMU_DEBUG ?= # -d int
+# Tests are headless but retain the VGA framebuffer and PS/2 devices.
+# Interactive runs can use QEMU_DISPLAY=vnc=127.0.0.1:1.
+QEMU_DISPLAY ?= none
 # User networking matches eth0's static 10.0.2.15/24 configuration.
 # Set QEMU_NET_FLAGS= to disable the NIC when needed.
 QEMU_NET_FLAGS ?= -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=on
-QEMU_AUDIO ?=
+# Attach AC97 by default even without host speakers. QEMU_AUDIO= is the
+# explicit hardware-absence override used by the no_audio regression.
+QEMU_AUDIO ?= none
 ifneq ($(strip $(QEMU_AUDIO)),)
 QEMU_AUDIO_FLAGS = -audiodev ${QEMU_AUDIO},id=audio0 \
 	-device AC97,audiodev=audio0,bus=pcie.0,addr=0x5
@@ -101,6 +106,7 @@ QEMU_CMD ?= ${QEMU_PREFER}
 
 QEMU_CONFIG_FLAGS = -accel ${QEMU_ACCEL} \
                     -machine q35 \
+	            -display ${QEMU_DISPLAY} \
 	            -cpu ${QEMU_CPU} \
 	            -smp ${QEMU_SMP} \
 	            -m ${QEMU_MEM} \
@@ -312,7 +318,11 @@ ${TEST_DIFFS} : ${TEST_OUT}%.diff : Makefile ${TEST_OUT}%.out ${TESTS_DIR}/%.ok
 	-(diff -wBb ${TEST_OUT}$*.out ${TESTS_DIR}/$*.ok > ${TEST_OUT}$*.diff 2> /dev/null || true)
 
 ${TEST_RESULTS} : ${TEST_OUT}%.result : Makefile ${TEST_OUT}%.diff
-	(test -z "`cat ${TEST_OUT}$*.diff`" && echo "pass" > ${TEST_OUT}$*.result) || echo "fail" > ${TEST_OUT}$*.result
+	(test ! -s ${TEST_OUT}$*.diff && \
+	 test "`cat ${TEST_OUT}$*.time`" != timeout && \
+	 grep -q '^PROCESSOR SHUTDOWN$$' ${TEST_OUT}$*.debug && \
+	 ! grep -q 'assertion failed:' ${TEST_OUT}$*.debug && \
+	 echo "pass" > ${TEST_OUT}$*.result) || echo "fail" > ${TEST_OUT}$*.result
 
 ${TEST_TARGETS} : %.test : Makefile ${TEST_OUT}%.result
 	@echo -n "$* ... "

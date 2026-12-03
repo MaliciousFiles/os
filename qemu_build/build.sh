@@ -4,7 +4,7 @@ set -eo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 # Use the same environment as the kernel build.
-source "$repo/../.env"
+source "${COURSE_ENV:-$repo/../.env}"
 set -u
 
 version=9.0.0
@@ -20,7 +20,7 @@ export CCACHE_DIR=$root/cache/ccache
 # Serialize builds sharing this user's temporary installation.
 exec 9>"$root/build.lock"
 flock 9
-if [[ -f "$prefix/.complete" && -x "$prefix/bin/qemu-system-x86_64" ]]; then
+if [[ -f "$prefix/.complete-vnc" && -x "$prefix/bin/qemu-system-x86_64" ]]; then
     echo "Already built: $prefix/bin/qemu-system-x86_64"
     exit 0
 fi
@@ -58,7 +58,7 @@ cd "$root/build-$version"
     --cc=/usr/bin/cc --cxx=/usr/bin/c++ \
     --target-list=x86_64-softmmu \
     --without-default-features \
-    --enable-system --enable-tcg --enable-slirp --enable-pixman \
+    --enable-system --enable-tcg --enable-slirp --enable-pixman --enable-vnc \
     --enable-fdt=internal \
     -Dforce_fallback_for=slirp -Dslirp:default_library=static \
     --disable-docs --disable-debug-info --disable-werror \
@@ -66,4 +66,5 @@ cd "$root/build-$version"
 ninja -j "$jobs"
 ninja install
 touch "$prefix/.complete"
+touch "$prefix/.complete-vnc"
 echo "Ready: $prefix/bin/qemu-system-x86_64"
