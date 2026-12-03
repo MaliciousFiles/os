@@ -52,6 +52,9 @@ public:
 // itself at startup, a driver adds its interface once its device is up.
 void register_netif(NetIf *netif);
 
+// The current edition of the netif list (to detect route staleness)
+uint64_t netif_gen();
+
 // The registered interfaces, a list through next_registered. The list only
 // grows, so walking it without a lock is safe.
 NetIf *netifs();

@@ -85,6 +85,7 @@ struct Route {
   NetIf *netif;
   Ipv4Addr next_hop;
   Ipv4Addr src;
+  uint64_t netif_gen;
 };
 Route route(Ipv4Addr dst);
 
@@ -92,7 +93,7 @@ Route route(Ipv4Addr dst);
 // the outgoing interface's address. Returns 0, or ENETUNREACH / EMSGSIZE.
 // Transports that checksum a pseudo-header should pick src with route()
 // first.
-int64_t ip_output(UniqueRef<Packet> packet, Ipv4Addr src, Ipv4Addr dst, uint8_t protocol, uint8_t ttl = 64);
+int64_t ip_output(UniqueRef<Packet> packet, const Route &r, Ipv4Addr src, Ipv4Addr dst, uint8_t protocol, uint8_t ttl = 64);
 
 // An interface hands up a received packet whose data starts at the IPv4
 // header. Drops what's broken or not for us.

@@ -80,14 +80,37 @@ constexpr int SO_PROTOCOL = 38;
 constexpr int SO_DOMAIN = 39;
 
 constexpr int TCP_NODELAY = 1; // level IPPROTO_TCP
+constexpr int TCP_MAXSEG = 2;
+constexpr int TCP_CORK = 3;
+constexpr int TCP_KEEPIDLE = 4;
+constexpr int TCP_KEEPINTVL = 5;
+constexpr int TCP_KEEPCNT = 6;
+constexpr int TCP_SYNCNT = 7;
+constexpr int TCP_LINGER2 = 8;
+constexpr int TCP_DEFER_ACCEPT = 9;
+constexpr int TCP_WINDOW_CLAMP = 10;
+constexpr int TCP_USER_TIMEOUT = 18;
+constexpr int TCP_NOTSENT_LOWAT = 25;
+constexpr int TCP_INQ = 36;
+constexpr int TCP_TX_DELAY = 37;
+constexpr int TCP_RTO_MAX_MS = 44;
 
 constexpr int IP_TOS = 1; // level IPPROTO_IP
 constexpr int IP_TTL = 2;
-constexpr int IP_MULTICAST_IF = 32;
-constexpr int IP_MULTICAST_TTL = 33;
-constexpr int IP_MULTICAST_LOOP = 34;
-constexpr int IP_ADD_MEMBERSHIP = 35;
-constexpr int IP_DROP_MEMBERSHIP = 36;
+constexpr int IP_OPTIONS = 4;
+constexpr int IP_RECVOPTS = 6;
+constexpr int IP_RETOPTS = 7;
+constexpr int IP_PKTINFO = 8;
+constexpr int IP_RECVTTL = 12;
+constexpr int IP_RECVTOS = 13;
+constexpr int IP_MTU = 14;
+constexpr int IP_FREEBIND = 15;
+constexpr int IP_RECVORIGDSTADDR = 20;
+constexpr int IP_MINTTL = 21;
+constexpr int IP_CHECKSUM = 23;
+constexpr int IP_BIND_ADDRESS_NO_PORT = 24;
+constexpr int IP_LOCAL_PORT_RANGE = 51;
+constexpr int IP_PROTOCOL = 52;
 
 // A socket address in kernel memory: the bytes of a struct sockaddr_*
 // exactly as the user passed them (len of them), or as a socket fills one in.
@@ -184,6 +207,44 @@ protected:
   };
   SpinLock options_lock;
   Options options;
+
+  // copies an int option out (Linux writes at most len bytes of it)
+  static int64_t get_int(int v, uint8_t *value, uint32_t &len) {
+    len = len < sizeof(int) ? len : uint32_t(sizeof(int));
+    memcpy(value, &v, len);
+    return 0;
+  }
+
+  static int64_t set_int(int &v, const uint8_t *value, uint32_t len) {
+    if (len < sizeof(int)) return Syscall::EINVAL;
+    memcpy(&v, value, sizeof(int));
+    return 0;
+  }
+
+  static int64_t get_u32(uint32_t v, uint8_t *value, uint32_t &len) {
+    len = len < sizeof(int) ? len : uint32_t(sizeof(uint32_t));
+    memcpy(value, &v, len);
+    return 0;
+  }
+
+  static int64_t set_u32(uint32_t &v, const uint8_t *value, uint32_t len) {
+    if (len < sizeof(int)) return Syscall::EINVAL;
+    memcpy(&v, value, sizeof(uint32_t));
+    return 0;
+  }
+
+
+  template <typename T> int64_t get_struct(const T &v, uint8_t *value, uint32_t &len) {
+    len = len < sizeof(T) ? len : uint32_t(sizeof(T));
+    memcpy(value, &v, len);
+    return 0;
+  }
+
+  template <typename T> int64_t set_struct(T &v, const uint8_t *value, uint32_t len) {
+    if (len < sizeof(T)) return Syscall::EINVAL;
+    memcpy(&v, value, sizeof(T));
+    return 0;
+  }
 
 private:
   int64_t pending_error = 0;

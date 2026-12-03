@@ -1,0 +1,293 @@
+#pragma once
+
+#include <cstdint>
+
+#include "netsock.h"
+#include "net/ipv4.h"
+#include "lib/shared.h"
+#include "net/packet.h"
+#include "net/socket.h"
+#include "machine/random.cc"
+
+namespace Net {
+#pragma pack(push, 1)
+struct TcpHeader {
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint32_t seq_num;
+    uint32_t ack_num;
+    // swapped for bitfield endianness
+    uint8_t reserved : 4; // should be zeroed for now
+    uint8_t data_off : 4;
+    bool cwr : 1;
+    bool ece : 1;
+    bool urg : 1;
+    bool ack : 1;
+    bool psh : 1;
+    bool rst : 1;
+    bool syn : 1;
+    bool fin : 1;
+    uint16_t window;
+    uint16_t checksum;
+    uint16_t urg_ptr;
+    // options
+};
+#pragma pack(pop)
+static_assert(sizeof(TcpHeader) == 20);
+
+class TcpSocketFile final : public NetSockFile {
+public:
+    struct TwoHash {
+        Ipv4Addr src_ip; uint16_t src_port;
+        [[nodiscard]] static uint64_t hash(TwoHash th) { // 1:1
+            return ((uint64_t)th.src_ip << 16) | th.src_port;
+        }
+        bool operator==(const TwoHash &o) const { return src_ip == o.src_ip && src_port == o.src_port; }
+    };
+    struct FourHash {
+        Ipv4Addr src_ip; uint16_t src_port; Ipv4Addr dst_ip; uint16_t dst_port;
+        [[nodiscard]] static uint64_t hash(FourHash fh) { // not 1:1
+            uint64_t a = ((uint64_t)fh.src_ip << 32) | fh.dst_ip;
+            uint64_t b = ((uint64_t)fh.src_port << 16) | fh.dst_port;
+
+            // Mix the 32-bit part into the 64-bit part using golden ratio constants
+            uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ULL);
+
+            // SplitMix64 finalizer for strong avalanche across all 64 bits
+            h ^= h >> 30;
+            h *= 0xbf58476d1ce4e5b9ULL;
+            h ^= h >> 27;
+            h *= 0x94d049bb133111ebULL;
+            h ^= h >> 31;
+
+            return h;
+        }
+        bool operator==(const FourHash &o) const {
+            return src_ip == o.src_ip && src_port == o.src_port && dst_ip == o.dst_ip && dst_port == o.dst_port;
+        }
+    };
+private:
+    enum State { ESTABLISHED, SYN_SENT, SYN_RECV, FIN_WAIT1, FIN_WAIT2, TIME_WAIT, CLOSE, CLOSE_WAIT, LAST_ACK, LISTEN, CLOSING };
+
+    State state = CLOSE;
+
+    bool child = false;
+
+    Ipv4Addr src_ip = 0;
+    uint16_t src_port = 0;
+
+    Ipv4Addr dst_ip = 0;
+    uint16_t dst_port = 0;
+
+    static bool seq_eq(uint32_t a, uint32_t b) { return a == b; }
+    static bool seq_lt(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
+    static bool seq_ge(uint32_t a, uint32_t b) { return (int32_t)(a - b) >= 0; }
+    bool seq_in_win(uint32_t seq) { return seq_ge(seq, ack_num) && seq_lt(seq_num, buf_right_edge); }
+
+    Atomic<uint32_t> seq_num = random();
+    Atomic<uint32_t> ack_num = 0;
+
+    Future<int64_t> wait_for_syn_ack;
+
+    uint32_t rcv_mss = 0; // TODO
+
+    uint32_t backlog_length = 0;
+    uint32_t waiting_length = 0;
+    SpinLock aq_lock{};
+    TcpSocketFile *aq_head = nullptr, *aq_next = nullptr, *aq_tail = nullptr;
+    Event aq_push{};
+
+    struct PendingPacket { PendingPacket *next; uint32_t seq_num, len; } *pending = nullptr;
+
+    SpinLock buffer_lock{};
+    int buf_size = 0;
+    int buf_limit = 0;
+    int buf_head = 0, buf_len = 0;
+    uint32_t buf_right_edge;
+    uint8_t *buffer = nullptr;
+
+    Route cur_route{};
+
+    [[nodiscard]] TwoHash two_hash() const { return {src_ip, src_port}; }
+    [[nodiscard]] FourHash four_hash() const { return {src_ip, src_port, dst_ip, dst_port}; }
+
+    TcpSocketFile() : NetSockFile(SOCK_STREAM, PROTO_TCP) {
+        buffer = (uint8_t*)malloc(options.rcvbuf);
+        buf_size = buf_limit = options.rcvbuf;
+        buf_len = 0;
+    }
+
+    void adjust_rcvbuf(int rcvbuf) {
+        LockGuard g{buffer_lock};
+
+        if (rcvbuf > buf_size) {
+            auto new_buf = (uint8_t*)malloc(rcvbuf);
+            if (!new_buf) return;
+
+            if (buf_len > buf_size-buf_head) { // wraps around
+                memcpy(new_buf, buffer+buf_head, buf_size-buf_head);
+                memcpy(new_buf+(buf_size-buf_head), buffer, buf_len-(buf_size-buf_head));
+                buf_head = 0;
+            } else {
+                memcpy(new_buf, buffer+buf_head, buf_len);
+                buf_head = 0;
+            }
+
+            free(buffer);
+            buffer = new_buf;
+            buf_limit = buf_size = rcvbuf;
+        } else {
+            buf_limit = rcvbuf;
+        }
+    }
+
+    uint16_t compute_rcv_wnd() {
+        LockGuard g{buffer_lock};
+        uint32_t free_space = (buf_limit > buf_len) ? (buf_limit - buf_len) : 0;
+
+        // don't open the window for tiny increments
+        uint32_t sws_thresh = std::min<uint32_t>(rcv_mss, buf_limit / 2);
+        if (free_space < sws_thresh) free_space = 0;
+
+        // never move the right edge backward
+        uint32_t old_wnd = ((int32_t)(buf_right_edge - ack_num) > 0) ? (buf_right_edge - ack_num) : 0;
+        uint32_t wnd = std::max(free_space, old_wnd);
+
+        // update right edge
+        auto wire_wnd = (uint16_t)wnd;
+        if ((int32_t)((buf_right_edge + wire_wnd) - ack_num) > 0) {
+            buf_right_edge = ack_num + wire_wnd;
+        }
+
+        return wire_wnd;
+    }
+
+    int64_t transmit(UniqueRef<Packet> packet);
+
+    void send_syn_ack(const Route &r, const TcpHeader &header, const Ipv4Info &info);
+    void abort(int64_t errno, bool unbind);
+
+    enum Flags : uint8_t { CWR = 1, ECE = 2, URG = 4, ACK = 8, PSH = 16, RST = 32, SYN = 64, FIN = 128 };
+    UniqueRef<Packet> prepare_packet(uint8_t flags, const IoBuffer &data = IoBuffer{0});
+
+    void handle_packet(UniqueRef<Packet> packet, TcpHeader header, const Ipv4Info &info);
+public:
+    static void tcp_handler(UniqueRef<Packet> packet, const Ipv4Info &info);
+
+    static int64_t create(int type, int protocol, StrongRef<OpenFile> &out) {
+        if (type != SOCK_STREAM) return Syscall::EPROTONOSUPPORT;
+        if (protocol != 0 && protocol != PROTO_TCP) return Syscall::EPROTONOSUPPORT; // 0 defaults to normal TCP
+
+        out = StrongRef<OpenFile>{new TcpSocketFile{}};
+        return 0;
+    }
+
+    sync<int64_t> sendto(const IoBuffer &data, uint64_t len, int flags, const SockAddr *dest) override;
+    sync<int64_t> recvfrom(IoBuffer &data, uint64_t len, int flags, SockAddr *src) override;
+
+    uint32_t poll_mask() override;
+
+    int64_t bind(const SockAddr &addr) override;
+
+    int64_t listen(int backlog) override;
+
+    sync<int64_t> accept(StrongRef<OpenFile> &out, SockAddr *peer, bool nonblock) override;
+
+    sync<int64_t> connect(const SockAddr &addr, bool nonblock) override;
+
+    int64_t shutdown(int how) override;
+
+    int64_t getsockname(SockAddr &out) override;
+
+    int64_t getpeername(SockAddr &out) override;
+
+protected:
+    struct TcpOptions {
+        int nodelay;
+        int maxseg;
+        int cork;
+        int keepidle;
+        int keepintvl;
+        int keepcnt;
+        int syncnt;
+        int linger2;
+        int defer_accept;
+        int window_clamp;
+        int user_timeout;
+        int notsent_lowat;
+        int inq;
+        int tx_delay;
+        int rto_max_ms;
+    } tcp_options{};
+    SpinLock tcp_options_lock;
+public:
+    int64_t setsockopt(int level, int name, const uint8_t *value, uint32_t len) override {
+        if (level == SOL_SOCKET && name == SO_RCVBUF) {
+            int rcvbuf;
+            {
+                LockGuard g{options_lock};
+                rcvbuf = options.rcvbuf;
+                if (auto errno = set_int(options.rcvbuf, value, len)) return errno;
+                if (rcvbuf <= 0) {
+                    options.rcvbuf = rcvbuf;
+                    return Syscall::EINVAL;
+                }
+                rcvbuf = options.rcvbuf;
+            }
+            adjust_rcvbuf(rcvbuf);
+            return 0;
+        }
+
+        if (level != IPPROTO_TCP) return NetSockFile::setsockopt(level, name, value, len);
+        {
+            LockGuard g{tcp_options_lock};
+            switch (name) {
+                case TCP_NODELAY: return set_int(tcp_options.nodelay, value, len);
+                case TCP_MAXSEG: return set_int(tcp_options.maxseg, value, len);
+                case TCP_CORK: return set_int(tcp_options.cork, value, len);
+                case TCP_KEEPIDLE: return set_int(tcp_options.keepidle, value, len);
+                case TCP_KEEPINTVL: return set_int(tcp_options.keepintvl, value, len);
+                case TCP_KEEPCNT: return set_int(tcp_options.keepcnt, value, len);
+                case TCP_SYNCNT: return set_int(tcp_options.syncnt, value, len);
+                case TCP_LINGER2: return set_int(tcp_options.linger2, value, len);
+                case TCP_DEFER_ACCEPT: return set_int(tcp_options.defer_accept, value, len);
+                case TCP_WINDOW_CLAMP: return set_int(tcp_options.window_clamp, value, len);
+                case TCP_USER_TIMEOUT: return set_int(tcp_options.user_timeout, value, len);
+                case TCP_NOTSENT_LOWAT: return set_int(tcp_options.notsent_lowat, value, len);
+                case TCP_INQ: return set_int(tcp_options.inq, value, len);
+                case TCP_TX_DELAY: return set_int(tcp_options.tx_delay, value, len);
+                case TCP_RTO_MAX_MS: return set_int(tcp_options.rto_max_ms, value, len);
+            }
+        }
+        return NetSockFile::setsockopt(level, name, value, len);
+    }
+
+    int64_t getsockopt(int level, int name, uint8_t *value, uint32_t &len) override {
+        if (level != IPPROTO_TCP) return NetSockFile::getsockopt(level, name, value, len);
+        {
+            LockGuard g{tcp_options_lock};
+            switch (name) {
+                case TCP_NODELAY: return get_int(tcp_options.nodelay, value, len);
+                case TCP_MAXSEG: return get_int(tcp_options.maxseg, value, len);
+                case TCP_CORK: return get_int(tcp_options.cork, value, len);
+                case TCP_KEEPIDLE: return get_int(tcp_options.keepidle, value, len);
+                case TCP_KEEPINTVL: return get_int(tcp_options.keepintvl, value, len);
+                case TCP_KEEPCNT: return get_int(tcp_options.keepcnt, value, len);
+                case TCP_SYNCNT: return get_int(tcp_options.syncnt, value, len);
+                case TCP_LINGER2: return get_int(tcp_options.linger2, value, len);
+                case TCP_DEFER_ACCEPT: return get_int(tcp_options.defer_accept, value, len);
+                case TCP_WINDOW_CLAMP: return get_int(tcp_options.window_clamp, value, len);
+                case TCP_USER_TIMEOUT: return get_int(tcp_options.user_timeout, value, len);
+                case TCP_NOTSENT_LOWAT: return get_int(tcp_options.notsent_lowat, value, len);
+                case TCP_INQ: return get_int(tcp_options.inq, value, len);
+                case TCP_TX_DELAY: return get_int(tcp_options.tx_delay, value, len);
+                case TCP_RTO_MAX_MS: return get_int(tcp_options.rto_max_ms, value, len);
+            }
+        }
+        return NetSockFile::getsockopt(level, name, value, len);
+    }
+};
+
+[[maybe_unused]] const RegisterSocketType tcp_socket{AF_INET, SOCK_STREAM, TcpSocketFile::create, nullptr};
+[[maybe_unused]] const RegisterProtocol tcp_protocol{PROTO_TCP, TcpSocketFile::tcp_handler};
+}

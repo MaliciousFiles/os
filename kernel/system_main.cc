@@ -22,6 +22,7 @@
 #include "structures/tlb.h"
 #include "memory/vmm.h"
 #include "machine/x86_64.h"
+#include "machine/random.cc"
 #include <cstdint>
 
 using namespace limine;
@@ -103,6 +104,7 @@ extern "C" [[noreturn]] void system_main(void) {
   CR4().dump();
 
   start_tsc = rdtsc();
+  random_seed(start_tsc);
 
   Sys::hhdm_offset = limine_hhdm.response->offset;
 

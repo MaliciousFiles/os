@@ -36,31 +36,6 @@ int64_t find_type(int domain, int type, const SocketType *&out) {
   return known_domain ? Syscall::EPROTONOSUPPORT : Syscall::EAFNOSUPPORT;
 }
 
-// copies an int option out (Linux writes at most len bytes of it)
-int64_t get_int(int v, uint8_t *value, uint32_t &len) {
-  len = len < sizeof(int) ? len : uint32_t(sizeof(int));
-  memcpy(value, &v, len);
-  return 0;
-}
-
-int64_t set_int(int &v, const uint8_t *value, uint32_t len) {
-  if (len < sizeof(int)) return Syscall::EINVAL;
-  memcpy(&v, value, sizeof(int));
-  return 0;
-}
-
-template <typename T> int64_t get_struct(const T &v, uint8_t *value, uint32_t &len) {
-  len = len < sizeof(T) ? len : uint32_t(sizeof(T));
-  memcpy(value, &v, len);
-  return 0;
-}
-
-template <typename T> int64_t set_struct(T &v, const uint8_t *value, uint32_t len) {
-  if (len < sizeof(T)) return Syscall::EINVAL;
-  memcpy(&v, value, sizeof(T));
-  return 0;
-}
-
 } // namespace
 
 int64_t to_inet(const SockAddr &sa, Ipv4Addr &addr, uint16_t &port) {
@@ -100,40 +75,40 @@ int64_t SocketFile::setsockopt(int level, int name, const uint8_t *value, uint32
   if (level != SOL_SOCKET) return Syscall::ENOPROTOOPT;
   LockGuard g{options_lock};
   switch (name) {
-  case SO_REUSEADDR: return set_int(options.reuse_addr, value, len);
-  case SO_REUSEPORT: return set_int(options.reuse_port, value, len);
-  case SO_KEEPALIVE: return set_int(options.keepalive, value, len);
-  case SO_BROADCAST: return set_int(options.broadcast, value, len);
-  case SO_SNDBUF: return set_int(options.sndbuf, value, len);
-  case SO_RCVBUF: return set_int(options.rcvbuf, value, len);
-  case SO_LINGER: return set_struct(options.linger, value, len);
-  case SO_RCVTIMEO: return set_struct(options.rcvtimeo, value, len);
-  case SO_SNDTIMEO: return set_struct(options.sndtimeo, value, len);
-  default: return Syscall::ENOPROTOOPT;
+    case SO_REUSEADDR: return set_int(options.reuse_addr, value, len);
+    case SO_REUSEPORT: return set_int(options.reuse_port, value, len);
+    case SO_KEEPALIVE: return set_int(options.keepalive, value, len);
+    case SO_BROADCAST: return set_int(options.broadcast, value, len);
+    case SO_SNDBUF: return set_int(options.sndbuf, value, len);
+    case SO_RCVBUF: return set_int(options.rcvbuf, value, len);
+    case SO_LINGER: return set_struct(options.linger, value, len);
+    case SO_RCVTIMEO: return set_struct(options.rcvtimeo, value, len);
+    case SO_SNDTIMEO: return set_struct(options.sndtimeo, value, len);
+    default: return Syscall::ENOPROTOOPT;
   }
 }
 
 int64_t SocketFile::getsockopt(int level, int name, uint8_t *value, uint32_t &len) {
   if (level != SOL_SOCKET) return Syscall::ENOPROTOOPT;
   switch (name) {
-  case SO_TYPE: return get_int(type, value, len);
-  case SO_DOMAIN: return get_int(domain, value, len);
-  case SO_PROTOCOL: return get_int(protocol, value, len);
-  case SO_ERROR: return get_int(int(-take_error()), value, len);
-  default: break;
+    case SO_TYPE: return get_int(type, value, len);
+    case SO_DOMAIN: return get_int(domain, value, len);
+    case SO_PROTOCOL: return get_int(protocol, value, len);
+    case SO_ERROR: return get_int(int(-take_error()), value, len);
+    default: break;
   }
   LockGuard g{options_lock};
   switch (name) {
-  case SO_REUSEADDR: return get_int(options.reuse_addr, value, len);
-  case SO_REUSEPORT: return get_int(options.reuse_port, value, len);
-  case SO_KEEPALIVE: return get_int(options.keepalive, value, len);
-  case SO_BROADCAST: return get_int(options.broadcast, value, len);
-  case SO_SNDBUF: return get_int(options.sndbuf, value, len);
-  case SO_RCVBUF: return get_int(options.rcvbuf, value, len);
-  case SO_LINGER: return get_struct(options.linger, value, len);
-  case SO_RCVTIMEO: return get_struct(options.rcvtimeo, value, len);
-  case SO_SNDTIMEO: return get_struct(options.sndtimeo, value, len);
-  default: return Syscall::ENOPROTOOPT;
+    case SO_REUSEADDR: return get_int(options.reuse_addr, value, len);
+    case SO_REUSEPORT: return get_int(options.reuse_port, value, len);
+    case SO_KEEPALIVE: return get_int(options.keepalive, value, len);
+    case SO_BROADCAST: return get_int(options.broadcast, value, len);
+    case SO_SNDBUF: return get_int(options.sndbuf, value, len);
+    case SO_RCVBUF: return get_int(options.rcvbuf, value, len);
+    case SO_LINGER: return get_struct(options.linger, value, len);
+    case SO_RCVTIMEO: return get_struct(options.rcvtimeo, value, len);
+    case SO_SNDTIMEO: return get_struct(options.sndtimeo, value, len);
+    default: return Syscall::ENOPROTOOPT;
   }
 }
 

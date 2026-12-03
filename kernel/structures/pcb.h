@@ -49,6 +49,7 @@ protected:
     OpenFile(FileType type, bool rd, bool wr) : rd(rd), wr(wr), type(type) {}
 
 public:
+    WeakRef<OpenFile> self;
     const bool rd;
     const bool wr;
 
@@ -396,6 +397,7 @@ struct FileDescriptorTable {
         if (next_fd == MAX_FDS) return Syscall::EMFILE;
         if (next_fd == capacity) resize();
         uint64_t fd = next_fd;
+        file->self = WeakRef{file};
         table[fd] = { .file = file, .close_on_exec = cloexec };
         free_fds[fd/64] &= ~(1ull << (fd % 64));
         find_next();

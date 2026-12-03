@@ -25,29 +25,30 @@ bool is_ours(Ipv4Addr dst, const NetIf &netif) {
 void register_protocol(uint8_t protocol, ProtocolHandler handler) { handlers[protocol] = handler; }
 
 Route route(Ipv4Addr dst) {
+  uint64_t gen = netif_gen();
+
   NetIf *first_up = nullptr; // the first interface that isn't loopback
   NetIf *gateway = nullptr;  // the first one with a default route
   for (NetIf *n = netifs(); n; n = n->next_registered) {
     // to ourselves: loopback, whichever interface has the address
-    if (!n->is_loopback() && dst == n->addr) return {&loopback(), dst, dst};
+    if (!n->is_loopback() && dst == n->addr) return {&loopback(), dst, dst, gen};
     if (n->is_loopback()) continue;
     if (first_up == nullptr) first_up = n;
     if (gateway == nullptr && n->gateway) gateway = n;
-    if (n->on_link(dst)) return {n, dst, n->addr};
+    if (n->on_link(dst)) return {n, dst, n->addr, gen};
   }
   // 0.0.0.0 means this host, like Linux
-  if (is_loopback(dst) || dst == IPV4_ANY) return {&loopback(), dst, IPV4_LOOPBACK};
+  if (is_loopback(dst) || dst == IPV4_ANY) return {&loopback(), dst, IPV4_LOOPBACK, gen};
   // multicast and broadcast go out on the first real interface, to themselves
   if (is_multicast(dst) || dst == IPV4_BROADCAST) {
-    if (first_up) return {first_up, dst, first_up->addr};
-    return {nullptr, 0, 0};
+    if (first_up) return {first_up, dst, first_up->addr, gen};
+    return {nullptr, 0, 0, 0};
   }
-  if (gateway) return {gateway, gateway->gateway, gateway->addr};
-  return {nullptr, 0, 0};
+  if (gateway) return {gateway, gateway->gateway, gateway->addr, gen};
+  return {nullptr, 0, 0, 0};
 }
 
-int64_t ip_output(UniqueRef<Packet> packet, Ipv4Addr src, Ipv4Addr dst, uint8_t protocol, uint8_t ttl) {
-  Route r = route(dst);
+int64_t ip_output(UniqueRef<Packet> packet, const Route &r, Ipv4Addr src, Ipv4Addr dst, uint8_t protocol, uint8_t ttl) {
   if (r.netif == nullptr) return Syscall::ENETUNREACH;
   if (packet->length() + sizeof(Ipv4Header) > r.netif->mtu) return Syscall::EMSGSIZE;
 
