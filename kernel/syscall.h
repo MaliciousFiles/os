@@ -74,6 +74,7 @@ constexpr uint64_t MPROTECT = 10;
 constexpr uint64_t GRAPHICS_FILL = 1000; // test: fill the active framebuffer
 constexpr uint64_t GRAPHICS_GET_INFO = 1001; // graphics_info *out
 constexpr uint64_t GRAPHICS_PRESENT = 1002;  // pixels, stride, pixel format
+constexpr uint64_t GRAPHICS_PRESENT_RECT = 1003; // pixels, stride, format, xy, w, h
 
 // open/openat's flags (Linux's values). Ignores permissions and write to
 // files.

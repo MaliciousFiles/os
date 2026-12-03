@@ -52,4 +52,5 @@
 #define SYS_graphics_fill 1000
 #define SYS_graphics_get_info 1001
 #define SYS_graphics_present 1002
+#define SYS_graphics_present_rect 1003
 #define SYS_mprotect 10

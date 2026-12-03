@@ -257,6 +257,17 @@ int graphics_surface_present(struct graphics_surface *surface) {
   return graphics_present(surface->pixels, surface->stride, surface->format);
 }
 
+int graphics_surface_present_rect(struct graphics_surface *surface,
+                                  uint32_t x, uint32_t y, uint32_t width,
+                                  uint32_t height) {
+  if (!valid_surface(surface)) {
+    errno = EINVAL;
+    return -1;
+  }
+  return graphics_present_rect(surface->pixels, surface->stride,
+                               surface->format, x, y, width, height);
+}
+
 int graphics_surface_swap_buffers(struct graphics_surface *surface) {
   // reasonable for now will change later?
   return graphics_surface_present(surface);

@@ -32,8 +32,17 @@ int main(void) {
   const int32_t top = (height - image_height) / 2;
   const struct timespec delay = {0, 16666667}; // about 60 frames per second.
 
+  graphics_surface_clear(&surface, 0x000000);
+  if (graphics_surface_present(&surface) < 0) {
+    graphics_surface_destroy(&surface);
+    return fail("demo2: graphics present failed\n",
+                sizeof("demo2: graphics present failed\n") - 1);
+  }
+
   for (uint32_t frame = 0; frame < FRAME_COUNT; ++frame) {
-    graphics_surface_clear(&surface, 0x000000);
+    graphics_surface_fill_rect(&surface, left, top,
+                               (uint32_t)image_width,
+                               (uint32_t)image_height, 0x000000);
     for (int32_t source_y = 0; source_y < HEIGHT; ++source_y) {
       for (int32_t x = 0; x < WIDTH; ++x) {
         const uint32_t bit = (uint32_t)source_y * WIDTH + (uint32_t)x;
@@ -48,7 +57,10 @@ int main(void) {
         }
       }
     }
-    if (graphics_surface_present(&surface) < 0) {
+    if (graphics_surface_present_rect(&surface, (uint32_t)left,
+                                      (uint32_t)top,
+                                      (uint32_t)image_width,
+                                      (uint32_t)image_height) < 0) {
       graphics_surface_destroy(&surface);
       return fail("demo2: graphics present failed\n",
                   sizeof("demo2: graphics present failed\n") - 1);

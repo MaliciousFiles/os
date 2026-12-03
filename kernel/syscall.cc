@@ -91,32 +91,49 @@ bool write_user(void *dst, const void *src, uint64_t len) {
   return user_range(uintptr_t(dst), len) && !VMM::copy_user_(dst, src, len);
 }
 
-int64_t present_graphics(uintptr_t source, uint64_t stride, uint32_t format) {
+int64_t present_graphics_region(uintptr_t source, uint64_t stride,
+                                uint32_t format, uint64_t x, uint64_t y,
+                                uint64_t width, uint64_t height) {
   if (!Graphics::ready) return Syscall::ENODEV;
-  if (!Graphics::supported_format(format) || source == 0 ||
-      Graphics::fb.width > UINT64_MAX / 4) return Syscall::EINVAL;
+  if (Graphics::fb.width > UINT64_MAX / 4) return Syscall::EINVAL;
 
-  const uint64_t row_bytes = Graphics::fb.width * 4;
-  if (stride < row_bytes ||
-      Graphics::fb.height - 1 > (UINT64_MAX - row_bytes) / stride)
+  if (x > Graphics::fb.width || y > Graphics::fb.height ||
+      width > Graphics::fb.width - x || height > Graphics::fb.height - y)
     return Syscall::EINVAL;
-  const uint64_t source_bytes = (Graphics::fb.height - 1) * stride + row_bytes;
+  if (width == 0 || height == 0) return 0;
+  if (!Graphics::supported_format(format) || source == 0) return Syscall::EINVAL;
+
+  const uint64_t x_bytes = x * 4;
+  const uint64_t row_bytes = width * 4;
+  const uint64_t source_row_end = x_bytes + row_bytes;
+  if (stride < source_row_end || y > (UINT64_MAX - x_bytes) / stride)
+    return Syscall::EINVAL;
+  const uint64_t source_offset = y * stride + x_bytes;
+  if (source_offset > UINT64_MAX - row_bytes ||
+      height - 1 > (UINT64_MAX - source_offset - row_bytes) / stride)
+    return Syscall::EINVAL;
+  const uint64_t source_bytes = source_offset + (height - 1) * stride + row_bytes;
   if (!user_range(source, source_bytes)) return Syscall::EFAULT;
 
   // Keep userspace faults outside the framebuffer writer lock.
-  constexpr uint64_t CHUNK_BYTES = 1024;
+  constexpr uint64_t CHUNK_BYTES = 8192;
   uint8_t bounce[CHUNK_BYTES];
-  for (uint64_t y = 0; y < Graphics::fb.height; ++y) {
+  for (uint64_t row = 0; row < height; ++row) {
     for (uint64_t x_bytes = 0; x_bytes < row_bytes;) {
       const uint64_t bytes = std::min<uint64_t>(CHUNK_BYTES, row_bytes - x_bytes);
-      const uintptr_t address = source + y * stride + x_bytes;
+      const uintptr_t address = source + source_offset + row * stride + x_bytes;
       if (!read_user(bounce, reinterpret_cast<void *>(address), bytes))
         return Syscall::EFAULT;
-      Graphics::write_pixels(y, x_bytes / 4, bounce, bytes / 4, format);
+      Graphics::write_pixels(y + row, x + x_bytes / 4, bounce, bytes / 4, format);
       x_bytes += bytes;
     }
   }
   return 0;
+}
+
+int64_t present_graphics(uintptr_t source, uint64_t stride, uint32_t format) {
+  return present_graphics_region(source, stride, format, 0, 0,
+                                 Graphics::fb.width, Graphics::fb.height);
 }
 
 constexpr uint64_t PATH_MAX = 4096;
@@ -367,6 +384,12 @@ sync<uint64_t> dispatch(TCB *t) {
   }
   case Syscall::GRAPHICS_PRESENT:
     co_return present_graphics(c.rdi, c.rsi, uint32_t(c.rdx));
+  case Syscall::GRAPHICS_PRESENT_RECT: {
+    const uint64_t origin = c.r10;
+    co_return present_graphics_region(c.rdi, c.rsi, uint32_t(c.rdx),
+                                      uint32_t(origin), uint32_t(origin >> 32),
+                                      c.r8, c.r9);
+  }
   case Syscall::READ: {
     // read(fd, buf, len): stdin only, one character from the console (COM2),
     // raw: no echo, no line editing.
