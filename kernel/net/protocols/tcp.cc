@@ -1775,11 +1775,14 @@ int64_t TcpSocketFile::get_tcp_info(uint8_t *value, uint32_t &len) {
 }
 
 int64_t TcpSocketFile::getsockname(SockAddr &out) {
+    LockGuard g{tcb_lock};
     out = from_inet(src_ip, src_port);
     return 0;
 }
 
 int64_t TcpSocketFile::getpeername(SockAddr &out) {
+    LockGuard g{tcb_lock};
+    if (!was_connected || state == CLOSE || !dst_port) return Syscall::ENOTCONN;
     out = from_inet(dst_ip, dst_port);
     return 0;
 }

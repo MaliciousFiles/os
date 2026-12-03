@@ -92,8 +92,12 @@ static bool same(const sockaddr_in &a, const sockaddr_in &b) {
 enum { IN = 1, PRI = 2, OUT = 4, ERR = 8, RDHUP = 0x2000 };
 static bool ready(int fd, short events, int timeout = 2000) {
   struct { int fd; short events, revents; } p{fd, events, 0};
-  return syscall(7, reinterpret_cast<long>(&p), 1, timeout, 0, 0, 0) == 1 &&
-         (p.revents & events) != 0;
+  long result = syscall(7, reinterpret_cast<long>(&p), 1, timeout, 0, 0, 0);
+  if (result == -1) {
+    check(false, errno == ENOSYS ? "poll unsupported (ENOSYS)" : "poll syscall failed");
+    _exit(1);
+  }
+  return result == 1 && (p.revents & events) != 0;
 }
 
 static int listener(sockaddr_in &a, int flags = 0) {
