@@ -200,6 +200,16 @@ get_flags:
 	pop %rax
 	ret
 
+.global divideErrorHandler_
+divideErrorHandler_:
+        pushq $0
+        btsq $62, (%rsp)
+        jmp pageFaultHandler_
+.global invalidOpcodeHandler_
+invalidOpcodeHandler_:
+        pushq $0
+        btsq $61, (%rsp)
+        jmp pageFaultHandler_
 .global pageFaultHandler_
         .global generalProtectionHandler_
 generalProtectionHandler_:
@@ -249,6 +259,7 @@ pageFaultHandler_:
         fninit
         ldmxcsr kernel_mxcsr(%rip)
 
+        cld
         mov %cr2, %rdi
         mov %rbx, %rsi    // the trap frame
         mov %rsp, %rdx    // the saved x87/SSE state

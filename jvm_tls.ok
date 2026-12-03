@@ -1,0 +1,5 @@
+get_fs main ok
+set_fs ok
+noncanonical rejected
+unknown code EINVAL
+get_fs thread ok

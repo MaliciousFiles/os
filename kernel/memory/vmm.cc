@@ -1539,6 +1539,18 @@ static sync<void> pageFault(uintptr_t cr2, impl::PageFaultTrapFrame *trap_frame,
     signal = 11; code = 2;
     co_return;
   }
+  {
+    auto *process = impl::CCB::current()->current_thread->process.operator->();
+    LockGuard g{process->limit_lock};
+    if ((area->flags & VMM::MAP_KERNEL_STACK) && cr2 >= process->main_stack_base && cr2 < process->main_stack_top &&
+        !VMM::physical_address(cr2)) {
+      uint64_t allowed = (process->stack_soft + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1);
+      if (cr2 < process->main_stack_top - allowed) {
+        signal = 11; code = 1;
+        co_return;
+      }
+    }
+  }
   bool is_private = area->flags & VMM::MAP_PRIVATE;
   bool priv = is_private && is_write_fault; // are we making a new private mapping and already triggering CoW
   uint64_t offset = area->offset + (vpn.vpn() - area->base) * FRAME_SIZE;
@@ -1738,6 +1750,8 @@ pageFaultHandler(uintptr_t cr2, impl::PageFaultTrapFrame *trap_frame, const void
   TCB *t = CCB::current()->current_thread;
   uint64_t cr3 = get_cr3();
   bool gp = trap_frame->error_code >> 63;
+  bool divide = trap_frame->error_code & (uint64_t{1} << 62);
+  bool invalid = trap_frame->error_code & (uint64_t{1} << 61);
   bool user = (trap_frame->cs & 3) == 3;
   bool copying = !user && (trap_frame->rip == uintptr_t(copy_user_access_) ||
                            trap_frame->rip == uintptr_t(store_user32_access_));
@@ -1745,7 +1759,7 @@ pageFaultHandler(uintptr_t cr2, impl::PageFaultTrapFrame *trap_frame, const void
     trap_frame->rip = uintptr_t(copy_user_fault_);
     return;
   }
-  auto fault_signal = [&](int signal, uintptr_t address, int code) {
+  auto fault_signal = [&](int signal, uintptr_t address, int code, uint64_t trapno) {
     auto &c = t->context;
     c.rax=trap_frame->rax; c.rbx=trap_frame->rbx; c.rcx=trap_frame->rcx;
     c.rdx=trap_frame->rdx; c.rdi=trap_frame->rdi; c.rsi=trap_frame->rsi; c.rbp=trap_frame->rbp;
@@ -1755,14 +1769,20 @@ pageFaultHandler(uintptr_t cr2, impl::PageFaultTrapFrame *trap_frame, const void
     c.rip=trap_frame->rip; c.rsp=trap_frame->rsp; c.rflags=trap_frame->rflags;
     c.fs_base=rdfsbase(); c.gs_base=Msr::KernelGSBase().read();
     memcpy(c.fpu, fpu, sizeof(c.fpu));
-    if (!t->deliver_signal(signal, address, code)) {
+    // bits 61-63 of the error code only tell #UD, #DE and #GP from #PF (machine.S)
+    impl::FaultInfo fault{signal, code, address, trapno, trap_frame->error_code & ~(7ull << 61)};
+    if (!t->deliver_signal(fault)) {
       CCB::current()->current_thread = nullptr;
       drop_to_kernel_cr3();
       bounce_to_yield_();
     }
     t->resume();
   };
-  if (gp && user && t) fault_signal(11, 0, 128);
+  if (divide || invalid) {
+    if (user && t) fault_signal(divide ? 8 : 4, trap_frame->rip, divide ? 1 : 2, divide ? 0 : 6);
+    KPANIC("CPU exception in kernel at ?", trap_frame->rip);
+  }
+  if (gp && user && t) fault_signal(11, 0, 128, 13);
   if (gp) KPANIC("?", "general protection fault in kernel");
   Atomic<bool> done{false};
   int signal = 0, code = 0;
@@ -1779,13 +1799,17 @@ pageFaultHandler(uintptr_t cr2, impl::PageFaultTrapFrame *trap_frame, const void
   apply_saved_context(coroutine{{}, cr3, t});
   if (signal) {
     if (copying) trap_frame->rip = uintptr_t(copy_user_fault_);
-    else if (user) fault_signal(signal, cr2, code);
+    else if (user) fault_signal(signal, cr2, code, 14);
     else KPANIC("Kernel access fault at ? (address ?)\n", trap_frame->rip, cr2);
   }
 }
 
 extern "C" void generalProtectionHandler_();
+extern "C" void divideErrorHandler_();
+extern "C" void invalidOpcodeHandler_();
 void VMM::init_system() {
+  IDT::interrupt(0, uintptr_t(divideErrorHandler_));
+  IDT::interrupt(6, uintptr_t(invalidOpcodeHandler_));
   IDT::interrupt(14, uintptr_t(pageFaultHandler_));
   IDT::interrupt(13, uintptr_t(generalProtectionHandler_));
 }

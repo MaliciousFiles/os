@@ -392,4 +392,10 @@ void PhysMem::split_allocation(PPN ppn, unsigned order) {
   }
 }
 
+void PhysMem::statistics(uint64_t &total, uint64_t &available) {
+  uint64_t frames = total_frames(), used = std::min(allocated(), frames);
+  total = frames * FRAME_SIZE;
+  available = (frames - used) * FRAME_SIZE;
+}
+
 PhysMem physMem{};

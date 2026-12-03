@@ -17,6 +17,7 @@
 #include <stdarg.h>
 #include <sys/futex.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <poll.h>
@@ -163,6 +164,25 @@ int sched_yield(void) { return (int)syscall(SYS_sched_yield, 0, 0, 0, 0, 0, 0); 
 
 int mprotect(void *addr, size_t length, int prot) {
   return (int)syscall(SYS_mprotect, (long)addr, (long)length, prot, 0, 0, 0);
+}
+
+int clock_gettime(clockid_t clock, struct timespec *ts) {
+  return (int)syscall(SYS_clock_gettime, clock, (long)ts, 0, 0, 0, 0);
+}
+
+int clock_getres(clockid_t clock, struct timespec *resolution) {
+  return (int)syscall(SYS_clock_getres, clock, (long)resolution, 0, 0, 0, 0);
+}
+
+int clock_nanosleep(clockid_t clock, int flags, const struct timespec *request,
+                    struct timespec *remaining) {
+  // Unlike nanosleep, return the error directly and leave errno alone.
+  return (int)-__syscall(SYS_clock_nanosleep, clock, flags, (long)request,
+                        (long)remaining, 0, 0);
+}
+
+int gettimeofday(struct timeval *tv, void *timezone) {
+  return (int)syscall(SYS_gettimeofday, (long)tv, (long)timezone, 0, 0, 0, 0);
 }
 
 void _exit(int status) {

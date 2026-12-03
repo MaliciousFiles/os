@@ -1,3 +1,4 @@
+#include <time.h>
 /* Copyright (C) 2026 Ahmed Gheith and contributors.
  *
  * Use restricted to classroom projects.
@@ -28,6 +29,17 @@
 #define PTHREAD_STACK_SIZE (64 * 1024)
 
 typedef struct pthread *pthread_t;
+typedef struct { unsigned state; } pthread_mutex_t;
+typedef struct { unsigned seq; } pthread_cond_t;
+#define PTHREAD_MUTEX_INITIALIZER { 0 }
+#define PTHREAD_COND_INITIALIZER { 0 }
+int pthread_mutex_lock(pthread_mutex_t *m);
+int pthread_mutex_unlock(pthread_mutex_t *m);
+int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m);
+int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abstime);
+int pthread_cond_signal(pthread_cond_t *c);
+int pthread_cond_broadcast(pthread_cond_t *c);
+
 
 // Starts a thread running start(arg), puts it in *thread. Returns 0, or
 // EAGAIN if there's no memory for it.

@@ -27,11 +27,13 @@
 #define SYS_madvise 28
 #define SYS_munmap 11
 #define SYS_rt_sigaction 13
+#define SYS_rt_sigprocmask 14
 #define SYS_rt_sigreturn 15
 #define SYS_sched_yield 24
 #define SYS_nanosleep 35
 #define SYS_alarm 37
 #define SYS_getpid 39
+#define SYS_clone 56
 #define SYS_fork 57
 #define SYS_execve 59
 #define SYS_exit 60        // ends the calling thread
@@ -39,11 +41,19 @@
 #define SYS_kill 62
 #define SYS_getcwd 79
 #define SYS_chdir 80
+#define SYS_gettimeofday 96
 #define SYS_exit_group 231 // ends the process, every thread
 #define SYS_getppid 110
+#define SYS_rt_sigpending 127
+#define SYS_sigaltstack 131
+#define SYS_arch_prctl 158
 #define SYS_reboot 169
 #define SYS_gettid 186
+#define SYS_tkill 200
 #define SYS_futex 202
+#define SYS_set_tid_address 218
+#define SYS_clock_gettime 228
+#define SYS_tgkill 234
 #define SYS_openat 257
 #define SYS_dup3 292
 #define SYS_pipe2 293
@@ -54,3 +64,15 @@
 #define SYS_graphics_present 1002
 #define SYS_graphics_present_rect 1003
 #define SYS_mprotect 10
+
+#define SYS_uname 63
+#define SYS_sysinfo 99
+#define SYS_getuid 102
+#define SYS_getgid 104
+#define SYS_geteuid 107
+#define SYS_getegid 108
+#define SYS_prctl 157
+#define SYS_sched_getaffinity 204
+#define SYS_clock_getres 229
+#define SYS_clock_nanosleep 230
+#define SYS_prlimit64 302

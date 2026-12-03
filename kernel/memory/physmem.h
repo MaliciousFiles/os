@@ -110,6 +110,7 @@ public:
   uint64_t total_frames() const { return frame_count; }
   uint64_t ppn_index(uint64_t ppn);
   uint64_t allocated(); // Number of base frames handed out and not freed.
+  void statistics(uint64_t &total, uint64_t &available);
 
 private:
   struct Range {

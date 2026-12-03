@@ -1,0 +1,5 @@
+set_tid_address returns tid
+exit signal rejected
+clone returned tid
+child ran
+tid cleared and woken

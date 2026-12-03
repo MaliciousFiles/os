@@ -102,6 +102,7 @@ constexpr int MAP_HUGE_HINT = 0x10000000;
 constexpr uint64_t HUGE_PAGE_FRAMES = uint64_t{1} << PhysMem::MAX_ORDER;
 constexpr uint64_t HUGE_PAGE_SIZE = HUGE_PAGE_FRAMES * FRAME_SIZE;
 constexpr int MADV_DONTNEED = 4;
+constexpr int MAP_KERNEL_STACK = 0x40000000;
 
 const static VA VA_START = VA{VPN{1}};
 constexpr uint64_t VA_END = uint64_t(1) << 47; // not a canonical VA

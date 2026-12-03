@@ -1,0 +1,3 @@
+gettimeofday ok
+clock interfaces ok
+clock sleeps ok

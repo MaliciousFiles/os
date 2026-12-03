@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <sys/futex.h>
+#include <time.h>
 
 #include "pthread_impl.h"
 
@@ -81,12 +83,67 @@ int pthread_join(pthread_t thread, void **value) {
     return EINVAL;
   }
   // acquire: its writes (value) are visible once the kernel cleared tid
-  while (__atomic_load_n(&thread->tid, __ATOMIC_ACQUIRE) != 0) {
-    sched_yield();
+  int tid;
+  while ((tid = __atomic_load_n(&thread->tid, __ATOMIC_ACQUIRE)) != 0) {
+    futex((uint32_t *)&thread->tid, FUTEX_WAIT, tid, NULL, NULL, 0);
   }
   if (value != NULL) {
     *value = thread->value;
   }
   munmap(thread->stack, PTHREAD_STACK_SIZE);
+  return 0;
+}
+
+int pthread_mutex_lock(pthread_mutex_t *m) {
+  unsigned c = 0;
+  if (__atomic_compare_exchange_n(&m->state, &c, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+  if (c != 2) c = __atomic_exchange_n(&m->state, 2, __ATOMIC_ACQUIRE);
+  while (c != 0) {
+    futex(&m->state, FUTEX_WAIT_PRIVATE, 2, NULL, NULL, 0);
+    c = __atomic_exchange_n(&m->state, 2, __ATOMIC_ACQUIRE);
+  }
+  return 0;
+}
+
+int pthread_mutex_unlock(pthread_mutex_t *m) {
+  if (__atomic_exchange_n(&m->state, 0, __ATOMIC_RELEASE) == 2) {
+    futex(&m->state, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+  }
+  return 0;
+}
+
+static int cond_wait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs) {
+  const int saved = errno;
+  unsigned seq = __atomic_load_n(&c->seq, __ATOMIC_ACQUIRE);
+  pthread_mutex_unlock(m);
+  int err = 0;
+  if (!abs) {
+    futex(&c->seq, FUTEX_WAIT_PRIVATE, seq, NULL, NULL, 0);
+  } else if (futex(&c->seq, FUTEX_WAIT_BITSET_PRIVATE | FUTEX_CLOCK_REALTIME, seq, abs, NULL, FUTEX_BITSET_MATCH_ANY) < 0 &&
+             errno == ETIMEDOUT) {
+    err = ETIMEDOUT;
+  }
+  pthread_mutex_lock(m);
+  errno = saved;
+  return err;
+} 
+
+int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
+  return cond_wait(c, m, NULL);
+}
+
+int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *a) {
+  return cond_wait(c, m, a);
+}
+
+int pthread_cond_signal(pthread_cond_t *c) {
+  __atomic_fetch_add(&c->seq, 1, __ATOMIC_RELEASE);
+  futex(&c->seq, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+  return 0;
+}
+
+int pthread_cond_broadcast(pthread_cond_t *c) {
+  __atomic_fetch_add(&c->seq, 1, __ATOMIC_RELEASE);
+  futex(&c->seq, FUTEX_WAKE_PRIVATE, 0x7fffffff, NULL, NULL, 0);
   return 0;
 }

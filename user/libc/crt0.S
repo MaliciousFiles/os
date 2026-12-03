@@ -17,13 +17,17 @@
 // aligned and points at argc (the kernel's initial stack layout).
 //
 // The FS base points to the main thread's struct pthread first
-// (pthread_self, errno). User mode can set it (CR4.FSGSBASE).
+// (pthread_self, errno). User mode can set it (CR4.FSGSBASE). Its tid is
+// set too (pthread_kill), at offset 24 (checked in errno.c).
 
         .text
         .global _start
 _start:
         lea __main_thread(%rip), %rax
         wrfsbase %rax
+        mov $186, %eax               // SYS_gettid
+        syscall
+        mov %eax, __main_thread+24(%rip)
         mov (%rsp), %rdi
         lea 8(%rsp), %rsi
         lea 16(%rsp,%rdi,8), %rdx
