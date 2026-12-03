@@ -11,14 +11,7 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
-/*
- * The kernel's own kernel_main: runs /sbin/init from the ramdisk in an
- * address space of its own, prints its exit code ("init exited: N"), and
- * shuts down once it (every thread of it) is done.
- *
- * Weak: a test with a kernel_main of its own (a kernel-side test) replaces
- * it.
- */
+// Kernel-side tests may override this entry
 
 #include "async/async.h"
 #include "lib/debug.h"

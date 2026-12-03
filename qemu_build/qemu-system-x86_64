@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+qemu=/tmp/opencode/qemu-build-$(id -u)/install-9.0.0/bin/qemu-system-x86_64
+if [[ ! -x "$qemu" || ! -f "${qemu%/bin/*}/.complete" ]]; then
+    echo 'Local QEMU is missing. Run: bash qemu_build/build.sh' >&2
+    exit 1
+fi
+exec "$qemu" "$@"

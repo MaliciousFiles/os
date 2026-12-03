@@ -1,11 +1,3 @@
-/*
- * The socket system calls: everything about a socket syscall that isn't
- * specific to a kind of socket. Look up the fd, copy addresses, data and
- * options between user memory and kernel copies (SockAddr, IoBuffer), apply
- * O_NONBLOCK and SOCK_* flags, install new fds. The socket itself
- * (SocketFile) only ever sees kernel memory.
- */
-
 #include "net/socket_syscalls.h"
 
 #include <algorithm>
@@ -37,7 +29,7 @@ bool write_user(uintptr_t dst, const void *src, uint64_t len) {
   return user_range(dst, len) && !VMM::copy_user_((void *)dst, src, len);
 }
 
-// fd -> its socket. Keep file: it holds the socket alive across suspensions.
+// file pins socket across suspensions
 int64_t get_socket(TCB *t, uint64_t fd, StrongRef<OpenFile> &file, SocketFile *&socket) {
   file = t->process->fd_table.get(uint32_t(fd));
   if (file == nullptr) return Syscall::EBADF;
@@ -45,15 +37,13 @@ int64_t get_socket(TCB *t, uint64_t fd, StrongRef<OpenFile> &file, SocketFile *&
   return socket ? 0 : Syscall::ENOTSOCK;
 }
 
-// A struct sockaddr from the user
 int64_t copy_addr_in(uintptr_t user, uint64_t len, SockAddr &out) {
   if (int32_t(len) < 0 || len > SockAddr::MAX) return Syscall::EINVAL;
   out.len = uint32_t(len);
   return read_user(out.bytes, user, len) ? 0 : Syscall::EFAULT;
 }
 
-// A struct sockaddr to the user, the accept/recvfrom/getsockname way: *lenp
-// says how much room there is, gets the address's full length.
+// Report full length despite truncation
 int64_t copy_addr_out(const SockAddr &addr, uintptr_t user, uintptr_t lenp) {
   int32_t room;
   if (!read_user(&room, lenp, sizeof(room))) return Syscall::EFAULT;
@@ -68,8 +58,6 @@ int64_t install(TCB *t, StrongRef<OpenFile> file, bool cloexec) {
   return int64_t(t->process->fd_table.open(file, cloexec));
 }
 
-// Sends len bytes from the user's buf: a stream in IoBuffer-sized pieces
-// until it's all sent or one comes up short, a datagram in one piece.
 sync<int64_t> send(SocketFile *socket, const char *buf, uint64_t len, int flags, const SockAddr *dest) {
   if (len && !user_range(uintptr_t(buf), len)) co_return Syscall::EFAULT;
   if (socket->is_nonblocking()) flags |= MSG_DONTWAIT;
@@ -85,14 +73,12 @@ sync<int64_t> send(SocketFile *socket, const char *buf, uint64_t len, int flags,
     if (sent == Syscall::EPIPE) SocketFile::signal_pipe(flags);
     if (sent < 0) co_return total ? int64_t(total) : sent;
     total += uint64_t(sent);
-    if (uint64_t(sent) < n) break; // short (would block, or a fault part way)
+    if (uint64_t(sent) < n) break;
   } while (total < len);
   co_return int64_t(total);
 }
 
-// Receives up to len bytes (at most IoBuffer::MAX in one call) into the
-// user's buf.
-//   TODO: if the copy out faults, the bytes are already gone from the socket.
+// Copyout faults lose consumed bytes
 sync<int64_t> receive(SocketFile *socket, char *buf, uint64_t len, int flags, SockAddr *src) {
   if (len && !user_range(uintptr_t(buf), len)) co_return Syscall::EFAULT;
   if (socket->is_nonblocking()) flags |= MSG_DONTWAIT;
@@ -101,13 +87,12 @@ sync<int64_t> receive(SocketFile *socket, char *buf, uint64_t len, int flags, So
   IoBuffer data{n};
   int64_t got = co_await socket->recvfrom(data, n, flags, src);
   if (got <= 0) co_return got;
-  uint64_t copy = std::min(uint64_t(got), n); // got > n: a datagram cut short, MSG_TRUNC
+  uint64_t copy = std::min(uint64_t(got), n); // MSG_TRUNC may return more
   if (data.copy_to_user(buf, copy) < copy) co_return Syscall::EFAULT;
   co_return got;
 }
 
-// Linux x86-64 msghdr/iovec/mmsghdr ABI. The shared helper keeps each datagram
-// atomic: gather/scatter iovecs around one transport operation, not one per iov.
+// Gather/scatter preserves datagram atomicity
 struct UserIov { uintptr_t base; uint64_t len; };
 struct UserMsg {
   uintptr_t name;
@@ -135,7 +120,7 @@ sync<int64_t> message(SocketFile *socket, uintptr_t user, int flags, bool sendin
     total += iovs[i].len;
   }
   if (sending && socket->type != SOCK_STREAM && total > IoBuffer::MAX) co_return Syscall::EMSGSIZE;
-  if (sending && msg.controllen) co_return Syscall::EOPNOTSUPP; // no SCM_RIGHTS/ancillary send yet
+  if (sending && msg.controllen) co_return Syscall::EOPNOTSUPP;
   uint64_t capacity = std::min(total, IoBuffer::MAX);
   IoBuffer data{capacity};
   SockAddr addr;
@@ -157,7 +142,7 @@ sync<int64_t> message(SocketFile *socket, uintptr_t user, int flags, bool sendin
     if (result == Syscall::EPIPE) SocketFile::signal_pipe(flags);
     co_return result;
   }
-  // Always request the true datagram size so msg_flags can report truncation.
+  // Full size detects truncation
   bool datagram = socket->type == SOCK_DGRAM;
   int64_t got = co_await socket->recvfrom(data, capacity, flags | (datagram ? MSG_TRUNC : 0), msg.name ? &addr : nullptr);
   if (got < 0) co_return got;
@@ -267,7 +252,7 @@ sync<int64_t> do_accept(TCB *t, uint64_t fd, uintptr_t addr, uintptr_t lenp, int
   SockAddr peer;
   if (int64_t error = co_await socket->accept(connection, &peer, socket->is_nonblocking())) co_return error;
   connection->set_nonblocking(flags & SOCK_NONBLOCK);
-  // like Linux: a bad address loses the connection
+  // Copyout fault loses accepted connection
   if (addr) {
     if (auto error = copy_addr_out(peer, addr, lenp)) co_return error;
   }
@@ -286,7 +271,6 @@ sync<int64_t> dispatch(TCB *t) {
   default: break;
   }
 
-  // the rest work on an existing socket
   StrongRef<OpenFile> file;
   SocketFile *socket;
   if (auto error = get_socket(t, fd, file, socket)) co_return error;
@@ -310,7 +294,6 @@ sync<int64_t> dispatch(TCB *t) {
     co_return co_await socket->connect(addr, socket->is_nonblocking());
   }
   case Syscall::SENDTO: {
-    // sendto(fd, buf, len, flags, dest, destlen)
     SockAddr dest;
     if (c.r8) {
       if (auto error = copy_addr_in(c.r8, c.r9, dest)) co_return error;
@@ -318,7 +301,6 @@ sync<int64_t> dispatch(TCB *t) {
     co_return co_await send(socket, (const char *)c.rsi, c.rdx, int(c.r10), c.r8 ? &dest : nullptr);
   }
   case Syscall::RECVFROM: {
-    // recvfrom(fd, buf, len, flags, src, srclen)
     SockAddr src;
     int64_t got = co_await receive(socket, (char *)c.rsi, c.rdx, int(c.r10), c.r8 ? &src : nullptr);
     if (got >= 0 && c.r8) {
@@ -335,7 +317,6 @@ sync<int64_t> dispatch(TCB *t) {
     co_return copy_addr_out(addr, c.rsi, c.rdx);
   }
   case Syscall::SETSOCKOPT: {
-    // setsockopt(fd, level, name, value, len)
     constexpr uint32_t MAX_OPTION = 256;
     if (int32_t(c.r8) < 0) co_return Syscall::EINVAL;
     uint32_t len = std::min(uint32_t(c.r8), MAX_OPTION);
@@ -344,7 +325,6 @@ sync<int64_t> dispatch(TCB *t) {
     co_return socket->setsockopt(int(c.rsi), int(c.rdx), value, len);
   }
   case Syscall::GETSOCKOPT: {
-    // getsockopt(fd, level, name, value, len*)
     constexpr uint32_t MAX_OPTION = 256;
     int32_t room;
     if (!read_user(&room, c.r8, sizeof(room))) co_return Syscall::EFAULT;

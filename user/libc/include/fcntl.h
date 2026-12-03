@@ -34,7 +34,6 @@
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_EMPTY_PATH 0x1000
 
-// fcntl's commands and the close-on-exec descriptor flag
 #define F_GETFD 1
 #define F_SETFD 2
 #define F_GETFL 3

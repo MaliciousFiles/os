@@ -16,13 +16,11 @@ struct SocketType {
   CreateSocketPair create_pair;
 };
 
-// constant-initialized: register_socket_type can run from any static
-// initializer (they run one at a time, before the other cores start)
+// Constant-initialized for static registration
 constexpr uint32_t MAX_TYPES = 16;
 SocketType types[MAX_TYPES];
 uint32_t type_count = 0;
 
-// 0 and the registration, or an error for an unknown domain/type
 int64_t find_type(int domain, int type, const SocketType *&out) {
   bool known_domain = false;
   for (uint32_t i = 0; i < type_count; i++) {
@@ -139,8 +137,7 @@ int64_t SocketFile::getsockopt(int level, int name, uint8_t *value, uint32_t &le
   }
 }
 
-// Kernel callers only: the syscalls use sendto/recvfrom directly (see
-// socket_syscalls.cc), these keep a socket a usable OpenFile.
+// Syscalls bypass these kernel-only wrappers
 sync<uint64_t> SocketFile::read(char *buf, uint64_t len) {
   if (len > IoBuffer::MAX) len = IoBuffer::MAX;
   IoBuffer data{len};

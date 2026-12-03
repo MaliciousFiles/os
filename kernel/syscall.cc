@@ -40,8 +40,7 @@ extern "C" void syscallHandler_();
 
 namespace {
 
-// sysret derives the user selectors from STAR[63:48]: SS = base + 8 and
-// CS = base + 16
+// SYSRET adds 8 for SS, 16 for CS
 constexpr uint64_t SYSRET_BASE = (GDT::USER_DS & ~3) - 8;
 static_assert((SYSRET_BASE + 8) == (GDT::USER_DS & ~3));
 static_assert((SYSRET_BASE + 16) == (GDT::USER_CS & ~3));
@@ -110,8 +109,7 @@ int64_t copy_path(const char *path, char *out) {
   return Syscall::ENAMETOOLONG;
 }
 
-// Keep the path buffer out of dispatch's frame: every blocked syscall
-// retains that frame, and thousands of sleepers must not each retain 4 KiB.
+// Keep 4 KiB out of suspended dispatch frames
 sync<uint64_t> getcwd(TCB *t, char *buf, uint64_t size) {
   if (size == 0) co_return Syscall::ERANGE;
   char path[PATH_MAX];
@@ -174,17 +172,13 @@ char **copy_strings(uintptr_t list) {
   return out;
 }
 
-// The most one write sends: the rest is a short write.
-//   Q: Why copy the bytes in instead of sending them from the user's page?
-//   Q: Why does a bigger MAX_WRITE make the coroutine's frame bigger?
 constexpr uint64_t MAX_WRITE = 256;
 
 bool store_tid(uint64_t addr, int value) {
   return user_range(addr, sizeof(value)) && !VMM::store_user32_((uint32_t*)addr, value);
 }
 
-// Never touch user buffers inside a file's own locks: they may fault. Writes and
-// file reads transfer everything; console reads return after one available chunk.
+// User copies may fault, keep outside file locks
 sync<uint64_t> buffered_io(impl::OpenFile *file, char *buf, uint64_t len, bool writing) {
   char bounce[FRAME_SIZE];
   uint64_t total = 0;
@@ -215,8 +209,7 @@ SpinLock futex_lock;
 struct FutexWait;
 FutexWait *futex_waiters = nullptr;
 
-// Private mappings are keyed by address space + VA even without MAP_PRIVATE.
-// Shared mappings use the physical word, so aliases and fork agree.
+// Private keys use VA, shared keys physical address
 FutexKey futex_key(TCB *t, uintptr_t addr, bool priv) {
   auto as = t->process->as;
   auto *area = VMM::find_vma(as->memory_areas, addr >> LOG_FRAME_SIZE);
@@ -270,11 +263,6 @@ sync<uint64_t> dispatch(TCB *t) {
   UserContext &c = t->context;
   switch (c.rax) {
   case Syscall::READ: {
-    // read(fd, buf, len): stdin only, one character from the console (COM2),
-    // raw: no echo, no line editing.
-    //   Q: Why does it return after one character instead of filling buf?
-    //   Q: What does the thread do while it waits for a key, and its core?
-    //   Q: Why read the key before touching buf?
 
     uint64_t fd = c.rdi;
     auto *buf = (char *)c.rsi;
@@ -292,10 +280,6 @@ sync<uint64_t> dispatch(TCB *t) {
     co_return co_await buffered_io(file.operator->(), buf, len, false);
   }
   case Syscall::WRITE: {
-    // write(fd, buf, len): stdout (1) goes to the console (COM2), stderr (2) to
-    // the debug output (COM1).
-    //   Q: How much of buf does it send?
-    //   Q: What does it return for any other fd?
 
     uint64_t fd = c.rdi;
     auto *buf = (char *)c.rsi;
@@ -331,7 +315,6 @@ sync<uint64_t> dispatch(TCB *t) {
   case Syscall::GETSOCKOPT:
     co_return co_await Net::socket_syscall(t);
   case Syscall::FCNTL: {
-    // fcntl(fd, cmd, arg): the close-on-exec flag and O_NONBLOCK
     uint64_t fd = c.rdi;
     uint64_t arg = c.rdx;
     auto file = t->process->fd_table.get(fd);
@@ -348,7 +331,6 @@ sync<uint64_t> dispatch(TCB *t) {
       co_return flags;
     }
     case Syscall::F_SETFL:
-      // only O_NONBLOCK changes (the access mode can't, O_APPEND isn't supported here yet)
       file->set_nonblocking(arg & Syscall::O_NONBLOCK);
       co_return 0;
     default: co_return Syscall::EINVAL;
@@ -775,21 +757,15 @@ sync<uint64_t> dispatch(TCB *t) {
     co_return (co_await t->process->fd_table.close(fd)) ? 0 : Syscall::EBADF;
   }
   case Syscall::POLL: {
-    // copied from man page
     struct pollfd {
-        int   fd;         /* file descriptor */
-        short events;     /* requested events */
-        short revents;    /* returned events */
+        int   fd;
+        short events;
+        short revents;
     };
     struct FileWatcher: PollWaiter {
       impl::WaitingThread* waiter = nullptr;
       void wake(uint32_t) override { waiter->wakeup(); }
     };
-    /** more stuff from the man page
-     *        int ppoll(struct pollfd *fds, nfds_t nfds,
-               const struct timespec *_Nullable tmo_p,
-               const sigset_t *_Nullable sigmask);
-     */
     constexpr uint64_t FD_MAX_COUNT = 128;
     uint64_t num_fds = c.rsi; if (num_fds > FD_MAX_COUNT) co_return Syscall::EINVAL;
     int32_t timeout = int32_t(c.rdx); pollfd watch_requests[FD_MAX_COUNT];

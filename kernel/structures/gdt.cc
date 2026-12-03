@@ -30,8 +30,7 @@ GDT::GDT() {
   entries[USER_DS / 8] = 0x00CFF2000000FFFF; // present, DPL 3, writable
   entries[USER_CS / 8] = 0x00AFFA000000FFFF; // present, DPL 3, 64-bit
 
-  // the TSS descriptor takes two entries: present, type 9 (available 64-bit
-  // TSS)
+  // Available 64-bit TSS spans two entries
   const uint64_t base = uint64_t(&tss);
   const uint64_t limit = sizeof(TSS) - 1;
   entries[TSS_SEL / 8] =
@@ -43,8 +42,7 @@ GDT::GDT() {
 void GDT::load() {
   lgdt(GDTR{sizeof(entries) - 1, uint64_t(entries)});
 
-  // No segment register reload, the kernel entries are the same as Limine's
-  // and the registers' cached descriptors still match.
+  // Limine selectors remain valid
 
   ltr(TSS_SEL);
 }

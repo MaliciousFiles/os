@@ -1,7 +1,3 @@
-/* Integration regression: compile only during development; run with net_poll.test.
- * Exercise the shared readiness/lifetime ABI, named Unix streams and UDP batches.
- * The root pathname is intentionally new on each freshly booted ramdisk.
- */
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>

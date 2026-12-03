@@ -28,21 +28,12 @@ struct YieldAwaiter {
 };
 } // namespace impl
 
-// A coroutine can suspend itself temporarily by doing:
-//      - co_await yield();
-//
-// The exact return type is up to you but it must be awaitable.
 [[nodiscard]]
 inline impl::YieldAwaiter yield() noexcept {
   return {};
 }
 
-// An async function:
-//    - adds itself to the ready queue.
-//    - the caller resumes immediately.
-//    - produces a value of type T when it does co_return.
-//    - the caller can co_await the async to block until the value is ready.
-//    - can be freely copied and moved around.
+// Scheduled independently of caller
 template <typename T = void> class async {
 public:
   StrongRef<Future<T>> future;
@@ -65,10 +56,7 @@ public:
   T await_resume() const noexcept { return future->await_resume(); }
 };
 
-// specialization for async<void>
-// doesn't return a value
-// the caller can't co_await on async<void>
-// this is what we had in p0
+// Fire-and-forget, not awaitable
 template <> class async<void> {
 public:
   struct promise_type {

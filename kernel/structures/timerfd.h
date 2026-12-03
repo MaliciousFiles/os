@@ -7,8 +7,7 @@ namespace impl {
 struct KernelTimespec { int64_t sec, nsec; };
 struct KernelItimerspec { KernelTimespec interval, value; };
 
-// Both callers have a result smaller than uint64_t. Use x86's 128/64 divide
-// without depending on libgcc's __udivti3 in this freestanding kernel.
+// Avoid libgcc division, quotient must fit uint64_t
 inline uint64_t time_mul_div(uint64_t a, uint64_t b, uint64_t divisor) {
   __uint128_t product = __uint128_t(a) * b;
   uint64_t quotient, remainder;
@@ -106,7 +105,7 @@ public:
     if (value.interval.sec || value.interval.nsec) every = std::max<uint64_t>(every, 1);
     if (ticks && (flags & 1)) {
       if (clock == 0) {
-        // CLOCK_REALTIME is boot epoch + elapsed TSC. The clock cannot be set.
+        // Realtime uses boot epoch plus TSC
         __int128 epoch = __int128(Sys::boot_unix_time) * Sys::tsc_hz;
         __int128 at = __int128(ticks) - epoch + Sys::start_tsc;
         if (at > __int128(~uint64_t(0))) return Syscall::EINVAL;

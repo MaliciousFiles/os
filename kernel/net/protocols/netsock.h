@@ -29,7 +29,6 @@ protected:
         Ipv4Addr multicast_if = IPV4_ANY;
     } net_options{};
     SpinLock net_options_lock;
-    // Transport owns membership/delivery; parsing and IP option state live here.
     virtual int64_t membership(Ipv4Addr, NetIf *, bool) { return Syscall::ENOPROTOOPT; }
 public:
     NetSockFile(int type, int protocol) : SocketFile(AF_INET, type, protocol) {}

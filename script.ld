@@ -1,52 +1,41 @@
 ENTRY(system_main)
 
-/* Loadable segments */
 PHDRS
 {
-    limine_requests PT_LOAD;  /* limine requests */
-    text PT_LOAD;             /* code */
-    rodata PT_LOAD;           /* read-only data */
-    data PT_LOAD;             /* data, bss, ... */
+    limine_requests PT_LOAD;
+    text PT_LOAD;
+    rodata PT_LOAD;
+    data PT_LOAD;
 }
 
 SECTIONS
 {
 
-    /*******************/
-    /* Limine Requests */
-    /*******************/
 
     .limine_requests 0xffffffff80000000 : ALIGN(4096) {
-        /* Start request marker, must be first */
+        /* Must be first */
         QUAD(0xf6b8f4b39de7d1ae)
         QUAD(0xfab91a6940fcb9cf)
         QUAD(0x785c6ed015d3e316)
         QUAD(0x181e920a7852b9d9)
-        /* The actual requests */
         KEEP(*(.limine_requests))
-        /* End requests marker, must be last */
+        /* Must be last */
         QUAD(0xadc0e0531bb10d03)
         QUAD(0x9572709f31764c62)
     } :limine_requests
 
-    /********/
-    /* Text */
-    /********/
     
     .text : ALIGN(4096) {
         *(.text .text.*)
     } :text
 
-    /******************/
-    /* Read only data */
-    /******************/
 
     .rodata : ALIGN(4096) {
-        *(.rodata .rodata.*)      /* string literals, ... */
+        *(.rodata .rodata.*)
     } :rodata
 
     .note.gnu.build-id : {
-        *(.note.gnu.build-id)     /* optional build uuid */
+        *(.note.gnu.build-id)
     } :rodata
 
     .init_array : {
@@ -55,18 +44,13 @@ SECTIONS
         _init_array_end = .;
     } :rodata
 
-    /********/
-    /* Data */
-    /********/
 
-    /* initialized data */
     .data : ALIGN(4096) {
         *(.data .data.*)
     } :data
 
 
-    /* zero-filled data */
-    /* has to be last in order to avoid adding extra zero's to the file */
+    /* Last to avoid file padding */
     .bss : ALIGN(4096) {
         *(.bss .bss.*)
         *(COMMON)
@@ -74,4 +58,3 @@ SECTIONS
 
 
 }
-

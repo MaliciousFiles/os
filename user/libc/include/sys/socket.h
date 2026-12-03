@@ -4,7 +4,6 @@
 #include <sys/uio.h>
 #include <time.h>
 
-// Sockets, Linux's values (kernel/net/socket.h)
 
 typedef unsigned int socklen_t;
 typedef unsigned short sa_family_t;

@@ -13,8 +13,7 @@
 
 #include <string.h>
 
-// Built with -fno-tree-loop-distribute-patterns (see the Makefile): GCC
-// would otherwise turn these loops into calls to themselves
+// Disable loop pattern recognition to prevent recursion
 
 void *memcpy(void *dest, const void *src, size_t n) {
   char *d = dest;

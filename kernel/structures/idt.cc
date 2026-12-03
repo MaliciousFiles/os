@@ -40,20 +40,16 @@ void IDT::init_system() {
   IDT::interrupt(impl::spurious_index, (uintptr_t)spuriousHandler_);
   IDT::interrupt(TIMER_VECTOR, (uintptr_t)timerHandler_);
 
-  // Interrupts are enabled now (for TLB shootdown IPIs). Mask the legacy PIC
-  // so nothing shows up on the exception vectors.
+  // PIC IRQs overlap exception vectors
   outb(0x21, 0xff);
   outb(0xA1, 0xff);
 }
 void IDT::init_core(void) {
-  // Mask the local APIC's interrupt sources (timer, thermal, perf, LINT0,
-  // LINT1, error), whatever the firmware left there has no handler.
+  // Mask unhandled firmware interrupt sources
   for (uint32_t msr = 0x832; msr <= 0x837; msr++) {
     wrmsr(msr, rdmsr(msr) | (1 << 16));
   }
   Msr::SpuriousInterruptVector().write((1 << 8) | impl::spurious_index);
-  // KPRINT("suporious interrupt vector = ?\n",
-  //        Msr::SpuriousInterruptVector().read());
   asm volatile("lidt %0" : : "m"(impl::idtr));
 }
 
@@ -62,4 +58,3 @@ void IDT::interrupt(uint32_t index, uintptr_t handler) {
 
   idt[index].set(handler, 0xe, 0);
 }
-

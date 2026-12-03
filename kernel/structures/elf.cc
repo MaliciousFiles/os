@@ -12,15 +12,6 @@
  */
 
 
- // minimal ELF loader, just enough to load user programs.
- //   - statically linked
- //   - no relocation
- //   - x86_64 only
- //   - minimal sanity checks
- //   - expects all segments to be properly aligned
- //   - ...
- //
- // Modify to your liking 
 
 #include "pcb.h"
 #include "elf.h"

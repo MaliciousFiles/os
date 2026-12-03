@@ -18,8 +18,7 @@ void ByteQueue::discard(uint64_t n) {
     uint64_t chunk = std::min(n, head->end - head->start);
     head->start += chunk;
     n -= chunk;
-    // Keep a partly read page that writes can still go into (the tail with
-    // room), unless the queue is empty: an empty queue holds no frames.
+    // Retain writable tail unless empty
     bool used_up = head->start == head->end;
     bool still_writable = head == tail && head->end < FRAME_SIZE;
     if (!used_up || (still_writable && bytes > 0)) break;

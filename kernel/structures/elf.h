@@ -18,11 +18,7 @@
 #include "async/sync.h"
 #include <cstdint>
 
-/*
- * A minimal ELF loader: 64-bit, little-endian, x86-64, ET_EXEC (statically
- * linked, not relocatable). Only PT_LOAD segments matter, everything else is
- * ignored: no interpreter, no dynamic linking, no TLS setup.
- */
+// Static x86-64 ET_EXEC, PT_LOAD only
 namespace ELF {
 
 extern sync<uint64_t> load(StrongRef<Node> file);

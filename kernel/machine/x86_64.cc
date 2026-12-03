@@ -15,9 +15,6 @@
 #include "machine.h"
 #include "lib/print.h"
 
-//////////////
-// Features //
-//////////////
 
 Features::Features() {
 
@@ -36,8 +33,6 @@ Features::Features() {
   hasSSE4_2 = ecx & (1 << 20);  // bit_SSE4_2;
   hasXSAVE = ecx & (1 << 26);   // bit_XSAVE;
   hasOSXSAVE = ecx & (1 << 27); // bit_OSXSAVE;
-  // hasMonitor = ecx & bit_MONITOR;
-  // hasAVX = ecx & bit_AVX;
   onHypervisor = ecx & 0x80000000;
 
   cpuid(7, 0, &eax, &ebx, &ecx, &edx);
@@ -73,12 +68,6 @@ void Features::dump() const {
   if (hasOSXSAVE) {
     KPRINT("|     hasOSXSAVE\n");
   }
-  // if (hasMonitor) {
-  //   KPRINT("|     hasMonitor\n");
-  // }
-  //  if (hasVMX) {
-  //    KPRINT("|     hasVMX\n");
-  //  }
   if (hasSVM) {
     KPRINT("|     hasSVM\n");
   }
@@ -90,9 +79,6 @@ void Features::dump() const {
   }
 }
 
-/////////
-// CR0 //
-/////////
 
 CR0::CR0() : ControlRegister<uint64_t>{get_cr0()} {}
 const char *CR0::name() const { return "CR0"; }
@@ -125,9 +111,6 @@ const char *CR0::bit_name(int bit) const {
   }
 }
 
-/////////
-// CR4 //
-/////////
 
 CR4::CR4() : ControlRegister<uint64_t>{get_cr4()} {}
 const char *CR4::name() const { return "CR4"; }

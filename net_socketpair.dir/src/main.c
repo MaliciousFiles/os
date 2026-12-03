@@ -1,9 +1,3 @@
-/*
- * The socket syscall layer and AF_UNIX socketpair, checked against Linux's
- * behavior: this program prints the same lines on Linux (build it with any
- * Linux C compiler and run it to compare).
- */
-
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -36,7 +30,6 @@ int main(void) {
   check(FAILS_WITH(socket(AF_UNIX, SOCK_STREAM | 0x100, 0), EINVAL), "socket: unknown type flag");
   check(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
 
-  // data both ways
   check(write(sv[0], "hello", 5) == 5, "write 0->1");
   check(read(sv[1], buf, sizeof(buf)) == 5 && memcmp(buf, "hello", 5) == 0, "read 0->1");
   check(send(sv[1], "world", 5, 0) == 5, "send 1->0");
@@ -44,7 +37,6 @@ int main(void) {
   check(recv(sv[0], buf, sizeof(buf), 0) == 5 && memcmp(buf, "world", 5) == 0, "recv after peek");
   check(FAILS_WITH(recv(sv[0], buf, sizeof(buf), MSG_DONTWAIT), EAGAIN), "recv MSG_DONTWAIT: EAGAIN");
 
-  // O_NONBLOCK and close-on-exec
   int flags = fcntl(sv[0], F_GETFL);
   check(flags >= 0 && (flags & O_ACCMODE) == O_RDWR && !(flags & O_NONBLOCK), "F_GETFL: O_RDWR, blocking");
   check(fcntl(sv[0], F_SETFL, flags | O_NONBLOCK) == 0, "F_SETFL O_NONBLOCK");
@@ -53,7 +45,6 @@ int main(void) {
   check(fcntl(sv[0], F_GETFD) == 0, "F_GETFD: 0");
   check(fcntl(sv[0], F_SETFD, FD_CLOEXEC) == 0 && fcntl(sv[0], F_GETFD) == FD_CLOEXEC, "F_SETFD FD_CLOEXEC");
 
-  // fill the buffer without blocking, then drain it
   long total = 0, n;
   memset(buf, 'z', sizeof(buf));
   while ((n = send(sv[0], buf, sizeof(buf), MSG_DONTWAIT)) > 0) total += n;
@@ -62,7 +53,6 @@ int main(void) {
   while ((n = recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT)) > 0) drained += n;
   check(drained == total, "drain gets every byte");
 
-  // a blocked read wakes up when the other end writes
   pid_t child = fork();
   if (child == 0) {
     usleep(100000);
@@ -73,7 +63,6 @@ int main(void) {
   int status;
   waitpid(child, &status, 0);
 
-  // options and names
   int value = 0;
   socklen_t len = sizeof(value);
   check(getsockopt(sv[0], SOL_SOCKET, SO_TYPE, &value, &len) == 0 && value == SOCK_STREAM && len == sizeof(int),
@@ -91,14 +80,12 @@ int main(void) {
   len = sizeof(name);
   check(getpeername(sv[0], (struct sockaddr *)&name, &len) == 0 && name.ss_family == AF_UNIX, "getpeername");
 
-  // what a socketpair end can't do
   check(FAILS_WITH(send(1, "x", 1, 0), ENOTSOCK), "send on a non-socket: ENOTSOCK");
   struct sockaddr dest = {.sa_family = AF_UNIX};
   check(FAILS_WITH(sendto(sv[0], "x", 1, 0, &dest, sizeof(sa_family_t)), EISCONN), "sendto with an address: EISCONN");
   check(FAILS_WITH(listen(sv[0], 1), EINVAL), "listen: EINVAL");
   check(FAILS_WITH(accept(sv[0], NULL, NULL), EINVAL), "accept: EINVAL");
 
-  // shutdown and close
   check(shutdown(sv[0], SHUT_WR) == 0, "shutdown SHUT_WR");
   check(read(sv[1], buf, sizeof(buf)) == 0, "peer reads end of stream");
   check(write(sv[1], "y", 1) == 1 && read(sv[0], buf, sizeof(buf)) == 1 && buf[0] == 'y', "other direction still works");
@@ -107,7 +94,6 @@ int main(void) {
   check(recv(sv[0], buf, sizeof(buf), 0) == 0, "recv after peer closed: end of stream");
   check(close(sv[0]) == 0, "close the other end");
 
-  // flags at creation
   check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) == 0, "socketpair NONBLOCK|CLOEXEC");
   check(FAILS_WITH(read(sv[0], buf, sizeof(buf)), EAGAIN), "SOCK_NONBLOCK read: EAGAIN");
   check(fcntl(sv[1], F_GETFD) == FD_CLOEXEC, "SOCK_CLOEXEC");

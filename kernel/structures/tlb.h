@@ -18,17 +18,6 @@
 #include <coroutine>
 #include <cstdint>
 
-/*
- * TLB shootdown
- *
- * The initiator posts the request to every other core's mailbox, then sends
- * them an IPI. The handler empties the mailbox and flushes. A request is done
- * once every core has flushed.
- *
- * The handler runs whenever interrupts are enabled, so a core that isn't in
- * the event loop (or is stuck in a long computation) still services
- * requests. SpinLock disables interrupts, the handler can take spin locks.
- */
 
 namespace TLB {
 
@@ -40,9 +29,7 @@ struct Node {
   Node *next;
 };
 
-// Each core's shootdown requests (CCB::tlb_mailbox). A lock-free stack, any
-// core pushes and only the owner takes everything. Taking all at once avoids
-// ABA.
+// Owner drains entire stack to avoid ABA
 struct Mailbox {
   Node *head = nullptr;
 
@@ -68,24 +55,17 @@ constexpr uint8_t VECTOR = 51;
 // Called once, after IDT::init_system
 extern void init_system();
 
-// Called on each core, after TLS::init_core, CCB::init_core and
-// IDT::init_core, and before it runs any coroutines
+// After TLS, CCB, IDT initialization
 extern void init_core();
 
 // Drain this core's shootdown mailbox (safe to call with IF=0)
 extern void poll();
 
-// Flushes [start, end) from the TLBs of all cores, this one included.
-//
-//     co_await TLB::Shootdown{start, end};
-//
-// Clear the PTEs first, and keep the frames they pointed to until this
-// completes; other cores can use stale translations up to that point.
+// Clear PTEs first, retain frames until completion
 class Shootdown {
   const VPN start_;
   const VPN end_;
-  // cores that haven't flushed yet, plus one for the initiator until it
-  // suspends
+  // Unflushed cores plus initiator until suspension
   Atomic<uint64_t> pending_;
   HandleQueue<NoLock> waiter_; // should only ever be populated with one handle
 
@@ -98,8 +78,7 @@ public:
   bool await_suspend(std::coroutine_handle<void> h);
   void await_resume() {}
 
-  // Flushes the local TLB and drops one pending core. The last one resumes
-  // the waiter. Can't touch *this after it returns.
+  // May destroy this by resuming waiter
   void ack();
 };
 

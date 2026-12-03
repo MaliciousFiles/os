@@ -141,20 +141,8 @@ inline VirtualMemoryArea *find_vma(VirtualMemoryArea *area, uint64_t vpn) {
 } // namespace VMM
 
 namespace impl {
-/*
- * An address space
- *
- * Low-mem (user memory, [VA_START, VA_END)) is its own: its own page tables
- * and VMEs. High-mem is shared with the kernel: the upper half of its PML4 is
- * a copy of the kernel's, and that half of the kernel's PML4 doesn't change
- * once the first one is created (see create).
- *
- * The kernel itself always runs in kernel(), whose low-mem is the kernel's
- * own (e.g. kernel_main's mmaps). A process's address space is only loaded
- * while the process runs in user mode: every way into the kernel switches
- * back to kernel(). So the kernel never dereferences a process's addresses,
- * it uses copy_from_user and fill_user.
- */
+// Private lower half, shared kernel upper half.
+// Kernel accesses user memory through copy helpers.
 class AddressSpace {
 public:
   WeakRef<AddressSpace> self;
@@ -209,15 +197,13 @@ extern sync<void *> mmap(void *addr, std::size_t length,
                          int prot, int flags, StrongRef<Node> file,
                          uint64_t offset);
 
-/* read the munmap spec for details on corner cases */
 extern sync<int> munmap(void *addr, std::size_t length);
 extern sync<void> truncate_file(StrongRef<Node> file, uint32_t length);
 // Returns the number of bytes not copied on a user-memory fault (zero on success).
 extern "C" std::size_t copy_user_(void *dst, const void *src, std::size_t length);
 extern "C" std::size_t store_user32_(uint32_t *dst, uint32_t value);
 
-// Current address space; hold vma_list_lock to keep the mapping stable.
-// Returns zero if the page is not resident.
+// vma_list_lock held, zero if nonresident
 extern uint64_t physical_address(uintptr_t addr);
 
 // fully destroys it all
@@ -228,15 +214,10 @@ extern sync<void> reset(StrongRef<impl::AddressSpace> as);
 
 extern sync<void> copy_address_space(StrongRef<impl::AddressSpace> src, StrongRef<impl::AddressSpace> dst);
 
-// The kernel heap's region, high-mem under one PML4 entry.
-//   Q: Why must every address space see the same heap?
 constexpr uint64_t HEAP_START_VAL = UINT64_C(0xFFFFC00000000000);
 constexpr uint64_t HEAP_BYTES = UINT64_C(4) << 30;
 const VA HEAP_START{HEAP_START_VAL};
 
-// Device memory (PCI BARs), right after the heap.
-//   Q: Why can't the kernel reach a BAR through the HHDM?
-//   Q: Why does it matter that it doesn't share a PDPT entry with the heap?
 constexpr uint64_t DEVICE_START_VAL = HEAP_START_VAL + HEAP_BYTES;
 constexpr uint64_t DEVICE_BYTES = UINT64_C(4) << 30;
 const VA DEVICE_START{DEVICE_START_VAL};
@@ -244,8 +225,6 @@ static_assert(HEAP_BYTES % (UINT64_C(1) << 30) == 0);
 static_assert(((DEVICE_START_VAL + DEVICE_BYTES - 1) >> 39) ==
               (HEAP_START_VAL >> 39));
 
-// Maps device memory at pa and returns where.
-//   Q: Does anything ever unmap it?
 extern VA map_device(PA pa, uint64_t bytes);
 
 } // namespace VMM

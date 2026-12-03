@@ -1,15 +1,3 @@
-/*
- * Black-box TCP/IPv4 loopback regression, using only the public syscall ABI.
- * Build: make -C user ../tcp.dir/sbin/init; make tcp.test
- * Also runs on Linux: g++ -O2 tcp.dir/src/main.cc -o /tmp/tcp-test
- *
- * No fixed ports, packet-boundary assumptions, exact buffer sizes, or sleeps
- * used as synchronization. All sockets have bounded I/O waits. Only the parent
- * prints; child results are checked through waitpid. A failed prerequisite
- * stops the test rather than cascading into uninitialized descriptors/hangs.
- * Loopback cannot prove loss recovery, malformed-packet handling, or external
- * NIC routing: those need packet injection/a separate host.
- */
 extern "C" {
 #include <errno.h>
 #include <fcntl.h>
@@ -62,7 +50,7 @@ static bool getint(int fd, int level, int name, int expected) {
 }
 
 static bool bounded(int fd) {
-  // Linux x86-64 timeval ABI (the tiny libc has no sys/time.h).
+  // Linux x86-64 timeval layout
   struct { long sec, usec; } timeout{2, 0};
   return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
          setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0;
@@ -88,7 +76,6 @@ static bool same(const sockaddr_in &a, const sockaddr_in &b) {
          a.sin_addr.s_addr == b.sin_addr.s_addr;
 }
 
-// poll ABI, absent from the tiny libc's headers. Linux x86-64 SYS_poll = 7.
 enum { IN = 1, PRI = 2, OUT = 4, ERR = 8, RDHUP = 0x2000 };
 static bool ready(int fd, short events, int timeout = 2000) {
   struct { int fd; short events, revents; } p{fd, events, 0};
@@ -194,7 +181,6 @@ static void binding() {
 
 static void routing() {
   puts("[2] localhost routes and endpoint names");
-  // Wildcard, canonical loopback, another /8 address, and connect(0.0.0.0).
   const unsigned binds[] = {INADDR_ANY, INADDR_LOOPBACK, 0x7f000002, INADDR_ANY};
   const unsigned dests[] = {0x7f00002a, INADDR_LOOPBACK, 0x7f000002, INADDR_ANY};
   bool routes = true, names = true;
@@ -246,7 +232,7 @@ static void handshake() {
   need(s >= 0 && bounded(s), "accept4 pending connection");
   check((fcntl(s, F_GETFL) & O_NONBLOCK) && fcntl(s, F_GETFD) == FD_CLOEXEC,
         "accept4 applies both descriptor flags");
-  // Linux may report the first nonblocking completion through connect() = 0.
+  // Completion may precede second connect
   r = connect(c, sa(a), sizeof(a));
   if (r == 0) r = connect(c, sa(a), sizeof(a));
   check(r == -1 && errno == EISCONN, "connected socket rejects reconnect");
@@ -255,7 +241,7 @@ static void handshake() {
   check(FAILS(recv(s, &b, 1, 0), EAGAIN), "accepted nonblocking socket starts empty");
   close(l); dispose({c, s});
 
-  // Reserve a bound but non-listening port: no race with an arbitrary free port.
+  // Reserve port to avoid allocation races
   int reserved = sock();
   a = address(INADDR_LOOPBACK);
   need(bind(reserved, sa(a), sizeof(a)) == 0 && name(reserved, a), "reserve refused destination");
@@ -303,7 +289,6 @@ static void streams() {
   need(sendall(p.s, "d", 1) && read(p.c, b, 1) == 1 && b[0] == 'd', "data survives original descriptor close");
   check(fcntl(p.c, F_SETFL, O_NONBLOCK) == 0 && FAILS(read(p.c, b, 1), EAGAIN), "fcntl enables nonblocking reads");
   check(fcntl(p.c, F_SETFL, 0) == 0, "fcntl restores blocking reads");
-  // Accepted children must outlive the listener (pair() already closed it).
   check(sendall(p.c, "live", 4) && recvall(p.s, b, 4) && !memcmp(b, "live", 4), "connection survives listener close");
   dispose(p);
 }
@@ -351,8 +336,6 @@ static void bulk() {
   Pair p = pair();
   need(option(p.c, SOL_SOCKET, SO_SNDBUF, 8192) && option(p.s, SOL_SOCKET, SO_RCVBUF, 8192),
        "configure small buffers");
-  // Fill without a reader, with an explicit ceiling so a broken implementation
-  // cannot turn the test into an unbounded allocation/loop.
   unsigned char b[4096];
   size_t total = 0;
   bool blocked = false;
@@ -378,8 +361,6 @@ static void bulk() {
   need(ready(p.c, OUT), "draining restores sender readiness");
   need(sendall(p.c, "resume", 6) && recvall(p.s, b, 6) && !memcmp(b, "resume", 6), "send resumes after backpressure");
 
-  // A real concurrent reader, mismatched chunk sizes, >64 KiB in each direction.
-  // Finish by FIN, not a byte-count guessed from how writes were segmented.
   constexpr size_t bytes = 256 * 1024 + 137;
   pid_t child = fork();
   if (child == 0) {

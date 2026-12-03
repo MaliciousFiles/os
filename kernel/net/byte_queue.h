@@ -7,12 +7,8 @@
 
 namespace Net {
 
-// A bounded FIFO of bytes in physical frames: a stream socket's receive
-// buffer (Unix sockets, TCP's receive queue) or send buffer (TCP keeps sent
-// bytes until they're acknowledged: peek at an offset, discard on ACK).
-//
-// Not synchronized: the owner holds its own lock around every call. Frames
-// come and go with the data, an empty queue holds none.
+// Caller supplies synchronization.
+// Empty queues hold no frames.
 class ByteQueue {
   struct Page {
     Page *next = nullptr;
@@ -39,9 +35,7 @@ public:
   uint64_t space() const { return capacity - bytes; }
   bool empty() const { return bytes == 0; }
 
-  // Appends up to n bytes (no more than space()): fill(dst, len) writes len
-  // bytes at dst and is called once per contiguous piece, in order. Returns
-  // how many were appended.
+  // fill runs once per contiguous span
   template <typename F> uint64_t append(uint64_t n, F fill) {
     n = std::min(n, space());
     uint64_t done = 0;
@@ -56,9 +50,7 @@ public:
     return done;
   }
 
-  // Visits up to n bytes starting offset bytes in, without removing them:
-  // visit(src, len) once per contiguous piece, in order. Returns how many
-  // were visited.
+  // visit runs once per contiguous span
   template <typename F> uint64_t peek(uint64_t offset, uint64_t n, F visit) const {
     if (offset >= bytes) return 0;
     n = std::min(n, bytes - offset);
@@ -77,7 +69,6 @@ public:
     return done;
   }
 
-  // Removes the first n bytes (no more than size())
   void discard(uint64_t n);
 
   void clear() { discard(bytes); }

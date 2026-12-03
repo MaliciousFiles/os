@@ -20,10 +20,7 @@ namespace impl
 {
 struct TCB;
 
-/*
- * Core control block: per-core data. GS points to the current core's CCB.
- *
- */
+// GS points to this core's CCB
 struct CCB {
   CCB *self;        // has to be first, current() reads GS:0
   uint32_t id;      // 0 .. Sys::core_count - 1
@@ -31,8 +28,7 @@ struct CCB {
 
   // used by the syscallHandler_ (assembly). Be careful.
 
-  // The top of this core's stack (Limine's). Entering user mode abandons the
-  // stack, coming back (TSS RSP0, system calls) starts over at the top.
+  // Kernel entry restarts at stack top
   uint64_t stack_top;
   // The thread this core is running in user mode, nullptr if none
   TCB *current_thread = nullptr;
@@ -41,8 +37,7 @@ struct CCB {
 
   // FS base for kernel code on this core (its thread_local variables)
   uint64_t kernel_fs;
-  // The kernel's address space (AddressSpace::kernel().cr3), every way into
-  // the kernel from user mode switches to it
+  // Loaded on every kernel entry
   uint64_t kernel_cr3;
 
   TLB::Mailbox tlb_mailbox; // shootdown requests for this core
@@ -54,17 +49,14 @@ struct CCB {
   CCB(const CCB &) = delete;
   CCB &operator=(const CCB &) = delete;
 
-  // The current core's CCB. Reads GS every time, fine in coroutines, but
-  // don't keep the result across a co_await (it can resume on another core).
+  // Never cache across suspension
   static CCB *current() {
     CCB *ccb;
     asm volatile("mov %%gs:0, %0" : "=r"(ccb));
     return ccb;
   }
 
-  // Called once on each core, before it touches its CCB and after
-  // TLS::init_core. Also loads the core's GDT and points the TSS at
-  // stack_top.
+  // After TLS, before other CCB access
   static void init_core(uint32_t id, uint32_t apic_id, uint64_t stack_top);
 
 };

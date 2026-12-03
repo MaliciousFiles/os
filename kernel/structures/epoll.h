@@ -18,9 +18,8 @@ class EPollFile: public OpenFile {
   struct WatchedFd: PollWaiter {
     EPollFile* epoll;
     int fileDescriptor;
-    // Keep the PollQueue alive until we unsubscribe. A weak reference alone
-    // races destruction between failed promotion and file_closed(). fd_refs
-    // (not this pin) determines last-descriptor cleanup/removal.
+    // Pin PollQueue until unsubscribe.
+    // fd_refs still controls descriptor cleanup.
     StrongRef<OpenFile> file;
     uint32_t event;
     uint64_t contents;
@@ -76,7 +75,6 @@ public:
       }
   }
 
-  // get epollfile if applicable else null
   static EPollFile* from(StrongRef<OpenFile> &file) {
     if (file == nullptr || file->type != EPOLL) return nullptr;
     else return (EPollFile *)file.operator->();
@@ -94,12 +92,10 @@ public:
     return 0;
   }
 
-  /** adding the file we need to watch to the watched files */
   int64_t add(int fd, StrongRef<OpenFile> file, EPoll poll_request) {
     LockGuard g{spin};
     prune_closed();
     if (getWatched(fd, file)) return Syscall::EEXIST;
-    // Nested epoll is explicitly unsupported; disallow cycles, including self.
     if (file->type == EPOLL || file->type == SEEKING) return Syscall::EPERM;
     if (poll_request.event & ~EVENTS) return Syscall::EINVAL;
     head = new WatchedFd(this, fd, file, poll_request, head);
@@ -108,7 +104,6 @@ public:
     return 0;
   }
 
-  /** marking what we need to watch for within said file (requested watch or wtv) */
   int64_t modify(int fd, StrongRef<OpenFile> file, EPoll request) {
     LockGuard g{spin};
     if (request.event & ~EVENTS) return Syscall::EINVAL;
@@ -124,7 +119,6 @@ public:
     return 0;
   }
 
-  /** no longer watching this file */
   int64_t remove(int fd, StrongRef<OpenFile> file) {
     LockGuard g{spin};
     WatchedFd* prev = nullptr, *current = head;
@@ -139,7 +133,6 @@ public:
     return 0;
   }
 
-  /** return number of fd poll masks who are ready */
   int64_t poll_whos_ready(EPoll* to, int64_t byffer_capacity) {
     LockGuard g{spin};
     int64_t res = 0;
@@ -163,8 +156,7 @@ public:
         if (wf->event & ONESHOT) wf->armed = false;
       }
     }
-    // Round robin when maxevents truncates the scan; a busy head must not
-    // indefinitely starve another ready descriptor further down the list.
+    // Rotate to prevent starvation
     if (*at && res == byffer_capacity) {
       auto *rest = *at;
       *at = nullptr;

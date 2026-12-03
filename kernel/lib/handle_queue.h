@@ -100,8 +100,7 @@ public:
     }
   }
 
-  // Racy by design: a best-effort hint for fast-path optimizations, not a
-  // linearizable check.
+  // Racy hint, not a linearizable check
   bool is_empty_hint() { return count == 0; }
 
 public:

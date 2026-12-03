@@ -18,45 +18,20 @@
 #include "lib/print.h"
 #include "spin_lock.h"
 
-// A sync<T> is a coroutine that produces a value of type T and allows the
-// caller to wait for the value to be produced.
-//
-// How does it differ from async<T>?
-//  - never runs in parallel with its caller when used as recommended.
-//  - runs in the caller's context as much as possible.
-//  - reduces the number of heap operations.
-//  - eliminates context switching overhead for coroutines that don't block.
-//
-// Recomended use:
-//     sync<T> f(...) { ... }
-//
-//     auto v = co_await f(...);
-//
-// Used to create light-weight functions that can be block without the overhead
-// of creating a new thread. Optimizes for the case where the function doesn't
-// block.
+// Runs inline until suspension
 template <typename T> struct [[nodiscard]] sync {
 
   struct promise_type {
     SpinLock spin;
-    bool done{false}; // Either caller has dropped its sync object or the
-                      // coroutine has finished and produced a value. Why is it
-                      // sufficient to have a single boolean? because if one is
-                      // looking, then it's not done.
+    bool done{false}; // Caller dropped or coroutine finished
 
     std::coroutine_handle<> wakeup{
-        nullptr}; // who is waiting for the value to be produced, if any
-                  // A single value is sufficient because the sync object is not
-                  // copyable and the only way to to wait is through the sync
-                  // object.
+        nullptr};
 
-    T value{}; // the value produced by the coroutine
-               // only valid if done is true and is being checked by the caller
-               // after it has been woken up.
+    T value{}; // Valid after completion
 
     sync<T> get_return_object() { return sync<T>{this}; }
 
-    // a sync coroutine runs in its caller's context as much as possible
     std::suspend_never initial_suspend() const noexcept { return {}; }
 
     struct FinalAwaiter {
@@ -66,36 +41,24 @@ template <typename T> struct [[nodiscard]] sync {
 
       bool await_ready() const noexcept {
         promise->spin.lock();
-        // If the caller has dropped its sync object, then we can just return
-        // true and let the promise be destroyed
+        // Dropped caller permits immediate destruction
         if (promise->done) {
           promise->spin.unlock();
           return true;
         }
 
-        // Current state:
-        //    - The caller is still holding on to its sync object (done ==
-        //    false)
-        //    - The coroutine produced its value and will never run again
-        // We need to keep the promise around to give the caller a chance to get
-        // the value. Can't update the state here because await_ready is called
-        // from the coroutine's context. Just return false and let await_suspend
-        // handle the state transition.
+        // Publish completion only after suspension
         return false;
       }
       std::coroutine_handle<>
       await_suspend(std::coroutine_handle<promise_type> h) const noexcept {
-        // State:
-        //   - still holding the lock
-        //   - done == false
-        //   - value is ready
+        // Lock carried from await_ready
         ASSERT(!promise->done);
 
         promise->done = true;
 
         auto w = promise->wakeup;
         if (w) {
-          // The caller is waiting for the value
           promise->wakeup = nullptr;
           promise->spin.unlock();
           return w;
@@ -116,39 +79,30 @@ template <typename T> struct [[nodiscard]] sync {
     void return_value(const T &v) noexcept { value = v; }
   };
 
-  // NOTE: must not be `T* const` -- the move constructor below has to be able
-  // to null out a moved-from sync's pointer.
   promise_type *promise;
   sync(promise_type *p) : promise(p) { ASSERT(p != nullptr); }
 
   ~sync() {
-    // A moved-from sync must remain safely destructible.
     if (promise == nullptr)
       return;
 
     promise->spin.lock();
     if (promise->done == 0) {
-      // The coroutine has not finished yet, but the caller is dropping its sync
-      // object. We need to let the coroutine know that it can clean up the
-      // promise when it finishes.
+      // Coroutine will destroy its frame
       promise->done = 1;
       promise->spin.unlock();
     } else {
       ASSERT(promise->done == 1);
       ASSERT(promise->wakeup == nullptr);
-      // The coroutine has finished and the caller is dropping its sync object.
-      // We can clean up the promise now.
       promise->done = 2;
       promise->spin.unlock();
       std::coroutine_handle<promise_type>::from_promise(*promise).destroy();
     }
   }
 
-  // can't copy
   sync(const sync &) = delete;
   sync &operator=(const sync &) = delete;
 
-  // can move
   sync(sync &&other) noexcept : promise(other.promise) {
     other.promise = nullptr;
   }
@@ -163,8 +117,6 @@ template <typename T> struct [[nodiscard]] sync {
     ASSERT(promise);
     LockGuard g{promise->spin};
     if (promise->done == 0) {
-      // The coroutine has not finished yet, so we need to wait for it to
-      // finish.
       ASSERT(promise->wakeup == nullptr);
       promise->wakeup = h;
       return true;
@@ -179,28 +131,18 @@ template <typename T> struct [[nodiscard]] sync {
   }
 };
 
-// A sync<void> is a coroutine that produces no value and allows the caller to
-// wait for the coroutine to finish. Specialized form if sync<T> for T=void that
-// avoids the need
 
 template <> struct [[nodiscard]] sync<void> {
 
   struct promise_type {
     SpinLock spin;
-    bool done{false}; // Either caller has dropped its sync object or the
-                      // coroutine has finished and produced a value. Why is it
-                      // sufficient to have a single boolean? because if one is
-                      // looking, then it's not done.
+    bool done{false}; // Caller dropped or coroutine finished
 
     std::coroutine_handle<> wakeup{
-        nullptr}; // who is waiting for the value to be produced, if any
-                  // A single value is sufficient because the sync object is not
-                  // copyable and the only way to to wait is through the sync
-                  // object.
+        nullptr};
 
     sync<void> get_return_object() { return sync<void>{this}; }
 
-    // a sync coroutine runs in its caller's context as much as possible
     std::suspend_never initial_suspend() const noexcept { return {}; }
 
     struct FinalAwaiter {
@@ -210,36 +152,24 @@ template <> struct [[nodiscard]] sync<void> {
 
       bool await_ready() const noexcept {
         promise->spin.lock();
-        // If the caller has dropped its sync object, then we can just return
-        // true and let the promise be destroyed
+        // Dropped caller permits immediate destruction
         if (promise->done) {
           promise->spin.unlock();
           return true;
         }
 
-        // Current state:
-        //    - The caller is still holding on to its sync object (done ==
-        //    false)
-        //    - The coroutine produced its value and will never run again
-        // We need to keep the promise around to give the caller a chance to get
-        // the value. Can't update the state here because await_ready is called
-        // from the coroutine's context. Just return false and let await_suspend
-        // handle the state transition.
+        // Publish completion only after suspension
         return false;
       }
       std::coroutine_handle<>
       await_suspend(std::coroutine_handle<promise_type> h) const noexcept {
-        // State:
-        //   - still holding the lock
-        //   - done == false
-        //   - value is ready
+        // Lock carried from await_ready
         ASSERT(!promise->done);
 
         promise->done = true;
 
         auto w = promise->wakeup;
         if (w) {
-          // The caller is waiting for the value
           promise->wakeup = nullptr;
           promise->spin.unlock();
           return w;
@@ -260,39 +190,30 @@ template <> struct [[nodiscard]] sync<void> {
     void return_void() noexcept {}
   };
 
-  // NOTE: must not be `T* const` -- the move constructor below has to be able
-  // to null out a moved-from sync's pointer.
   promise_type *promise;
   sync(promise_type *p) : promise(p) { ASSERT(p != nullptr); }
 
   ~sync() {
-    // A moved-from sync must remain safely destructible.
     if (promise == nullptr)
       return;
 
     promise->spin.lock();
     if (promise->done == 0) {
-      // The coroutine has not finished yet, but the caller is dropping its sync
-      // object. We need to let the coroutine know that it can clean up the
-      // promise when it finishes.
+      // Coroutine will destroy its frame
       promise->done = 1;
       promise->spin.unlock();
     } else {
       ASSERT(promise->done == 1);
       ASSERT(promise->wakeup == nullptr);
-      // The coroutine has finished and the caller is dropping its sync object.
-      // We can clean up the promise now.
       promise->done = 2;
       promise->spin.unlock();
       std::coroutine_handle<promise_type>::from_promise(*promise).destroy();
     }
   }
 
-  // can't copy
   sync(const sync &) = delete;
   sync &operator=(const sync &) = delete;
 
-  // can move
   sync(sync &&other) noexcept : promise(other.promise) {
     other.promise = nullptr;
   }
@@ -307,8 +228,6 @@ template <> struct [[nodiscard]] sync<void> {
     ASSERT(promise);
     LockGuard g{promise->spin};
     if (promise->done == 0) {
-      // The coroutine has not finished yet, so we need to wait for it to
-      // finish.
       ASSERT(promise->wakeup == nullptr);
       promise->wakeup = h;
       return true;

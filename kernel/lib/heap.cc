@@ -74,10 +74,8 @@ void remove(uint64_t i) {
   uint64_t nextIndex = next(i);
 
   if (prevIndex == 0) {
-    /* at head */
     avail = nextIndex;
   } else {
-    /* in the middle */
     setNext(prevIndex, nextIndex);
   }
   if (nextIndex != 0) {
@@ -130,7 +128,7 @@ void init(uintptr_t base, uint32_t bytes) {
 
   KDEBUG("| heap range ? ?\n", base, base + bytes);
 
-  /* can't say new becasue we're initializing the heap */
+  // Heap unavailable during initialization
   array = (uint64_t *)base;
 
   len = bytes / 8;
@@ -234,9 +232,6 @@ void free(void *p) noexcept {
   makeAvail(idx, sz);
 }
 
-/*****************/
-/* C++ operators */
-/*****************/
 
 void *operator new(std::size_t size) {
   void *p = malloc(size);

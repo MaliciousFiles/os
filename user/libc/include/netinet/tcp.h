@@ -2,7 +2,6 @@
 
 #include <stdint.h>
 
-// TCP options (level IPPROTO_TCP), Linux's values
 
 #define TCP_NODELAY 1
 #define TCP_MAXSEG 2
@@ -29,7 +28,7 @@ enum {
   TCP_LISTEN, TCP_CLOSING
 };
 
-// Linux ABI prefix; unimplemented statistics are zero.
+// Linux ABI prefix, unsupported stats zeroed
 struct tcp_info {
   uint8_t tcpi_state, tcpi_ca_state, tcpi_retransmits, tcpi_probes;
   uint8_t tcpi_backoff, tcpi_options;

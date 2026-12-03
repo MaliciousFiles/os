@@ -1,20 +1,3 @@
-/*
- * Demo: a Minecraft-style LAN game found and joined over our UDP stack.
- *
- * Two processes play the two sides:
- *   - the "server" (parent) opens its world to LAN: it sends the same
- *     announcement Minecraft does, "[MOTD]<name>[/MOTD][AD]<port>[/AD]", to
- *     the multicast group 224.0.2.60:4445
- *   - the "client" (child) joins that group, hears the announcement, learns
- *     the server's address from recvfrom, and sends it a chat message; the
- *     server answers
- *
- * A socketpair tells the server when the client has joined, so the first
- * announcement isn't lost (a real server just announces every 1.5 seconds).
- * Each side prints only after the other side's message arrives, so the
- * output is the same on every run, and the same on Linux.
- */
-
 #include <errno.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -24,7 +7,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define GROUP 0xE000023C // 224.0.2.60, Minecraft's LAN discovery group
+#define GROUP 0xE000023C // Minecraft discovery, 224.0.2.60
 #define LAN_PORT 4445
 #define GAME_PORT 25565
 
@@ -62,7 +45,6 @@ static const char *port_text(unsigned port, char out[8]) {
   return out;
 }
 
-// The text between open and close in s (s has length len), copied into out
 static int between(const char *s, size_t len, const char *open, const char *close, char *out, size_t out_size) {
   size_t ol = strlen(open), cl = strlen(close);
   for (size_t i = 0; i + ol <= len; i++) {
@@ -101,7 +83,6 @@ static void client(int ready) {
   if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) die("IP_ADD_MEMBERSHIP");
   if (write(ready, "r", 1) != 1) die("ready");
 
-  // 1. LAN discovery: wait for the announcement
   char buf[256], motd[64], port[8];
   struct sockaddr_in server;
   socklen_t server_len = sizeof(server);
@@ -113,12 +94,10 @@ static void client(int ready) {
   say("client: found LAN world \"", motd, "\"");
   say("client: its game port is ", port, "");
 
-  // 2. Send a chat message back to the address the announcement came from
   const char *chat = "<Steve> hello!";
   say("client: sending chat: ", chat, "");
   if (sendto(fd, chat, strlen(chat), 0, SA(server), server_len) != (ssize_t)strlen(chat)) die("client sendto");
 
-  // 3. The server's answer
   n = recv(fd, buf, sizeof(buf) - 1, 0);
   if (n < 0) die("client recv");
   buf[n] = '\0';
@@ -135,13 +114,11 @@ static void server(int ready) {
   struct sockaddr_in me = inet(INADDR_ANY, GAME_PORT);
   if (bind(fd, SA(me), sizeof(me)) != 0) die("server bind");
 
-  // 1. Open to LAN: announce the world to the group
   const char *ad = "[MOTD]Priscilla's World[/MOTD][AD]25565[/AD]";
   struct sockaddr_in group = inet(GROUP, LAN_PORT);
   say("server: open to LAN, announcing to 224.0.2.60:4445", NULL, NULL);
   if (sendto(fd, ad, strlen(ad), 0, SA(group), sizeof(group)) != (ssize_t)strlen(ad)) die("server sendto");
 
-  // 2. A player's chat message arrives
   char buf[256], port[8];
   struct sockaddr_in player;
   socklen_t player_len = sizeof(player);
@@ -151,7 +128,6 @@ static void server(int ready) {
   say("server: chat from port ", port_text(ntohs(player.sin_port), port), ":");
   say("server:   ", buf, "");
 
-  // 3. Answer it
   const char *reply = "Welcome to Priscilla's World, Steve!";
   if (sendto(fd, reply, strlen(reply), 0, SA(player), player_len) != (ssize_t)strlen(reply)) die("server reply");
   close(fd);
@@ -159,17 +135,17 @@ static void server(int ready) {
 
 int main(void) {
   int sv[2];
-  // creating a socket pair for inter-process communication
+  // Wait for membership before announcing
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) die("socketpair");
   pid_t pid = fork();
   if (pid < 0) die("fork");
   if (pid == 0) {
     close(sv[0]);
-    client(sv[1]); // create the client in the child process
+    client(sv[1]);
     exit(0);
   }
   close(sv[1]);
-  server(sv[0]); // creates the parent process as the server
+  server(sv[0]);
   int status = 0;
   if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) die("client");
   say("demo: done", NULL, NULL);

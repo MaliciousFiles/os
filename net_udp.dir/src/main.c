@@ -1,11 +1,4 @@
-/*
- * UDP over loopback (and multicast as LAN discovery uses it), checked
- * against Linux's behavior: this program prints the same lines on Linux.
- *
- * A datagram sent here arrives a little later (the kernel delivers it from
- * its event loop), so a check that expects one uses a blocking recv, and a
- * check that expects none waits a moment first.
- */
+// Delivery is deferred, wait before checking absence.
 
 #include <errno.h>
 #include <netinet/in.h>
@@ -68,7 +61,6 @@ int main(void) {
             name.sin_port == 0 && name.sin_addr.s_addr == 0,
         "getsockname before bind: 0.0.0.0:0");
 
-  // binding
   struct sockaddr_in a_addr = inet(INADDR_LOOPBACK, 5000);
   check(bind(a, SA(a_addr), sizeof(a_addr)) == 0, "bind 127.0.0.1:5000");
   check(port_of(a) == 5000, "getsockname: port 5000");
@@ -80,7 +72,6 @@ int main(void) {
   int c = socket(AF_INET, SOCK_DGRAM, 0);
   check(FAILS_WITH(bind(c, SA(not_ours), sizeof(not_ours)), EADDRNOTAVAIL), "bind an address not ours: EADDRNOTAVAIL");
 
-  // datagrams
   check(sendto(b, "ping", 4, 0, SA(a_addr), sizeof(a_addr)) == 4, "sendto");
   from_len = sizeof(from);
   check(recvfrom(a, buf, sizeof(buf), 0, SA(from), &from_len) == 4 && memcmp(buf, "ping", 4) == 0,
@@ -101,14 +92,12 @@ int main(void) {
   sendto(b, "0123456789", 10, 0, SA(a_addr), sizeof(a_addr));
   check(recv(a, buf, 4, MSG_TRUNC) == 10, "MSG_TRUNC: the real length");
 
-  // sending binds an unbound socket
   check(sendto(c, "auto", 4, 0, SA(a_addr), sizeof(a_addr)) == 4, "sendto from an unbound socket");
   from_len = sizeof(from);
   check(recvfrom(a, buf, sizeof(buf), 0, SA(from), &from_len) == 4 && ntohs(from.sin_port) != 0 &&
             ntohs(from.sin_port) == port_of(c),
         "it got a port");
 
-  // connected
   check(FAILS_WITH(send(b, "x", 1, 0), EDESTADDRREQ), "send unconnected: EDESTADDRREQ");
   check(FAILS_WITH(getpeername(b, SA(name), &len), ENOTCONN), "getpeername unconnected: ENOTCONN");
   check(connect(b, SA(a_addr), sizeof(a_addr)) == 0, "connect");
@@ -127,11 +116,9 @@ int main(void) {
   check(connect(b, &unspec, sizeof(unspec)) == 0 && FAILS_WITH(getpeername(b, SA(name), &len), ENOTCONN),
         "connect AF_UNSPEC: disconnected");
 
-  // broadcast needs SO_BROADCAST
   struct sockaddr_in everyone = inet(INADDR_BROADCAST, 5000);
   check(FAILS_WITH(sendto(c, "all", 3, 0, SA(everyone), sizeof(everyone)), EACCES), "broadcast: EACCES");
 
-  // SO_REUSEADDR: two sockets on one port
   int r1 = socket(AF_INET, SOCK_DGRAM, 0), r2 = socket(AF_INET, SOCK_DGRAM, 0), one = 1;
   struct sockaddr_in shared = inet(INADDR_ANY, 6000);
   setsockopt(r1, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -139,7 +126,6 @@ int main(void) {
   check(bind(r1, SA(shared), sizeof(shared)) == 0 && bind(r2, SA(shared), sizeof(shared)) == 0,
         "SO_REUSEADDR: both bind");
 
-  // multicast, the way Minecraft's LAN discovery does it
   int listener = socket(AF_INET, SOCK_DGRAM, 0), announcer = socket(AF_INET, SOCK_DGRAM, 0);
   int value = 0;
   len = sizeof(value);
@@ -174,7 +160,6 @@ int main(void) {
   close(listener);
   close(announcer);
 
-  // the port is free again once its socket is closed
   int again = socket(AF_INET, SOCK_DGRAM, 0);
   check(bind(again, SA(a_addr), sizeof(a_addr)) == 0, "port free after close");
   close(again);

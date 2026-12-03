@@ -23,8 +23,7 @@
 #define SEEK_CUR 1
 #define SEEK_END 2
 
-// Makes system call n with up to six arguments (pass 0 for the ones it
-// doesn't take). Returns its result, or -1 with errno set if it failed.
+// Unused arguments must be zero
 long syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5);
 
 ssize_t read(int fd, void *buf, size_t count);
@@ -56,8 +55,6 @@ int execveat(int dirfd, const char *path, char *const argv[],
 struct rusage;
 pid_t wait4(pid_t pid, int *status, int options, struct rusage *rusage);
 
-// Reboots the machine (the kernel shuts down). Not for programs to call
-// casually.
 int reboot(int magic1, int magic2, int command, void *argument);
 
 int sched_yield(void);

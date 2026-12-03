@@ -3,7 +3,6 @@
 #include <stdint.h>
 #include <sys/socket.h>
 
-// IPv4 addresses, Linux's values
 
 typedef uint16_t in_port_t;
 typedef uint32_t in_addr_t;
@@ -21,7 +20,7 @@ struct sockaddr_in {
 
 #define INADDR_ANY ((in_addr_t)0x00000000)
 #define INADDR_BROADCAST ((in_addr_t)0xffffffff)
-#define INADDR_LOOPBACK ((in_addr_t)0x7f000001) // host byte order, like Linux
+#define INADDR_LOOPBACK ((in_addr_t)0x7f000001) // Host byte order
 
 #define IPPROTO_IP 0
 #define IPPROTO_ICMP 1

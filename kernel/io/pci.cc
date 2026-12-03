@@ -27,8 +27,7 @@ constexpr uint32_t HEADER_TYPE = 0x0C;      // byte 2 of the register
 constexpr uint32_t MULTI_FUNCTION = 1 << 23;
 constexpr uint32_t BAR0 = 0x10;
 
-// Makes the address write and the data access one step.
-//   Q: What could another core do between the two port accesses without it?
+// Serialize address selection with data access
 static SpinLock config_lock{};
 
 Function::Function(uint32_t bus, uint32_t device, uint32_t function)
@@ -51,10 +50,6 @@ void Function::write(uint32_t offset, uint32_t value) const {
   outl(CONFIG_DATA, value);
 }
 
-// Reads BAR n's address and measures its size.
-//   Q: How does writing all ones reveal the size?
-//   Q: Why is memory decoding off while the BAR holds all ones?
-//   Q: Why is only the low half of the COMMAND register written?
 Bar Function::bar(uint32_t n) const {
   ASSERT(n < 6);
   const uint32_t offset = BAR0 + 4 * n;

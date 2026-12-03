@@ -31,8 +31,6 @@ static_assert(offsetof(impl::TCB, context) == 0);
 
 namespace impl {
 
-// Defaults for files that do not support read or write. Defining them here
-// also gives OpenFile its vtable (read is its key function).
 sync<uint64_t> OpenFile::read(char *, uint64_t) { co_return Syscall::EINVAL; }
 sync<uint64_t> OpenFile::write(char *, uint64_t) { co_return Syscall::EINVAL; }
 bool current_thread_dead() {
@@ -104,7 +102,7 @@ async<void> run_close_cleanup(StrongRef<OpenFile> f) { co_await f->close_cleanup
 void spawn_close_cleanup(StrongRef<OpenFile> f) { run_close_cleanup(f); }
 
 void poll_sleepers() {
-    // unlink under the lock, fire outside it
+    // Fire outside timer lock
     TimerNode *expired = nullptr;
     {
         LockGuard g{sleep_lock};
@@ -121,7 +119,7 @@ void poll_sleepers() {
     }
     while (expired) {
         auto *n = expired;
-        expired = n->next; // before fire(): a woken sleeper's node goes away
+        expired = n->next; // fire may destroy node
         n->fire();
     }
 }

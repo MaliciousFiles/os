@@ -74,8 +74,7 @@ bool Shootdown::await_ready() {
 
 bool Shootdown::await_suspend(std::coroutine_handle<void> h) {
   waiter_.add(h);
-  // The extra count keeps a fast core from resuming us before we're done
-  // posting.
+  // Prevent resumption before posting completes
   pending_.set(Sys::core_count);
   Mailbox *const mine = &CCB::current()->tlb_mailbox;
   for (uint64_t i = 0; i < Sys::core_count; i++) {
@@ -83,8 +82,7 @@ bool Shootdown::await_suspend(std::coroutine_handle<void> h) {
       mailboxes[i]->push(new Node{this, nullptr});
     }
   }
-  // x2APIC MSR writes aren't serializing, make sure the other cores can see
-  // the requests before the IPI gets there
+  // Publish requests before nonserializing x2APIC write
   asm volatile("mfence; lfence" ::: "memory");
   // fixed delivery, assert, all excluding self
   Msr::InterruptCommandRegister().write((3 << 18) | (1 << 14) | VECTOR);

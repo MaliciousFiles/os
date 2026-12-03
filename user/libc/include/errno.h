@@ -13,8 +13,6 @@
 
 #pragma once
 
-// errno: the error of the calling thread's last failed call (each thread
-// has its own)
 int *__errno_location(void);
 #define errno (*__errno_location())
 

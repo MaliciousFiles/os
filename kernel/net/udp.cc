@@ -1,24 +1,4 @@
-/*
- * UDP (RFC 768): AF_INET, SOCK_DGRAM.
- *
- * A UDP socket is an address (IPv4 address + port) and a queue of received
- * datagrams. Sending wraps the bytes in an 8-byte header and hands them to
- * IPv4. Receiving (udp_input) finds the socket bound to the datagram's
- * destination port and queues it there. Datagrams are delivered whole or not
- * at all, with no ordering, retransmission or connection.
- *
- * Multicast (Minecraft's LAN discovery sends to 224.0.2.60:4445): a socket
- * joins a group (IP_ADD_MEMBERSHIP), then any socket bound to the group's
- * port gets the group's datagrams. Sending to a group also delivers a copy
- * on this host (IP_MULTICAST_LOOP, on by default).
- *
- * Locks, in this order: table_lock (every socket's address, connection and
- * memberships, and the list of sockets) -> a socket's own lock (its receive
- * queue) -> its poll queue. Nothing takes table_lock with a socket lock held.
- *
- * Not here yet: ICMP errors (a connected socket hearing "port unreachable"
- * would get ECONNREFUSED), IPv6, and IP fragmentation/reassembly.
- */
+// Acquire table, socket, then poll locks.
 
 #include "async/event.h"
 #include "machine/machine.h"
@@ -37,7 +17,7 @@ struct [[gnu::packed]] UdpHeader {
   uint16_t src_port; // big-endian, like the rest
   uint16_t dst_port;
   uint16_t length;   // header + payload
-  uint16_t checksum; // 0: none (allowed over IPv4)
+  uint16_t checksum; // Zero disables checksum
 };
 static_assert(sizeof(UdpHeader) == 8);
 
@@ -45,12 +25,9 @@ constexpr uint16_t EPHEMERAL_FIRST = 32768; // Linux's default range
 constexpr uint16_t EPHEMERAL_LAST = 60999;
 constexpr uint32_t MAX_GROUPS = 8;          // memberships per socket
 constexpr int DEFAULT_RCVBUF = 212992;      // Linux's default
-// What a queued datagram counts against the receive buffer: the frame it
-// holds, however small it is (so tiny datagrams can't pin unbounded memory)
+// Charge whole frames, even for tiny datagrams
 constexpr uint64_t DATAGRAM_COST = FRAME_SIZE;
 
-// A received datagram waiting in a socket's queue. The packet's data is the
-// payload (the headers are stripped).
 struct Datagram {
   Datagram *next = nullptr;
   UniqueRef<Packet> packet;
@@ -78,13 +55,13 @@ NetIf *netif_with_addr(Ipv4Addr addr) {
 }
 
 class UdpSocket final : public NetSockFile {
-  // --- under table_lock ---
+  // Guarded by table_lock
   UdpSocket *prev_socket = nullptr;
   UdpSocket *next_socket = nullptr;
   bool bound = false;
   bool listed = true;
   bool address_only = false;
-  bool reuse_addr = false; // SO_REUSEADDR / SO_REUSEPORT as they were at bind
+  bool reuse_addr = false; // Reuse policy at bind time
   bool reuse_port = false;
   Ipv4Addr local_addr = IPV4_ANY;
   uint16_t local_port = 0;
@@ -97,7 +74,7 @@ class UdpSocket final : public NetSockFile {
   } groups[MAX_GROUPS];
   uint32_t group_count = 0;
 
-  // --- under lock ---
+  // Guarded by lock
   SpinLock lock;
   Datagram *head = nullptr;
   Datagram *tail = nullptr;
@@ -115,8 +92,7 @@ public:
     all_sockets = this;
   }
 
-  // The first thing it does is take table_lock: udp_input, which delivers
-  // to sockets while holding it, never sees one half destroyed.
+  // Serialize destruction with udp_input
   ~UdpSocket() override {
     detach();
     while (head) {
@@ -152,9 +128,6 @@ public:
     return 0;
   }
 
-  // ------------------------------------------------------------------
-  // Addresses: bind, connect, names
-  // ------------------------------------------------------------------
 
   sync<int64_t> bind(const SockAddr &sa) override {
     Ipv4Addr addr;
@@ -162,7 +135,6 @@ public:
     if (auto error = to_inet(sa, addr, port)) co_return error;
     NetOptions ip;
     { LockGuard g{net_options_lock}; ip = net_options; }
-    // the address has to be ours (or any, or a group to receive from)
     if (!ip.freebind && addr != IPV4_ANY && !is_loopback(addr) && !is_multicast(addr) && addr != IPV4_BROADCAST &&
         netif_with_addr(addr) == nullptr)
       co_return Syscall::EADDRNOTAVAIL;
@@ -194,8 +166,6 @@ public:
     co_return 0;
   }
 
-  // Sets the default destination (and only accepts datagrams from it).
-  // AF_UNSPEC undoes that.
   sync<int64_t> connect(const SockAddr &sa, bool) override {
     if (sa.family() == AF_UNSPEC) {
       LockGuard g{table_lock};
@@ -214,7 +184,6 @@ public:
     if (!bound) {
       if (auto error = autobind_locked()) co_return error;
     }
-    // like Linux: the socket now has a definite source address
     if (local_addr == IPV4_ANY) local_addr = r.src;
     connected = true;
     peer_addr = addr;
@@ -239,7 +208,7 @@ public:
     if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) return Syscall::EINVAL;
     {
       LockGuard g{table_lock};
-      if (!connected) return Syscall::ENOTCONN; // like Linux
+      if (!connected) return Syscall::ENOTCONN;
     }
     LockGuard g{lock};
     if (how != SHUT_WR) read_shut = true;
@@ -249,9 +218,6 @@ public:
     return 0;
   }
 
-  // ------------------------------------------------------------------
-  // Sending
-  // ------------------------------------------------------------------
 
   sync<int64_t> sendto(const IoBuffer &data, uint64_t len, int, const SockAddr *dest) override {
     if (len + sizeof(UdpHeader) > Packet::MAX_PAYLOAD) co_return Syscall::EMSGSIZE;
@@ -296,10 +262,10 @@ public:
       src_port = local_port;
     }
 
-    if (dst == IPV4_BROADCAST && !broadcast) co_return Syscall::EACCES; // like Linux: needs SO_BROADCAST
+    if (dst == IPV4_BROADCAST && !broadcast) co_return Syscall::EACCES;
     if (dst == IPV4_ANY) dst = IPV4_LOOPBACK;
 
-    // Pick the interface and source address now: the checksum covers them
+    // Resolve source before checksumming
     NetIf *via = nullptr;
     if (is_multicast(dst) && mc_if != IPV4_ANY) {
       via = netif_with_addr(mc_if);
@@ -321,7 +287,7 @@ public:
     h->checksum = sum ? sum : 0xFFFF; // 0 would mean "no checksum"
 
     uint8_t out_ttl = uint8_t(is_multicast(dst) ? send_mc_ttl : send_ttl);
-    // the local copy of a multicast (unless it's going out on loopback anyway)
+    // Avoid duplicate loopback delivery
     if (is_multicast(dst) && loop && !r.netif->is_loopback()) {
       Route local{&loopback(), dst, src, netif_gen()};
       ip_output(copy_of(*packet.operator->()), local, src, dst, PROTO_UDP, out_ttl, ip.tos, ip.options, ip.options_len);
@@ -330,9 +296,6 @@ public:
     co_return int64_t(len);
   }
 
-  // ------------------------------------------------------------------
-  // Receiving
-  // ------------------------------------------------------------------
 
   sync<int64_t> recvfrom(IoBuffer &data, uint64_t len, int flags, SockAddr *src) override {
     uint64_t deadline = 0;
@@ -367,7 +330,7 @@ public:
     }
     Datagram *d = head;
     uint64_t size = d->packet->length();
-    uint64_t copy = size < len ? size : len; // the rest of a long datagram is lost
+    uint64_t copy = size < len ? size : len;
     data.write(0, d->packet->data(), copy);
     if (src) *src = from_inet(d->src, d->src_port);
     if (!(flags & MSG_PEEK)) {
@@ -385,8 +348,7 @@ public:
     return mask_locked();
   }
 
-  // Queues a datagram that arrived for this socket. Called by udp_input with
-  // table_lock held.
+  // table_lock held
   void deliver(UniqueRef<Packet> packet, Ipv4Addr src, uint16_t src_port) {
     int rcvbuf;
     {
@@ -395,7 +357,7 @@ public:
     }
     LockGuard g{lock};
     if (read_shut) return;
-    if (queued + DATAGRAM_COST > uint64_t(rcvbuf)) return; // full: UDP drops
+    if (queued + DATAGRAM_COST > uint64_t(rcvbuf)) return;
     auto *d = new Datagram{.next = nullptr, .packet = packet, .src = src, .src_port = src_port};
     if (tail) tail->next = d;
     else head = d;
@@ -405,8 +367,7 @@ public:
     poll_queue.notify(mask_locked());
   }
 
-  // How well this socket matches a datagram to dst:dst_port from
-  // src:src_port: -1 not at all, more is more specific. table_lock held.
+  // table_lock held, higher score wins
   int match_locked(Ipv4Addr dst, uint16_t dst_port, Ipv4Addr src, uint16_t src_port) const {
     if (!bound || local_port != dst_port) return -1;
     int score = 0;
@@ -430,9 +391,6 @@ public:
 
   UdpSocket *next() const { return next_socket; }
 
-  // ------------------------------------------------------------------
-  // Options
-  // ------------------------------------------------------------------
 
   int64_t membership(Ipv4Addr group, NetIf *netif, bool join) override {
     LockGuard g{table_lock};
@@ -446,7 +404,7 @@ private:
     return mask;
   }
 
-  // Would binding addr:port clash with another socket? table_lock held.
+  // table_lock held
   bool conflicts_locked(Ipv4Addr addr, uint16_t port) const {
     for (UdpSocket *s = all_sockets; s; s = s->next_socket) {
       if (s == this || !s->bound || s->local_port != port) continue;
@@ -458,7 +416,7 @@ private:
     return false;
   }
 
-  // An unused port from the ephemeral range, or 0. table_lock held.
+  // table_lock held, zero on exhaustion
   uint16_t free_ephemeral_port_locked() {
     uint32_t range;
     { LockGuard g{net_options_lock}; range = net_options.local_port_range; }
@@ -477,17 +435,16 @@ private:
     return 0;
   }
 
-  // Sending or connecting before bind binds to any address, a free port
   int64_t autobind_locked() {
     uint16_t port = free_ephemeral_port_locked();
-    if (port == 0) return Syscall::EAGAIN; // like Linux, out of ports
+    if (port == 0) return Syscall::EAGAIN;
     address_only = false;
     local_port = port;
     bound = true;
     return 0;
   }
 
-  // Is group joined on netif by any socket (besides skip)? table_lock held.
+  // table_lock held
   static bool host_joined_locked(Ipv4Addr group, NetIf *netif, const UdpSocket *skip) {
     for (UdpSocket *s = all_sockets; s; s = s->next_socket) {
       if (s == skip) continue;
@@ -500,7 +457,7 @@ private:
 
   int64_t join_locked(Ipv4Addr group, NetIf *netif) {
     for (uint32_t i = 0; i < group_count; i++) {
-      if (groups[i].group == group && groups[i].netif == netif) return Syscall::EADDRINUSE; // like Linux
+      if (groups[i].group == group && groups[i].netif == netif) return Syscall::EADDRINUSE;
     }
     if (group_count == MAX_GROUPS) return Syscall::ENOBUFS;
     if (!host_joined_locked(group, netif, this)) netif->multicast_changed(group, true);
@@ -520,13 +477,11 @@ private:
     return Syscall::EADDRNOTAVAIL;
   }
 
-  // m is no longer in this socket's list: tell the interface if nobody else has it
   void leave_locked(Membership m) {
     if (!host_joined_locked(m.group, m.netif, this)) m.netif->multicast_changed(m.group, false);
   }
 };
 
-// IPv4 hands up every UDP datagram here (on the event loop)
 void udp_input(UniqueRef<Packet> packet, const Ipv4Info &info) {
   if (packet->length() < sizeof(UdpHeader)) return;
   auto *h = (UdpHeader *)packet->data();
@@ -535,7 +490,7 @@ void udp_input(UniqueRef<Packet> packet, const Ipv4Info &info) {
   packet->truncate(length);
   if (h->checksum != 0 &&
       checksum_finish(checksum_add(packet->data(), length, pseudo_header_sum(info.src, info.dst, PROTO_UDP, length))) != 0)
-    return; // corrupted
+    return;
   uint16_t src_port = ntoh16(h->src_port);
   uint16_t dst_port = ntoh16(h->dst_port);
   packet->strip(sizeof(UdpHeader));
@@ -543,10 +498,8 @@ void udp_input(UniqueRef<Packet> packet, const Ipv4Info &info) {
   LockGuard g{table_lock};
 
   if (is_multicast(info.dst) || info.dst == IPV4_BROADCAST) {
-    // Every socket bound to the port gets a copy: of a multicast, only if
-    // this host joined the group (like Linux's default, IP_MULTICAST_ALL).
-    // A copy that came back through loopback counts as joined on any
-    // interface.
+    // IP_MULTICAST_ALL includes other sockets' memberships.
+    // Loopback membership matches any interface.
     if (is_multicast(info.dst)) {
       bool joined = false;
       for (UdpSocket *s = all_sockets; s && !joined; s = s->next()) joined = s->joined_locked(info.dst);
@@ -554,7 +507,6 @@ void udp_input(UniqueRef<Packet> packet, const Ipv4Info &info) {
     }
     UdpSocket *last = nullptr;
     for (UdpSocket *s = all_sockets; s; s = s->next()) {
-      // a socket bound to the group address (or any) listens to it
       if (s->match_locked(info.dst, dst_port, info.src, src_port) < 0) continue;
       if (last) last->deliver(copy_of(*packet.operator->()), info.src, src_port);
       last = s;
@@ -563,7 +515,7 @@ void udp_input(UniqueRef<Packet> packet, const Ipv4Info &info) {
     return;
   }
 
-  // Unicast: the one most specific socket
+  // Most specific unicast match wins
   UdpSocket *best = nullptr;
   int best_score = -1;
   for (UdpSocket *s = all_sockets; s; s = s->next()) {
@@ -574,7 +526,6 @@ void udp_input(UniqueRef<Packet> packet, const Ipv4Info &info) {
     }
   }
   if (best) best->deliver(packet, info.src, src_port);
-  // else: ICMP port unreachable, once there's ICMP
 }
 
 [[maybe_unused]] const RegisterSocketType udp_socket{AF_INET, SOCK_DGRAM, UdpSocket::create, nullptr};

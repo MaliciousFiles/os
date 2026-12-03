@@ -1,6 +1,3 @@
-/* Plain HTTP over TCP: no DNS, TLS, redirects, or HTTP parsing.
- * The raw response goes to stderr (http_google.debug); stdout is the .ok test.
- */
 #include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
@@ -24,8 +21,8 @@ int main(void) {
 
   struct sockaddr_in server = {
       .sin_family = AF_INET,
-      .sin_port = htons(80),
-      .sin_addr = {htonl((104u << 24) | (20u << 16) | (23u << 8) | 154u)},
+      .sin_port = htons(80), // web is port 80
+      .sin_addr = {htonl((104u << 24) | (20u << 16) | (23u << 8) | 154u)}, // http://104.20.23.154
   };
   if (connect(fd, (struct sockaddr *)&server, sizeof(server)) < 0)
     fail("FAIL: connect");
@@ -35,7 +32,7 @@ int main(void) {
       "GET / HTTP/1.1\r\n"
       "Host: example.com\r\n"
       "Connection: close\r\n"
-      "\r\n";
+      "\r\n"; // symple HTTP request bytestream
   size_t sent = 0;
   while (sent < sizeof(request) - 1) {
     ssize_t n = send(fd, request + sent, sizeof(request) - 1 - sent, MSG_NOSIGNAL);
@@ -46,16 +43,16 @@ int main(void) {
 
   // Any HTTP status (including a redirect/error) demonstrates HTTP transport.
   char buffer[1024];
-  if (recv(fd, buffer, 5, MSG_WAITALL) != 5 || memcmp(buffer, "HTTP/", 5) != 0)
+  if (recv(fd, buffer, 5, MSG_WAITALL) != 5 || memcmp(buffer, "HTTP/", 5) != 0) // make sure we're getting an HTTP response
     fail("FAIL: expected an HTTP response");
   write(2, buffer, 5);
   ssize_t n;
-  while ((n = recv(fd, buffer, sizeof(buffer), 0)) > 0)
+  while ((n = recv(fd, buffer, sizeof(buffer), 0)) > 0) // use the buffer to transport everything to stderr (debug)
     write(2, buffer, n);
   if (n < 0) fail("FAIL: recv");
 
   close(fd);
-  puts("received HTTP response (see http_google.debug)");
+  puts("received HTTP response (see http_example.debug)");
   puts("done");
   return 0;
 }

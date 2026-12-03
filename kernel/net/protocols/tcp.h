@@ -23,7 +23,7 @@ struct TcpHeader {
     uint32_t seq_num;
     uint32_t ack_num;
     // bitfields are LSB-first
-    uint8_t reserved : 4; // should be zeroed for now
+    uint8_t reserved : 4;
     uint8_t data_off : 4;
     bool fin : 1;
     bool syn : 1;
@@ -36,7 +36,6 @@ struct TcpHeader {
     uint16_t window;
     uint16_t checksum;
     uint16_t urg_ptr;
-    // options
 };
 #pragma pack(pop)
 static_assert(sizeof(TcpHeader) == 20);
@@ -57,21 +56,20 @@ public:
 
     struct TwoHash {
         Ipv4Addr src_ip; uint16_t src_port;
-        [[nodiscard]] static uint64_t hash(TwoHash th) { // 1:1
+        [[nodiscard]] static uint64_t hash(TwoHash th) {
             return ((uint64_t)th.src_ip << 16) | th.src_port;
         }
         bool operator==(const TwoHash &o) const { return src_ip == o.src_ip && src_port == o.src_port; }
     };
     struct FourHash {
         Ipv4Addr src_ip; uint16_t src_port; Ipv4Addr dst_ip; uint16_t dst_port;
-        [[nodiscard]] static uint64_t hash(FourHash fh) { // not 1:1
+        [[nodiscard]] static uint64_t hash(FourHash fh) {
             uint64_t a = ((uint64_t)fh.src_ip << 32) | fh.dst_ip;
             uint64_t b = ((uint64_t)fh.src_port << 16) | fh.dst_port;
 
-            // Mix the 32-bit part into the 64-bit part using golden ratio constants
             uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ULL);
 
-            // SplitMix64 finalizer for strong avalanche across all 64 bits
+            // SplitMix64 finalizer
             h ^= h >> 30;
             h *= 0xbf58476d1ce4e5b9ULL;
             h ^= h >> 27;
@@ -90,8 +88,8 @@ private:
 
     State state = CLOSE;
 
-    bool child = false; // outlives parent
-    WeakRef<OpenFile> parent{}; // our listener
+    bool child = false;
+    WeakRef<OpenFile> parent{};
     bool explicit_bind = false;
     TwoHash explicit_key{};
     uint64_t connection_epoch = 0;
@@ -105,7 +103,7 @@ private:
     Ipv4Addr dst_ip = 0;
     uint16_t dst_port = 0;
 
-    // key in bindings (src_ip may be narrowed later)
+    // Binding survives source address narrowing
     TwoHash bound_key{};
     bool bound = false; // in bindings
     StrongRef<OpenFile> bind_next{}, listen_next{};
@@ -115,12 +113,11 @@ private:
     bool binding_conflict(uint16_t port, Ipv4Addr ip, bool listening);
     void unlink_listener();
 
-    // teardown
-    bool fin_pending = false; // close()/SHUT_WR: FIN goes after the queued data
+    bool fin_pending = false; // FIN follows queued data
     bool fin_sent = false;    // FIN in [snd_una, snd_nxt)
-    bool fin_ever = false;    // FIN sent at least once (at snd_max - 1)
-    bool rcv_fin = false;     // their FIN arrived (in order)
-    bool rd_shut = false;     // SHUT_RD: discard incoming data
+    bool fin_ever = false;    // FIN at snd_max - 1
+    bool rcv_fin = false;     // In-order FIN received
+    bool rd_shut = false;
     bool orphaned = false;    // no fds left
 
     static bool seq_eq(uint32_t a, uint32_t b) { return a == b; }
@@ -128,7 +125,7 @@ private:
     static bool seq_le(uint32_t a, uint32_t b) { return (int32_t)(a - b) <= 0; }
     static bool seq_ge(uint32_t a, uint32_t b) { return (int32_t)(a - b) >= 0; }
 
-    // guards state, seq vars, send/receive sides
+    // Guards connection state and queues
     SpinLock tcb_lock{};
 
     uint32_t snd_una = 0; // oldest unacknowledged sequence number
@@ -136,16 +133,16 @@ private:
     uint32_t snd_wnd = 0; // peer's advertised window
     uint32_t snd_wl1 = 0, snd_wl2 = 0;
     uint32_t rcv_nxt = 0; // next sequence number we expect
-    uint8_t rcv_scale = 7, snd_scale = 0; // up to 4 MiB receive buffers
+    uint8_t rcv_scale = 7, snd_scale = 0;
     bool scale_offered = false, scale_enabled = false, peer_syn_seen = false;
 
     bool snd_urgent = false;
-    uint32_t snd_urg_end = 0; // BSD/Linux: pointer is one byte past the urgent byte
+    uint32_t snd_urg_end = 0; // One past urgent byte
     bool urg_valid = false, urg_ready = false, urg_consumed = false;
     uint32_t urg_seq = 0, read_seq = 0;
     uint8_t urg_byte = 0;
     struct UrgSkip { uint32_t seq; UrgSkip *next; };
-    UrgSkip *urg_skips = nullptr; // bytes already consumed through MSG_OOB
+    UrgSkip *urg_skips = nullptr; // Consumed through MSG_OOB
     uint32_t urg_skip_count = 0;
     void clear_urgent();
     void note_urgent(const TcpHeader &h);
@@ -155,37 +152,35 @@ private:
     uint64_t read_normal(IoBuffer &data, uint64_t at, uint64_t n, bool peek, bool &boundary);
     void negotiate_scale(const SegOptions &opts);
 
-    // congestion control (NewReno, RFC 5681/6582), bytes
-    uint32_t snd_max = 0;       // highest snd_nxt sent; RTO rewinds snd_nxt to snd_una
+    // NewReno windows in bytes
+    uint32_t snd_max = 0;       // High-water mark across retransmissions
     uint32_t cwnd = 0;
     uint32_t ssthresh = ~0u;
-    uint32_t bytes_acked = 0;   // congestion avoidance: +1 MSS per cwnd acked
+    uint32_t bytes_acked = 0;   // Toward next cwnd increase
     uint32_t dupacks = 0;
     bool in_recovery = false;
-    uint32_t recover = 0;       // snd_max when recovery / the last RTO started
-    uint64_t last_send = 0;     // restart after idle
+    uint32_t recover = 0;       // snd_max at recovery start
+    uint64_t last_send = 0;
     uint32_t initial_cwnd() const { return 10 * snd_mss; } // RFC 6928
 
     void init_iss() { snd_una = snd_nxt = snd_max = recover = (uint32_t)random(); }
 
-    // RCV.NXT <= seq < RCV.NXT + RCV.WND
     bool seq_in_win(uint32_t seq) const { return seq_ge(seq, rcv_nxt) && seq_lt(seq, buf_right_edge); }
-    // SND.UNA < ack <= highest sequence sent
     bool ack_acceptable(uint32_t ack) const { return seq_lt(snd_una, ack) && seq_le(ack, snd_max); }
 
-    Event state_change{}; // any state transition
+    Event state_change{};
 
-    // retransmission (RFC 6298); times in TSC ticks
+    // RFC 6298, TSC ticks
     static uint64_t ms_to_tsc(uint64_t ms) { return ms * Sys::tsc_hz / 1000; }
     uint64_t rto = ms_to_tsc(1000);
     uint64_t srtt = 0, rttvar = 0;
     bool has_rtt = false;
-    bool rtt_timing = false; // timing one segment: acked once ack >= rtt_seq
+    bool rtt_timing = false;
     uint32_t rtt_seq = 0;
     uint64_t rtt_start = 0;
     uint64_t rto_due = 0;    // 0 = off
     uint64_t close_due = 0;  // TIME_WAIT, orphaned FIN_WAIT2
-    uint64_t linger_due = 0; // SO_LINGER timeout; set to 0 when it fires
+    uint64_t linger_due = 0; // Cleared on timeout
     uint64_t dack_due = 0;   // delayed ACK
     uint64_t ka_due = 0;     // keepalive
     uint64_t wait_due = 0;
@@ -204,20 +199,20 @@ private:
     TimedWait *waiters = nullptr;
     void update_wait_due(); // tcb_lock held
 
-    uint32_t unacked_bytes = 0; // in-order bytes received since our last ACK
-    uint64_t last_rcv = 0;      // last segment from the peer
+    uint32_t unacked_bytes = 0; // Received since last ACK
+    uint64_t last_rcv = 0;
     uint32_t ka_probes = 0;
     uint32_t rto_retries = 0;
-    uint64_t rto_first = 0; // first send of the data being retried (TCP_USER_TIMEOUT)
+    uint64_t rto_first = 0; // First send before retries
 
-    // one kernel timer per socket, lazily rearmed to the earliest *_due
+    // One timer for earliest deadline
     struct TcpTimer final : impl::TimerNode {
         TcpSocketFile *sock = nullptr;
         void fire() override;
     } timer_node{};
-    bool timer_pending = false;     // queued, or fired and run_timer not done yet
-    uint64_t timer_at = 0;          // where it's queued
-    StrongRef<OpenFile> timer_ref{}; // keeps us alive while pending
+    bool timer_pending = false;     // Queued or running
+    uint64_t timer_at = 0;
+    StrongRef<OpenFile> timer_ref{}; // Pins socket until completion
     static async<void> run_timer(StrongRef<OpenFile> ref);
 
     static constexpr uint16_t DEFAULT_MSS = 536;
@@ -225,7 +220,6 @@ private:
     uint32_t snd_mss = DEFAULT_MSS; // min(peer's, ours)
     uint32_t peer_mss = DEFAULT_MSS;
 
-    // MTU - IPv4 - TCP headers
     uint16_t route_mss() {
         if (!cur_route.netif) return DEFAULT_MSS;
         uint32_t mtu = std::min<uint32_t>(cur_route.netif->mtu, 65535);
@@ -234,30 +228,27 @@ private:
         return tcp_options.maxseg ? std::min<uint32_t>(mss, tcp_options.maxseg) : mss;
     }
 
-    uint32_t payload_mss(); // peer MSS, route MTU, IP options, packet capacity
+    uint32_t payload_mss();
 
-    // 0 = absent
     static bool parse_options(const uint8_t *p, uint32_t len, SegOptions &out);
 
     // listener side, aq_lock
     uint32_t backlog_length = 0;
     bool accepting = false; // listen() until close
     uint32_t syn_queue_len = 0;    // children in SYN_RECV
-    uint32_t accept_queue_len = 0; // established children waiting for accept()
+    uint32_t accept_queue_len = 0;
     SpinLock aq_lock{};
     StrongRef<OpenFile> aq_head{}; // owning chain via aq_next
     TcpSocketFile *aq_tail = nullptr;
     Event aq_push{};
 
-    // child side
     StrongRef<OpenFile> aq_next{};
 
-    // receive side
     static constexpr uint64_t MAX_RCVBUF = 4 * 1024 * 1024;
-    static constexpr uint32_t MAX_WIRE_WND = 65535; // no window scaling yet
+    static constexpr uint32_t MAX_WIRE_WND = 65535;
     ByteQueue rcv_queue{MAX_RCVBUF}; // limit is buf_limit
     int buf_limit = 0;
-    uint32_t buf_right_edge = 0; // last advertised RCV.NXT + RCV.WND
+    uint32_t buf_right_edge = 0; // Last advertised window end
     Event has_data{};
 
     // out-of-order, sorted by seq
@@ -265,11 +256,10 @@ private:
     OooSegment *ooo_head = nullptr;
     uint32_t ooo_count = 0;
 
-    // send side
     static constexpr uint64_t MAX_SNDBUF = 4 * 1024 * 1024;
     ByteQueue snd_queue{MAX_SNDBUF}; // starts at snd_una
     int snd_limit = 0;
-    Event has_space{}; // also: handshake done
+    Event has_space{}; // Also wakes after handshake
 
     bool was_connected = false;
 
@@ -315,23 +305,22 @@ private:
             if (tcp_options.window_clamp) free_space = std::min<uint32_t>(free_space, std::max(tcp_options.window_clamp, 1152));
         }
 
-        // don't open the window for tiny increments
+        // Avoid silly window syndrome
         uint32_t sws_thresh = std::min<uint32_t>(rcv_mss, buf_limit / 2);
         if (free_space < sws_thresh) free_space = 0;
 
-        // never move the right edge backward
+        // Preserve advertised window
         uint32_t old_wnd = ((int32_t)(buf_right_edge - rcv_nxt) > 0) ? (buf_right_edge - rcv_nxt) : 0;
         uint8_t shift = !syn && scale_enabled ? rcv_scale : 0;
         uint32_t wnd = std::min(std::max(free_space, old_wnd), MAX_WIRE_WND << shift);
         auto wire_wnd = uint16_t(wnd >> shift);
-        buf_right_edge = rcv_nxt + (uint32_t(wire_wnd) << shift); // scaling can round down < one quantum
+        buf_right_edge = rcv_nxt + (uint32_t(wire_wnd) << shift);
 
         return wire_wnd;
     }
 
     int64_t transmit(UniqueRef<Packet> packet);
 
-    // only way to create one: sets self
     static StrongRef<OpenFile> make_socket(TcpSocketFile *&out) {
         out = new TcpSocketFile{};
         StrongRef ref{(OpenFile*)out};
@@ -353,9 +342,7 @@ private:
 
     enum Flags : uint8_t { CWR = 1, ECE = 2, URG = 4, ACK = 8, PSH = 16, RST = 32, SYN = 64, FIN = 128 };
     // caller holds tcb_lock
-    // - prepare_packet advances snd_nxt; _at doesn't (resends)
-    // - payload: packet holding the data, header gets prepended
-    // - mss != 0: add MSS option
+    // _at preserves snd_nxt for retransmission
     UniqueRef<Packet> prepare_packet(uint8_t flags, UniqueRef<Packet> payload = {}, uint16_t mss = 0);
     UniqueRef<Packet> prepare_packet_at(uint32_t seq, uint8_t flags, UniqueRef<Packet> payload = {}, uint16_t mss = 0);
     static UniqueRef<Packet> build_segment(Ipv4Addr src_ip, uint16_t src_port, Ipv4Addr dst_ip, uint16_t dst_port,
@@ -387,7 +374,6 @@ private:
     void keepalive_changed();
     void ka_rearm(uint64_t from);
     void on_keepalive(uint64_t now);
-    // bytes of snd_queue in flight (snd_nxt - snd_una minus an unacked FIN)
     uint32_t data_in_flight() const {
         uint32_t flight = snd_nxt - snd_una;
         return flight - (fin_sent && flight ? 1 : 0);
@@ -425,7 +411,7 @@ public:
 
     static int64_t create(int type, int protocol, StrongRef<OpenFile> &out) {
         if (type != SOCK_STREAM) return Syscall::EPROTONOSUPPORT;
-        if (protocol != 0 && protocol != PROTO_TCP) return Syscall::EPROTONOSUPPORT; // 0 defaults to normal TCP
+        if (protocol != 0 && protocol != PROTO_TCP) return Syscall::EPROTONOSUPPORT;
 
         TcpSocketFile *sock;
         out = make_socket(sock);
@@ -455,7 +441,6 @@ public:
 
 protected:
     struct TcpOptions {
-        // Linux defaults
         int nodelay = 0;
         int maxseg = 0;
         int cork = 0;

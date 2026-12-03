@@ -27,8 +27,7 @@ SpinBarrier *impl::start_barrier;
 
 [[noreturn]] void impl::core_main(limine_mp_info *info) {
 
-  // The part of Limine's stack below core_main's frame, everything after
-  // this point can be thrown away (core_main never returns).
+  // core_main never returns, stack is reusable
   uint64_t stack_top;
   asm volatile("mov %%rsp, %0" : "=r"(stack_top));
   stack_top &= ~UINT64_C(15);
@@ -56,8 +55,7 @@ SpinBarrier *impl::start_barrier;
   IDT::init_core();
   TLB::init_core();
 
-  // The APIC and IDT are ready. Shootdown IPIs sent before this stay pending
-  // until now.
+  // Service pending shootdown IPIs
   sti();
 
   Sys::normal = true;
@@ -68,7 +66,6 @@ SpinBarrier *impl::start_barrier;
   impl::start_barrier->sync();
 
   if (info->lapic_id == 0) {
-    /* run the async kernel_main */
     kernel_main();
   }
 

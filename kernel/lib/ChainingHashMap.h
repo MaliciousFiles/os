@@ -1,6 +1,3 @@
-//
-// Created by mtr2462 on 10/13/26.
-//
 
 #pragma once
 #include <cstdint>

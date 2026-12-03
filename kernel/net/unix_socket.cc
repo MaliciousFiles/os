@@ -1,12 +1,3 @@
-/*
- * AF_UNIX, SOCK_STREAM, from socketpair: two connected ends, each one's
- * writes are the other's reads. Java makes one of these before it opens any
- * network connection (its selector's wakeup channel).
- *
- * Named sockets reuse the same stream queues: abstract names are length-aware,
- * pathname names resolve to actual ext2 socket inodes.
- */
-
 #include "async/event.h"
 #include "net/byte_queue.h"
 #include "net/socket.h"
@@ -18,21 +9,20 @@ namespace Net {
 
 namespace {
 
-SpinLock unix_lock; // namespace, listener queues, and connection publication
+SpinLock unix_lock; // Names, listeners, connection publication
 class UnixStreamSocket;
 UnixStreamSocket *bound_sockets = nullptr;
 
 class UnixStreamSocket final : public SocketFile {
-  // What both ends share. Queue i holds the bytes waiting for end i to read
-  // them (end 1 - i wrote them).
+  // Queue i is read by end i
   struct Pair {
     SpinLock lock;
     ByteQueue queue[2];
-    Event has_data[2];  // queue i got bytes, or its reader should stop waiting
-    Event has_space[2]; // queue i lost bytes, or its writer should stop waiting
-    bool read_shut[2]{};  // end i reads no more (SHUT_RD, or closed)
-    bool write_shut[2]{}; // end i writes no more (SHUT_WR, or closed)
-    UnixStreamSocket *end[2]{}; // the ends still open, for poll notifications
+    Event has_data[2];
+    Event has_space[2];
+    bool read_shut[2]{};
+    bool write_shut[2]{};
+    UnixStreamSocket *end[2]{};
   };
 
   StrongRef<Pair> pair;
@@ -96,7 +86,7 @@ class UnixStreamSocket final : public SocketFile {
       connection = pair;
       connections.trigger(); accept_space.trigger();
     }
-    // Drop queued children outside the namespace lock (their destructors use it).
+    // Child destructors acquire unix_lock
     while (children != nullptr) {
       auto *s = static_cast<UnixStreamSocket *>(children.operator->());
       auto next = s->accept_next;
@@ -113,7 +103,7 @@ class UnixStreamSocket final : public SocketFile {
     notify_locked(p);
   }
 
-  // What poll reports for end i. The pair's lock is held.
+  // Pair lock held
   static uint32_t mask_locked(const Pair &p, int i) {
     int other = 1 - i;
     bool eof = p.write_shut[other] || p.read_shut[i];
@@ -126,8 +116,7 @@ class UnixStreamSocket final : public SocketFile {
     return mask;
   }
 
-  // Tells both ends' pollers their readiness may have changed. The pair's
-  // lock is held.
+  // Pair lock held
   static void notify_locked(Pair &p) {
     for (int i = 0; i < 2; i++) {
       if (p.end[i]) p.end[i]->poll_queue.notify(mask_locked(p, i));
@@ -201,7 +190,7 @@ public:
     if (listener == nullptr) co_return Syscall::ECONNREFUSED;
     auto *l = static_cast<UnixStreamSocket *>(listener.operator->());
     while (l->accepting && l->queued >= l->backlog) {
-      if (nonblock) co_return Syscall::EAGAIN; // Linux AF_UNIX, unlike TCP
+      if (nonblock) co_return Syscall::EAGAIN;
       co_await l->accept_space.wait(unix_lock);
       if (impl::current_thread_dead()) co_return Syscall::EINTR;
       if (pair != nullptr) co_return Syscall::EISCONN;
@@ -271,7 +260,7 @@ public:
   }
 
   sync<int64_t> sendto(const IoBuffer &data, uint64_t len, int flags, const SockAddr *dest) override {
-    if (dest) co_return Syscall::EISCONN; // like Linux: a socketpair end is always connected
+    if (dest) co_return Syscall::EISCONN;
     auto connection = connected_pair();
     if (connection == nullptr) co_return Syscall::ENOTCONN;
     Pair &p = *connection.operator->();
@@ -329,13 +318,13 @@ public:
     LockGuard g{p.lock};
     if (how != SHUT_WR) {
       p.read_shut[me] = true;
-      p.has_data[me].trigger();  // our readers see the end
-      p.has_space[me].trigger(); // the peer's writers fail
+      p.has_data[me].trigger();
+      p.has_space[me].trigger();
     }
     if (how != SHUT_RD) {
       p.write_shut[me] = true;
-      p.has_data[peer()].trigger();  // the peer's readers see the end
-      p.has_space[peer()].trigger(); // our writers fail
+      p.has_data[peer()].trigger();
+      p.has_space[peer()].trigger();
     }
     notify_locked(p);
     return 0;

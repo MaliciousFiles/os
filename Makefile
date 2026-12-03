@@ -6,10 +6,7 @@ MY_TESTS = ${addprefix ${UTCS_ID},${TEST_EXTS}}
 
 TESTS_DIR ?= .
 
-# Where a test set's files go, like the kernel's (kernel/a/x.cc builds to
-# build/kernel/a/x.cc.o): the default set (TESTS_DIR=.) has its disk images in
-# build/ and its results (.out, .debug, .diff, .result, ...) here, any other set
-# has both in build/<TESTS_DIR>/. Two sets can have tests with the same name.
+# Separate output directories prevent test-set collisions
 TESTS_SET := ${patsubst /%,%,${patsubst ./%,%,${patsubst %/,%,${TESTS_DIR}}}}
 ifeq (${TESTS_SET},.)
 TEST_BUILD := build/
@@ -31,14 +28,9 @@ TEST_LOOPS = ${addsuffix .loop,${TESTS}}
 TEST_FAILS = ${addsuffix .fail,${TESTS}}
 TEST_DATA = ${addprefix ${TEST_BUILD}, ${addsuffix .data,${TESTS}}}
 
-# One kernel for every test: a test is its disk image (TESTS_DIR/tN.dir, with
-# /sbin/init in it), the kernel runs it
 KERNEL = build/kernel.elf
 
-# One boot image for every test: Limine and the kernel. The test's disk image
-# is the ramdisk, QEMU's ivshmem device (its shared memory is a PCI BAR, so
-# its size is a power of two: the image is padded to RAMDISK_BYTES).
-# share=off: the kernel's writes stay in QEMU's copy, the file doesn't change.
+# ivshmem BAR requires power-of-two ramdisk size
 BOOT_IMAGE = build/boot.img
 RAMDISK_BYTES = 16M
 
@@ -57,13 +49,7 @@ CCFILES := $(filter %.cc,$(SRCFILES))
 SFILES := $(filter %.S,$(SRCFILES))
 OFILES := $(addprefix build/,$(CFILES:.c=.c.o) $(CCFILES:.cc=.cc.o) $(SFILES:.S=.S.o))
 
-# GCC 14 only, for now: GCC 15 and 16 leak coroutine frames when a coroutine
-# runs on another core before the call that started it returns (the ramp
-# updates the frame's reference count non-atomically after initial_suspend
-# already handed the coroutine to the event loop).
-#
-# The course's toolchain if it's there (or TOOLS_DIR=<its bin directory>),
-# then gcc-14/g++-14, then plain gcc/g++. Checked by check_compiler.
+# GCC 15/16 race coroutine frame reference counts
 GCC_MAJOR := 14
 TOOLS_PREFER = ~gheith/public/tools26/bin
 TOOLS_DIR ?= ${shell (test -x ${TOOLS_PREFER}/g++ && echo ${TOOLS_PREFER}) || true}
@@ -100,12 +86,13 @@ QEMU_MEM ?= 128m
 QEMU_TIMEOUT ?= 10
 QEMU_TIMEOUT_CMD ?= timeout
 QEMU_DEBUG ?= # -d int
-# Optional physical networking; empty keeps localhost tests unchanged.
-# Example: QEMU_NET_FLAGS='-netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=on'
-QEMU_NET_FLAGS ?=
+# User networking matches eth0's static 10.0.2.15/24 configuration.
+# Set QEMU_NET_FLAGS= to disable the NIC when needed.
+QEMU_NET_FLAGS ?= -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=on
 
-QEMU_PREFER = ~gheith/public/tools26/bin/qemu-system-x86_64
-QEMU_CMD ?= ${shell (test -x ${QEMU_PREFER} && echo ${QEMU_PREFER}) || echo qemu-system-x86_64}
+# Local QEMU supports both TCG x2APIC and user networking (see qemu_build/).
+QEMU_PREFER = ${CURDIR}/qemu_build/qemu-system-x86_64
+QEMU_CMD ?= ${QEMU_PREFER}
 
 QEMU_CONFIG_FLAGS = -accel ${QEMU_ACCEL} \
                     -machine q35 \
@@ -115,11 +102,7 @@ QEMU_CONFIG_FLAGS = -accel ${QEMU_ACCEL} \
 	            ${QEMU_NET_FLAGS} \
 	            ${QEMU_DEBUG}
 
-# The console (user programs' read and write): the second serial port (COM2).
-# It reads TEST_BUILD/tN.console (TESTS_DIR/tN.in, if there is one, then ^D:
-# the end of the input), and writes to $2. The first port (COM1) is the
-# kernel's, output only: firmware and Limine read and drop COM1's input while
-# booting.
+# COM1 input is consumed during boot
 qemu_console_flags = -chardev file,id=console,path=$2,input-path=${TEST_BUILD}$1.console \
 	-serial chardev:console
 
@@ -221,8 +204,6 @@ qemu_config_flags:
 
 $(TESTS) : % : ${TEST_BUILD}%.data ${TEST_BUILD}%.console ${BOOT_IMAGE};
 
-# Static checks: pixi run make -s lint (clang-tidy 23 is in the pixi
-# environment). What it checks, and why: tools/lint.clang-tidy
 CLANG_TIDY ?= clang-tidy
 LINT_FLAGS = ${filter-out -MD -MP,${shell cat common.flags}}
 
@@ -243,8 +224,7 @@ check_compiler:
 	    echo "*** install g++-${GCC_MAJOR}, or set TOOLS_DIR to the bin directory of one"; \
 	fi
 
-# Which compiler built build/: changing it rebuilds everything (objects from
-# two compilers don't mix)
+# Rebuild when compiler changes
 build/compiler: check_compiler
 	@mkdir -p build
 	@echo "${CXX} ${CXX_VERSION}" | cmp -s - $@ || echo "${CXX} ${CXX_VERSION}" > $@
@@ -308,8 +288,7 @@ ${BOOT_IMAGE}: Makefile limine/limine ${KERNEL} ${LIMINE_FILES}
 # (a test's .in, if it has one, is a prerequisite too)
 .SECONDEXPANSION:
 
-# What the console reads: the test's .in (if there is one), then ^D (\004),
-# which the kernel takes as the end of the input.
+# Append EOT to terminate console input
 ${TEST_BUILD}%.console : Makefile $$(wildcard ${TESTS_DIR}/$$*.in)
 	@mkdir -p ${TEST_BUILD}
 	@(cat $(wildcard ${TESTS_DIR}/$*.in) /dev/null; printf '\004') > $@

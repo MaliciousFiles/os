@@ -44,7 +44,7 @@ enum FileType { SEEKING, CONSOLE, PIPE, SOCKET, EPOLL, EVENTFD, TIMERFD };
 class SeekingFile;
 
 class OpenFile {
-    bool nonblocking = false; // O_NONBLOCK: on the open file, shared by dup'd fds
+    bool nonblocking = false; // Shared across duplicated descriptors
 
 protected:
     OpenFile(FileType type, bool rd, bool wr) : rd(rd), wr(wr), type(type) {}
@@ -59,8 +59,7 @@ public:
 
     const FileType type;
 
-    // Readiness for poll/epoll (async/poll_queue.h). A file whose readiness
-    // can change overrides poll_mask and calls poll_queue.notify on changes.
+    // Notify poll_queue on readiness changes
     PollQueue poll_queue;
     virtual uint32_t poll_mask() { return Poll::IN | Poll::RDNORM | Poll::OUT | Poll::WRNORM; }
 
@@ -348,7 +347,7 @@ struct FileDescriptor {
     }
     ~FileDescriptor() { release(file); }
 
-    // empties the entry; returns the file if this was its last fd (caller runs close_cleanup)
+    // Last descriptor returns file for cleanup
     StrongRef<OpenFile> release_last() {
         StrongRef<OpenFile> f = file;
         file = nullptr;
@@ -484,7 +483,6 @@ struct FileDescriptorTable {
         return table[fd].file;
     }
 
-    // fcntl's F_GETFD / F_SETFD: 1 or 0, or EBADF
     int64_t get_cloexec(uint64_t fd) {
         LockGuard g{lock};
         if (fd >= capacity || is_free(fd)) return Syscall::EBADF;
@@ -500,12 +498,12 @@ struct FileDescriptorTable {
     void do_close(uint64_t fd) {
         ASSERT(!is_free(fd));
 
-        table[fd] = FileDescriptor{}; // last fd: cleanup runs in the background
+        table[fd] = FileDescriptor{}; // Cleanup runs asynchronously
 
         free_fds[fd/64] |= 1ull << (fd % 64);
     }
 
-    // the close syscall: on the last fd, waits for close_cleanup
+    // Last descriptor waits for cleanup
     sync<bool> close(uint64_t fd) {
         StrongRef<OpenFile> last;
         {
@@ -542,25 +540,7 @@ struct FileDescriptorTable {
     }
 };
 
-/*
- * Ownership (no PCB↔TCB strong cycles):
- *
- * PCB
- *   - StrongRef<AddressSpace> as: owns the mm
- *   - WeakRef<PCB> self: upgrade for free_mm / mmap without StrongRef{this}
- *   - process_table: WeakRef (lookup only)
- *   - leader/tail: non-owning intrusive list
- *
- * TCB
- *   - StrongRef<PCB> process: thread keeps process alive
- *   - WeakRef<TCB> self: upgrade from raw TCB* (current_thread, list walk)
- *   - StrongRef<TCB> anchor: process membership pin; cleared in free_mm
- *   - StrongRef<TCB> queue_pin: held while on thread_queue
- *
- * CCB::current_thread stays a raw TCB* for assembly. Never leave a StrongRef
- * on the stack across bounce_to_yield_ / resume_user_ (those abandon the stack).
- * Blocking syscalls hold StrongRef in the finish_syscall coroutine frame.
- */
+// Stack-abandoning calls must not strand StrongRefs
 struct PCB {
     StrongRef<AddressSpace> const as{};
     WeakRef<PCB> self;
@@ -653,11 +633,8 @@ void free_strings(char **v);
 sync<void> sleep_until(uint64_t deadline);
 void poll_sleepers();
 
-// Sleep-queue node: fire() runs once the TSC deadline passes.
-// - fire() runs in the scheduler loop with no locks held: only queue work
-// - don't reinsert a node until its fire() has run
-// - lazy rearm: owners keep their own deadline and recheck in fire();
-//   only moving a deadline earlier needs timer_move
+// fire only queues work, without locks.
+// Reinsert afterward, rechecking lazy deadlines.
 struct TimerNode {
     uint64_t deadline = 0;
     TimerNode *next = nullptr;
@@ -667,8 +644,8 @@ protected:
     ~TimerNode() = default;
 };
 void timer_insert(TimerNode *n, uint64_t deadline);
-bool timer_move(TimerNode *n, uint64_t deadline); // false if not queued (already firing)
-bool timer_remove(TimerNode *n); // false if already firing; caller must retain its lifetime
+bool timer_move(TimerNode *n, uint64_t deadline); // False if not queued
+bool timer_remove(TimerNode *n); // Retain node if already firing
 void wake_expired_threads();
 
 struct TCB {
@@ -705,8 +682,7 @@ struct TCB {
     bool deliver_signal(int forced = 0, uintptr_t address = 0, int code = 0);
     bool restore_signal();
 
-    // Only stacks allocated by setup_stack are kernel-owned. clone3 stacks
-    // are caller-owned and must not be unmapped by the thread-exit path.
+    // Never unmap caller-owned clone3 stacks
     uint64_t stack_base = 0, stack_size = 0;
 
     TCB(StrongRef<PCB> process, uint64_t tid)

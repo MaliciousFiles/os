@@ -20,8 +20,6 @@
 
 #include "pthread_impl.h"
 
-// clone3 for a thread: the new thread calls child(self), the caller gets the
-// tid (or -errno). In pthread_asm.S, like pthread_self.
 long __clone3(struct clone_args *args, size_t size,
               void (*child)(struct pthread *), struct pthread *self);
 

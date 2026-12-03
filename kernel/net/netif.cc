@@ -7,9 +7,9 @@ namespace Net {
 namespace {
 
 Atomic<uint64_t> cur_gen = 0;
-NetIf *registered = nullptr; // constant-initialized: safe from any static initializer
+NetIf *registered = nullptr; // Safe during static initialization
 
-// Delivers on the event loop, after transmit returned
+// Defer delivery to avoid reentrancy
 async<void> deliver_later(UniqueRef<Packet> packet, NetIf *netif) {
   packet->netif = netif;
   ip_input(packet, *netif);
@@ -49,7 +49,7 @@ void remove_netif(NetIf *netif) {
         cur_gen.fetch_add(1);
         return;
       }
-      // CAS failed (e.g., concurrent register_netif prepended at head); restart from head
+      // Concurrent registration, restart traversal
       pp = &registered;
       continue;
     }

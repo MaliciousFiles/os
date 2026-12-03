@@ -29,11 +29,7 @@
 
 #define MAP_FAILED ((void *)-1)
 
-// MAP_SHARED or MAP_PRIVATE; MAP_ANONYMOUS ignores fd. MAP_FIXED replaces overlaps.
 void *mmap(void *addr, size_t length, int prot, int flags, int fd,
            off_t offset);
 
-// Unmaps the pages in [addr, addr + length). Returns 0, or -1 with errno
-// EINVAL for a bad range (unaligned, empty, outside user memory). Like on
-// Linux, a range with nothing mapped in it is fine.
 int munmap(void *addr, size_t length);

@@ -18,10 +18,7 @@
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
 
-// The heap: a bump allocator over a fixed arena (HEAP_SIZE bytes, in .bss).
-// Blocks are 16-byte aligned, free() gives nothing back. Returns NULL (errno
-// ENOMEM) once the arena is used up. The bump is atomic, threads share the
-// heap.
+// Fixed arena, free does not reclaim memory
 #define HEAP_SIZE (1 << 20)
 
 void *malloc(size_t size);
