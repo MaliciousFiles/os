@@ -2,6 +2,7 @@
 
 #include "net/netif.h"
 #include "machine/random.cc"
+#include "net/byte_order.h"
 
 // TODO: impl all sockopts
 // TODO: MSS
@@ -24,37 +25,102 @@ impl::ChainingHashMap<StrongRef<impl::OpenFile>, TcpSocketFile::TwoHash> binding
 
 void TcpSocketFile::tcp_handler(UniqueRef<Packet> packet, const Ipv4Info &info) {
     ASSERT(info.protocol == PROTO_TCP);
-    auto h = (TcpHeader*) packet->data();
-    // TODO: validate checksum
-    // TODO: validate flags
-    packet->strip(sizeof(TcpHeader));
+
+    uint32_t len = packet->length();
+    if (len < sizeof(TcpHeader)) return;
+
+    auto *wire = (TcpHeader*) packet->data();
+    uint32_t hdr_len = wire->data_off * 4;
+    if (hdr_len < sizeof(TcpHeader) || hdr_len > len) return;
+
+    // a valid segment (checksum field included) sums to zero
+    if (checksum_finish(checksum_add(wire, len, pseudo_header_sum(info.src, info.dst, PROTO_TCP, len))) != 0) return;
+
+    // host-order copy; everything past this point uses h, never the wire header
+    TcpHeader h = *wire;
+    h.src_port = ntoh16(h.src_port);
+    h.dst_port = ntoh16(h.dst_port);
+    h.seq_num = ntoh32(h.seq_num);
+    h.ack_num = ntoh32(h.ack_num);
+    h.window = ntoh16(h.window);
+    h.urg_ptr = ntoh16(h.urg_ptr);
+
+    // TODO: parse options (MSS)
+    packet->strip(hdr_len);
 
     // this packet's destination is our source
-    TwoHash bind_key{info.dst, h->dst_port};
-    FourHash conn_key{info.dst, h->dst_port, info.src, h->src_port};
+    TwoHash bind_key{info.dst, h.dst_port};
+    TwoHash any_key{IPV4_ANY, h.dst_port};
+    FourHash conn_key{info.dst, h.dst_port, info.src, h.src_port};
 
-    LockGuard g{binding_lock};
-    if (h->syn && !h->ack) { // inbound SYN packet
-        if (auto sock = listening.get(bind_key)) {
-            ((TcpSocketFile*)(*sock).operator->())->handle_packet(packet, *h, info);
-            return;
-        }
-
-        // if no listening socket, reply with RST
-        TcpSocketFile dummy{};
-        dummy.src_ip = info.dst;
-        dummy.src_port = h->dst_port;
-        dummy.dst_ip = info.src;
-        dummy.dst_port = h->src_port;
-        dummy.seq_num.set(0);
-        dummy.ack_num.set(h->seq_num+1);
-        ip_output(dummy.prepare_packet(RST | ACK), route(info.src), info.dst, info.src, PROTO_TCP, DEFAULT_TTL);
+    // copy the ref out under each lock, then process with no table lock held
+    StrongRef<OpenFile> sock{};
+    {
+        LockGuard g{connection_lock};
+        if (auto s = connections.get(conn_key)) sock = *s;
+    }
+    if (sock == nullptr) {
+        LockGuard g{listening_lock};
+        if (auto s = listening.get(bind_key)) sock = *s;
+        else if (auto s = listening.get(any_key)) sock = *s;
     }
 
-    // otherwise we expect the packet to go to an established connection - not just a listening server
-    if (auto sock = connections.get(conn_key)) {
-        ((TcpSocketFile*)(*sock).operator->())->handle_packet(packet, *h, info);
+    if (sock == nullptr) {
+        send_rst(h, packet->length(), info);
+        return;
     }
+
+    ((TcpSocketFile*)sock.operator->())->handle_packet(packet, h, info);
+}
+
+UniqueRef<Packet> TcpSocketFile::build_segment(Ipv4Addr src_ip, uint16_t src_port, Ipv4Addr dst_ip, uint16_t dst_port,
+                                               uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
+                                               const IoBuffer &data) {
+    auto packet = UniqueRef{new Packet};
+    auto *h = (TcpHeader*)packet->prepend(sizeof(TcpHeader));
+
+    h->src_port = hton16(src_port);
+    h->dst_port = hton16(dst_port);
+    h->seq_num = hton32(seq);
+    h->ack_num = hton32(ack);
+
+    h->data_off = sizeof(TcpHeader) / 4; // no options yet
+    h->reserved = 0;
+
+    h->cwr = flags & CWR;
+    h->ece = flags & ECE;
+    h->urg = flags & URG;
+    h->ack = flags & ACK;
+    h->psh = flags & PSH;
+    h->rst = flags & RST;
+    h->syn = flags & SYN;
+    h->fin = flags & FIN;
+
+    h->window = hton16(window);
+    h->urg_ptr = 0; // todo?
+
+    data.read(0, packet->append(data.size()), data.size());
+
+    // checksum covers the pseudo-header (host-order addresses; pseudo_header_sum handles that) + header + payload
+    h->checksum = 0;
+    uint16_t tcp_length = packet->length();
+    h->checksum = checksum_finish(checksum_add(h, tcp_length, pseudo_header_sum(src_ip, dst_ip, PROTO_TCP, tcp_length)));
+
+    return packet;
+}
+
+// need to RST a segment that doesn't have a socket. h is host-order
+void TcpSocketFile::send_rst(const TcpHeader &h, uint32_t data_len, const Ipv4Info &info) {
+    if (h.rst) return; // never RST a RST
+
+    auto r = route(info.src);
+    if (!r.netif) return;
+
+    // if they sent an ACK, our RST takes its seq from it; otherwise ACK everything they sent
+    auto p = h.ack
+        ? build_segment(info.dst, h.dst_port, info.src, h.src_port, h.ack_num, 0, RST, 0)
+        : build_segment(info.dst, h.dst_port, info.src, h.src_port, 0, h.seq_num + data_len + h.syn + h.fin, RST | ACK, 0);
+    ip_output(p, r, info.dst, info.src, PROTO_TCP, DEFAULT_TTL);
 }
 
 int64_t TcpSocketFile::transmit(UniqueRef<Packet> packet) {
@@ -251,7 +317,11 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
         | (header.fin ? FIN : 0);
 
     if (state == LISTEN) {
-        if (flags == SYN) {
+        if (header.ack) {
+            send_rst(header, packet->length(), info);
+            return;
+        }
+        if (header.syn) {
             auto r = route(info.src);
             if (r.netif == nullptr) return;
 
@@ -322,55 +392,8 @@ int64_t TcpSocketFile::getpeername(SockAddr &out) {
     return 0;
 }
 
-namespace {
-    struct PseudoIPv4 {
-        uint32_t src;
-        uint32_t dst;
-        uint8_t ptcl;
-        uint16_t tcp_length;
-    };
-    static_assert(sizeof(PseudoIPv4) == 12);
-}
-
 UniqueRef<Packet> TcpSocketFile::prepare_packet(uint8_t flags, const IoBuffer &data) {
-    auto packet = UniqueRef{new Packet};
-    auto *h = (TcpHeader*)packet->prepend(sizeof(TcpHeader));
-
-    h->src_port = src_port;
-    h->dst_port = dst_port;
-
-    h->cwr = flags & CWR;
-    h->ece = flags & ECE;
-    h->urg = flags & URG;
-    h->ack = flags & ACK;
-    h->psh = flags & PSH;
-    h->rst = flags & RST;
-    h->syn = flags & SYN;
-    h->fin = flags & FIN;
-
-    h->seq_num = seq_num.fetch_add(data.size() + (h->syn | h->fin));
-    h->ack_num = ack_num.get();
-
-    h->window = compute_rcv_wnd();
-
-    // we don't do any options...
-
-    data.read(0, packet->append(data.size()), data.size());
-
-    h->urg_ptr = 0; // todo?
-
-    h->checksum = 0;
-
-    uint16_t tcp_length = packet->length();
-    auto *pseudo = (PseudoIPv4*)packet->prepend(sizeof(PseudoIPv4));
-    pseudo->src = src_ip;
-    pseudo->dst = dst_ip;
-    pseudo->ptcl = IPPROTO_TCP;
-    pseudo->tcp_length = tcp_length;
-
-    checksum_finish(checksum_add(pseudo, packet->length()));
-    packet->strip(sizeof(PseudoIPv4));
-
-    return packet;
+    uint32_t seq = seq_num.fetch_add(data.size() + !!(flags & SYN) + !!(flags & FIN));
+    return build_segment(src_ip, src_port, dst_ip, dst_port, seq, ack_num.get(), flags, compute_rcv_wnd(), data);
 }
 }

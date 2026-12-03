@@ -64,7 +64,7 @@ void rehash()
 
 public:
     explicit ChainingHashMap(uint64_t default_size, HashFunc hash_func = default_hash)
-        : buckets(default_size), items(0), table(new Chain*[buckets]), hash_func(hash_func) {}
+        : buckets(default_size), items(0), table(new Chain*[buckets]()), hash_func(hash_func) {}
 
     void remove(K key)
     {

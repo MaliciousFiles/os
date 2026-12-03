@@ -16,17 +16,17 @@ struct TcpHeader {
     uint16_t dst_port;
     uint32_t seq_num;
     uint32_t ack_num;
-    // swapped for bitfield endianness
+    // bitfields are allocated LSB-first, so each byte's fields are listed low bit to high bit
     uint8_t reserved : 4; // should be zeroed for now
     uint8_t data_off : 4;
-    bool cwr : 1;
-    bool ece : 1;
-    bool urg : 1;
-    bool ack : 1;
-    bool psh : 1;
-    bool rst : 1;
-    bool syn : 1;
     bool fin : 1;
+    bool syn : 1;
+    bool rst : 1;
+    bool psh : 1;
+    bool ack : 1;
+    bool urg : 1;
+    bool ece : 1;
+    bool cwr : 1;
     uint16_t window;
     uint16_t checksum;
     uint16_t urg_ptr;
@@ -169,6 +169,10 @@ private:
 
     enum Flags : uint8_t { CWR = 1, ECE = 2, URG = 4, ACK = 8, PSH = 16, RST = 32, SYN = 64, FIN = 128 };
     UniqueRef<Packet> prepare_packet(uint8_t flags, const IoBuffer &data = IoBuffer{0});
+    static UniqueRef<Packet> build_segment(Ipv4Addr src_ip, uint16_t src_port, Ipv4Addr dst_ip, uint16_t dst_port,
+                                           uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
+                                           const IoBuffer &data = IoBuffer{0});
+    static void send_rst(const TcpHeader &h, uint32_t data_len, const Ipv4Info &info);
 
     void handle_packet(UniqueRef<Packet> packet, TcpHeader header, const Ipv4Info &info);
 public:
