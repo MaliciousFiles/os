@@ -30,7 +30,7 @@ inline KernelTimespec ticks_timespec(uint64_t ticks) {
 
 class TimerFd final : public OpenFile {
   SpinLock lock;
-  Event changed;
+  SignalEvent changed;
   uint64_t due = 0, interval = 0, expirations = 0;
   bool pending = false, closed = false;
   StrongRef<OpenFile> timer_ref;
@@ -88,7 +88,7 @@ public:
     update();
     while (!expirations) {
       if (is_nonblocking()) co_return Syscall::EAGAIN;
-      co_await changed.wait(lock);
+      if (co_await changed.wait(lock)) co_return Syscall::EINTR;
       if (current_thread_dead()) co_return Syscall::EINTR;
       update();
     }

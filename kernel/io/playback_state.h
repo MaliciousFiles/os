@@ -4,7 +4,7 @@
 #include <cstdint>
 
 #include "async/atomic.h"
-#include "async/event.h"
+#include "async/interruptible.h"
 #include "async/sync.h"
 #include "syscall.h"
 
@@ -54,7 +54,7 @@ public:
 
 private:
   SpinLock lock_;
-  Event writable_;
+  impl::SignalEvent writable_;
 
   Phase phase_ = Phase::ACCEPTING;
   uint64_t generation_ = 1;
@@ -99,7 +99,7 @@ public:
 
     while (phase_ == Phase::ACCEPTING && generation_ == expected_gen &&
            reserved_frames_ == CAPACITY_FRAMES) {
-      co_await writable_.wait(lock_);
+      if (co_await writable_.wait(lock_)) co_return Syscall::EINTR;
     }
 
     if (generation_ != expected_gen || phase_ == Phase::STOPPED)
@@ -245,7 +245,7 @@ public:
       }
 
       if (slot == PERIOD_COUNT) {
-        co_await writable_.wait(lock_);
+        if (co_await writable_.wait(lock_)) co_return Syscall::EINTR;
         continue;
       }
 

@@ -1,4 +1,4 @@
-#include "async/event.h"
+#include "async/interruptible.h"
 #include "net/byte_queue.h"
 #include "net/socket.h"
 #include "syscall.h"
@@ -18,8 +18,8 @@ class UnixStreamSocket final : public SocketFile {
   struct Pair {
     SpinLock lock;
     ByteQueue queue[2];
-    Event has_data[2];
-    Event has_space[2];
+    impl::SignalEvent has_data[2];
+    impl::SignalEvent has_space[2];
     bool read_shut[2]{};
     bool write_shut[2]{};
     UnixStreamSocket *end[2]{};
@@ -33,7 +33,7 @@ class UnixStreamSocket final : public SocketFile {
   bool registered = false, accepting = false, binding = false, closed = false;
   uint32_t backlog = 0, queued = 0;
   StrongRef<impl::OpenFile> accept_head, accept_tail, accept_next;
-  Event connections, accept_space;
+  impl::SignalEvent connections, accept_space;
 
   UnixStreamSocket() : SocketFile(AF_UNIX, SOCK_STREAM, 0) {}
 
@@ -191,7 +191,7 @@ public:
     auto *l = static_cast<UnixStreamSocket *>(listener.operator->());
     while (l->accepting && l->queued >= l->backlog) {
       if (nonblock) co_return Syscall::EAGAIN;
-      co_await l->accept_space.wait(unix_lock);
+      if (co_await l->accept_space.wait(unix_lock)) co_return Syscall::EINTR;
       if (impl::current_thread_dead()) co_return Syscall::EINTR;
       if (pair != nullptr) co_return Syscall::EISCONN;
     }
@@ -218,7 +218,7 @@ public:
     while (accept_head == nullptr) {
       if (!accepting) co_return Syscall::EINVAL;
       if (nonblock) co_return Syscall::EAGAIN;
-      co_await connections.wait(unix_lock);
+      if (co_await connections.wait(unix_lock)) co_return Syscall::EINTR;
       if (impl::current_thread_dead()) co_return Syscall::EINTR;
     }
     out = accept_head;
@@ -271,7 +271,7 @@ public:
       if (p.write_shut[me] || p.read_shut[peer()]) co_return sent ? int64_t(sent) : Syscall::EPIPE;
       if (q.space() == 0) {
         if (flags & MSG_DONTWAIT) co_return sent ? int64_t(sent) : Syscall::EAGAIN;
-        co_await p.has_space[peer()].wait(p.lock);
+        if (co_await p.has_space[peer()].wait(p.lock)) co_return sent ? int64_t(sent) : Syscall::EINTR;
         if (impl::current_thread_dead()) co_return sent ? int64_t(sent) : Syscall::EINTR;
         continue;
       }
@@ -294,7 +294,7 @@ public:
     while (q.empty()) {
       if (len == 0 || p.write_shut[peer()] || p.read_shut[me]) co_return 0;
       if (flags & MSG_DONTWAIT) co_return Syscall::EAGAIN;
-      co_await p.has_data[me].wait(p.lock);
+      if (co_await p.has_data[me].wait(p.lock)) co_return Syscall::EINTR;
       if (impl::current_thread_dead()) co_return Syscall::EINTR;
     }
     uint64_t n = q.peek(0, len, [&data, at = uint64_t(0)](const char *bytes, uint64_t count) mutable {

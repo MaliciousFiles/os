@@ -9,7 +9,7 @@
 namespace impl {
 class EventFd: public OpenFile {
   SpinLock spin;
-  Event change;
+  SignalEvent change;
   uint64_t pending_wakes;
   bool semaphore;
   static constexpr uint64_t MAX_COUNT = ~uint64_t(0) - 1;
@@ -32,7 +32,7 @@ public:
     if (len < 8) co_return Syscall::EINVAL;
     while (pending_wakes == 0) {
       if (is_nonblocking()) co_return Syscall::EAGAIN;
-      else co_await change.wait(spin);
+      if (co_await change.wait(spin)) co_return Syscall::EINTR;
       if (current_thread_dead()) co_return Syscall::EINTR;
     }
     uint64_t val = semaphore ? 1 : pending_wakes; pending_wakes -= val;
@@ -47,7 +47,7 @@ public:
     LockGuard g{spin};
     while (newVal > MAX_COUNT - pending_wakes) {
       if (is_nonblocking()) co_return Syscall::EAGAIN;
-      co_await change.wait(spin);
+      if (co_await change.wait(spin)) co_return Syscall::EINTR;
       if (current_thread_dead()) co_return Syscall::EINTR;
     }
     pending_wakes+=newVal; change.trigger();

@@ -16,7 +16,6 @@
 #include <algorithm>
 #include <utility>
 
-#include "structures/aslr.h"
 #include "async/atomic.h"
 #include "async/future.h"
 #include "async/mutex.h"
@@ -31,7 +30,6 @@
 
 #include "ccb.h"
 #include "elf.h"
-#include "async/event.h"
 #include "async/interruptible.h"
 #include "async/poll_queue.h"
 #include "io/audio_abi.h"
@@ -1108,7 +1106,7 @@ struct TCB {
 
         // aslr: slide stack down rand num of pages (>=256mb)
         uint64_t slide = 0;
-        if (ASLR_ON) slide = (aslrRandom() % 0x10000) * 4096ull;
+        slide = ELF::randomSlide(0x10000);
         void *hint = (void*)(0x700000000000ull - tid * (MAX_STACK_SIZE + FRAME_SIZE) - slide);
 
         // reserve guard + stack as PROT_NONE, then open up everything above the guard page

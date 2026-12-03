@@ -1,6 +1,5 @@
 // Acquire table, socket, then poll locks.
 
-#include "async/event.h"
 #include "machine/machine.h"
 #include "net/byte_order.h"
 #include "net/netif.h"
@@ -79,7 +78,6 @@ class UdpSocket final : public NetSockFile {
   Datagram *head = nullptr;
   Datagram *tail = nullptr;
   uint64_t queued = 0; // DATAGRAM_COST per queued datagram
-  Event has_data;
   bool read_shut = false;
   bool write_shut = false;
 
@@ -115,7 +113,6 @@ public:
     }
     LockGuard g{lock};
     read_shut = write_shut = true;
-    has_data.trigger();
     poll_queue.notify(Poll::IN | Poll::HUP);
   }
 
@@ -213,7 +210,6 @@ public:
     LockGuard g{lock};
     if (how != SHUT_WR) read_shut = true;
     if (how != SHUT_RD) write_shut = true;
-    has_data.trigger();
     poll_queue.notify(mask_locked());
     return 0;
   }
@@ -363,7 +359,6 @@ public:
     else head = d;
     tail = d;
     queued += DATAGRAM_COST;
-    has_data.trigger();
     poll_queue.notify(mask_locked());
   }
 

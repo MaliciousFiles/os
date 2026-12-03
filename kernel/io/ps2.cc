@@ -117,6 +117,7 @@ uint64_t raw_count = 0;
 uint64_t raw_dropped = 0;
 
 SpinLock raw_lock;
+// Kernel decoder worker, not a user syscall: signals must not abandon input.
 ::Event raw_available;
 
 bool input_started = false;

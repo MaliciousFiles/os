@@ -351,7 +351,7 @@ sync<int64_t> TcpSocketFile::sendto(const IoBuffer &data, uint64_t len, int flag
 
         if (state == SYN_SENT || state == SYN_RECV) {
             if ((flags & MSG_DONTWAIT) || wait.expired()) co_return sent ? int64_t(sent) : Syscall::EAGAIN;
-            co_await state_change.wait(tcb_lock);
+            if (co_await state_change.wait(tcb_lock)) co_return sent ? int64_t(sent) : Syscall::EINTR;
             if (impl::current_thread_dead()) co_return sent ? int64_t(sent) : Syscall::EINTR;
             continue;
         }
@@ -359,7 +359,7 @@ sync<int64_t> TcpSocketFile::sendto(const IoBuffer &data, uint64_t len, int flag
         uint64_t room = send_room();
         if (room == 0) {
             if ((flags & MSG_DONTWAIT) || wait.expired()) co_return sent ? int64_t(sent) : Syscall::EAGAIN;
-            co_await has_space.wait(tcb_lock);
+            if (co_await has_space.wait(tcb_lock)) co_return sent ? int64_t(sent) : Syscall::EINTR;
             if (impl::current_thread_dead()) co_return sent ? int64_t(sent) : Syscall::EINTR;
             continue;
         }
@@ -426,8 +426,8 @@ sync<int64_t> TcpSocketFile::recvfrom(IoBuffer &data, uint64_t len, int flags, S
             if (got) break;
             co_return Syscall::EAGAIN;
         }
-        co_await has_data.wait(tcb_lock);
-        if (impl::current_thread_dead()) {
+        int64_t interrupted = co_await has_data.wait(tcb_lock);
+        if (interrupted || impl::current_thread_dead()) {
             if (got) break;
             co_return Syscall::EINTR;
         }
@@ -587,7 +587,7 @@ sync<int64_t> TcpSocketFile::accept(StrongRef<OpenFile> &out, SockAddr *peer, bo
         if (aq_head == nullptr) {
             if (!accepting) co_return Syscall::EINVAL;
             if (nonblock || wait.expired()) co_return Syscall::EAGAIN;
-            co_await aq_push.wait(aq_lock);
+            if (co_await aq_push.wait(aq_lock)) co_return Syscall::EINTR;
             if (impl::current_thread_dead()) co_return Syscall::EINTR;
             continue;
         }
@@ -709,7 +709,7 @@ sync<int64_t> TcpSocketFile::connect(const SockAddr &addr, bool nonblock) {
     if (nonblock) co_return Syscall::EINPROGRESS;
     while (connection_epoch == epoch && (state == SYN_SENT || (state == SYN_RECV && !child))) {
         if (wait.expired()) co_return Syscall::EINPROGRESS;
-        co_await state_change.wait(tcb_lock);
+        if (co_await state_change.wait(tcb_lock)) co_return Syscall::EINTR;
         if (impl::current_thread_dead()) co_return Syscall::EINTR;
     }
     if (connection_epoch != epoch) co_return Syscall::ECONNABORTED;
@@ -843,7 +843,7 @@ sync<void> TcpSocketFile::close_cleanup() {
         linger_due = rdtsc() + ms_to_tsc(1000 * (uint64_t)linger_s);
         arm_timer();
         while (state != CLOSE && state != FIN_WAIT2 && state != TIME_WAIT) {
-            co_await state_change.wait(tcb_lock);
+            if (co_await state_change.wait(tcb_lock)) break;
             if (impl::current_thread_dead()) break;
             if (linger_due == 0) {
                 if (state != CLOSE) reset_and_finish();

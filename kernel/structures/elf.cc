@@ -15,7 +15,7 @@
 
 #include "pcb.h"
 #include "elf.h"
-#include "aslr.h"
+#include "machine/random.h"
 
 #include "memory/physmem.h"
 #include "lib/shared.h"
@@ -85,7 +85,7 @@ uint64_t roundUp(uint64_t x) { return roundDown(x + FRAME_SIZE - 1); }
 uint64_t pickBase(int place) {
   // random page aligned slide (0 if aslr is off)
   uint64_t slide = 0;
-  if (ASLR_ON) slide = (aslrRandom() % SLIDE_PAGES) * FRAME_SIZE;
+  slide = ELF::randomSlide(SLIDE_PAGES);
 
   // main goes up from its base, interp goes down from base
   // so cant run into eo
@@ -155,6 +155,10 @@ sync<bool> mapSeg(StrongRef<Node> file, const ELF::Seg &seg, uint64_t bias) {
 }
 
 } // namespace
+
+uint64_t ELF::randomSlide(uint64_t pages) {
+  return ASLR_ON && pages ? (random() % pages) * FRAME_SIZE : 0;
+}
 
 sync<ELF::Info> ELF::parse(StrongRef<Node> file) {
   Info info; // starts out w ok = false

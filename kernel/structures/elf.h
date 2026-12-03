@@ -34,6 +34,10 @@ constexpr int MAX_PH = 64;
 constexpr int PLACE_MAIN = 0;
 constexpr int PLACE_INTERP = 1;
 
+// Shared ELF-image and initial-stack ASLR policy. Disable here for debugging.
+constexpr bool ASLR_ON = true;
+uint64_t randomSlide(uint64_t pages);
+
 // one PT_LOAD seg (addrs NOT biased yet)
 struct Seg {
   uint64_t vaddr = 0;

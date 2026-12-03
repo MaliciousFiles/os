@@ -9,7 +9,7 @@
 #include "net/socket.h"
 #include "net/netif.h"
 #include "net/byte_queue.h"
-#include "async/event.h"
+#include "async/interruptible.h"
 #include "async/async.h"
 #include "machine/machine.h"
 #include "system_main.h"
@@ -168,7 +168,7 @@ private:
     bool seq_in_win(uint32_t seq) const { return seq_ge(seq, rcv_nxt) && seq_lt(seq, buf_right_edge); }
     bool ack_acceptable(uint32_t ack) const { return seq_lt(snd_una, ack) && seq_le(ack, snd_max); }
 
-    Event state_change{};
+    impl::SignalEvent state_change{};
 
     // RFC 6298, TSC ticks
     static uint64_t ms_to_tsc(uint64_t ms) { return ms * Sys::tsc_hz / 1000; }
@@ -240,7 +240,7 @@ private:
     SpinLock aq_lock{};
     StrongRef<OpenFile> aq_head{}; // owning chain via aq_next
     TcpSocketFile *aq_tail = nullptr;
-    Event aq_push{};
+    impl::SignalEvent aq_push{};
 
     StrongRef<OpenFile> aq_next{};
 
@@ -249,7 +249,7 @@ private:
     ByteQueue rcv_queue{MAX_RCVBUF}; // limit is buf_limit
     int buf_limit = 0;
     uint32_t buf_right_edge = 0; // Last advertised window end
-    Event has_data{};
+    impl::SignalEvent has_data{};
 
     // out-of-order, sorted by seq
     struct OooSegment { OooSegment *next; uint32_t seq; UniqueRef<Packet> packet; bool fin; };
@@ -259,7 +259,7 @@ private:
     static constexpr uint64_t MAX_SNDBUF = 4 * 1024 * 1024;
     ByteQueue snd_queue{MAX_SNDBUF}; // starts at snd_una
     int snd_limit = 0;
-    Event has_space{}; // Also wakes after handshake
+    impl::SignalEvent has_space{}; // Also wakes after handshake
 
     bool was_connected = false;
 

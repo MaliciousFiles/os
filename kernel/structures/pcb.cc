@@ -12,6 +12,7 @@
  */
 
 #include "pcb.h"
+#include "machine/random.h"
 #include "kernel_main.h"
 
 #include "ccb.h"
@@ -312,16 +313,8 @@ bool measureStack(const char *path, char *const argv[], char *const envp[],
 
 //get real random bytes before tearing down the old process
 bool fillRandom(StackInfo &stack) {
-    uint32_t a, b, c, d;
-    cpuid(1, 0, &a, &b, &c, &d);
-    if (!(c & (1u << 30))) return false;
-
     for (auto &word : stack.random) {
-        unsigned char ready = 0;
-        for (int attempt = 0; attempt < 10 && !ready; ++attempt) {
-            asm volatile("rdrand %0; setc %1" : "=&r"(word), "=qm"(ready) : : "cc");
-        }
-        if (!ready) return false;
+        if (!hardware_random(word)) return false;
     }
     return true;
 }
