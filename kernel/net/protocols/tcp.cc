@@ -12,6 +12,10 @@ constexpr uint32_t PORTS = 65536;
 constexpr uint32_t DEFAULT_TTL = 64;
 constexpr uint16_t EPHEMERAL_START = 49152;
 constexpr uint16_t EPHEMERAL_PORTS = PORTS-EPHEMERAL_START;
+constexpr uint64_t MIN_RTO_MS = 200;
+constexpr uint64_t CLOCK_G_MS = 10;
+constexpr uint32_t MAX_RETRIES = 15;    // Linux tcp_retries2
+constexpr uint32_t SYNACK_RETRIES = 5; // Linux tcp_synack_retries
 
 // one per port, then the buckets are just each IP double-bound to that port
 SpinLock listening_lock;
@@ -178,7 +182,14 @@ sync<int64_t> TcpSocketFile::sendto(const IoBuffer &data, uint64_t len, int flag
         // TODO: EPIPE after shutdown(SHUT_WR)
         if (sent == len) co_return int64_t(sent);
 
-        uint64_t room = state == ESTABLISHED ? snd_free_space() : 0; // handshake: wait
+        if (state != ESTABLISHED) { // handshake
+            if (flags & MSG_DONTWAIT) co_return sent ? int64_t(sent) : Syscall::EAGAIN;
+            co_await state_change.wait(tcb_lock);
+            if (impl::current_thread_dead()) co_return sent ? int64_t(sent) : Syscall::EINTR;
+            continue;
+        }
+
+        uint64_t room = snd_free_space();
         if (room == 0) {
             if (flags & MSG_DONTWAIT) co_return sent ? int64_t(sent) : Syscall::EAGAIN;
             co_await has_space.wait(tcb_lock);
@@ -386,54 +397,62 @@ void TcpSocketFile::leave_syn_queue() {
 
 sync<int64_t> TcpSocketFile::connect(const SockAddr &addr, bool nonblock) {
     // TODO: AF_UNSPEC
-    {
-        LockGuard g{tcb_lock};
-        if (state == SYN_SENT) co_return Syscall::EALREADY; // already trying to connect
-        if (state == ESTABLISHED) co_return Syscall::EISCONN;
-        if (state != CLOSE) co_return Syscall::EINVAL;
-        if (src_port == 0) {
-            if (int64_t errno = bind_locked(from_inet(0, 0))) co_return errno;
-        }
-
-        if (int64_t ret = to_inet(addr, dst_ip, dst_port)) co_return ret;
-        if (dst_ip == IPV4_BROADCAST) {
-            dst_ip = dst_port = 0;
-            co_return Syscall::ENETUNREACH;
-        }
-        if (dst_port == 0) {
-            dst_ip = 0;
-            co_return Syscall::ECONNREFUSED;
-        }
-        if (dst_ip == IPV4_ANY) dst_ip = IPV4_LOOPBACK;
-
-        cur_route = route(dst_ip);
-        if (!cur_route.netif) {
-            dst_ip = dst_port = 0;
-            co_return Syscall::ENETUNREACH;
-        }
-
-        // narrow wildcard bind: checksum and conn key need the real addr
-        if (src_ip == IPV4_ANY) src_ip = cur_route.src;
-
-        // before the SYN: the reply may beat transmit()
-        init_iss();
-        rcv_mss = route_mss();
-        state = SYN_SENT;
-        if (auto errno = transmit(prepare_packet(SYN, {}, rcv_mss))) {
-            state = CLOSE;
-            src_ip = bound_key.src_ip;
-            dst_ip = dst_port = 0;
-            co_return errno;
-        }
-
-        {
-            LockGuard g2{connection_lock};
-            connections.put(four_hash(), StrongRef{self});
-        }
+    LockGuard g{tcb_lock};
+    if (state == SYN_SENT) co_return Syscall::EALREADY;
+    if (state == ESTABLISHED) co_return Syscall::EISCONN;
+    if (state != CLOSE) co_return Syscall::EINVAL;
+    if (src_port == 0) {
+        if (int64_t errno = bind_locked(from_inet(0, 0))) co_return errno;
     }
 
-    if (!nonblock) co_return co_await wait_for_syn_ack; // TODO: timeout/retransmission
-    co_return 0;
+    if (int64_t ret = to_inet(addr, dst_ip, dst_port)) co_return ret;
+    if (dst_ip == IPV4_BROADCAST) {
+        dst_ip = dst_port = 0;
+        co_return Syscall::ENETUNREACH;
+    }
+    if (dst_port == 0) {
+        dst_ip = 0;
+        co_return Syscall::ECONNREFUSED;
+    }
+    if (dst_ip == IPV4_ANY) dst_ip = IPV4_LOOPBACK;
+
+    cur_route = route(dst_ip);
+    if (!cur_route.netif) {
+        dst_ip = dst_port = 0;
+        co_return Syscall::ENETUNREACH;
+    }
+
+    // narrow wildcard bind: checksum and conn key need the real addr
+    if (src_ip == IPV4_ANY) src_ip = cur_route.src;
+
+    // everything before the SYN: the reply may beat transmit()
+    init_iss();
+    rcv_mss = route_mss();
+    state = SYN_SENT;
+    {
+        LockGuard g2{connection_lock};
+        connections.put(four_hash(), StrongRef{self});
+    }
+    if (auto errno = transmit(prepare_packet(SYN, {}, rcv_mss))) {
+        {
+            LockGuard g2{connection_lock};
+            connections.remove(four_hash());
+        }
+        state = CLOSE;
+        rto_due = 0;
+        src_ip = bound_key.src_ip;
+        dst_ip = dst_port = 0;
+        co_return errno;
+    }
+
+    if (nonblock) co_return Syscall::EINPROGRESS;
+    while (state == SYN_SENT) {
+        co_await state_change.wait(tcb_lock);
+        if (impl::current_thread_dead()) co_return Syscall::EINTR; // keeps connecting, like Linux
+    }
+    if (state == ESTABLISHED) co_return 0;
+    int64_t errno = take_error();
+    co_return errno ? errno : Syscall::ECONNREFUSED;
 }
 
 int64_t TcpSocketFile::shutdown(int how) {
@@ -456,10 +475,16 @@ int64_t TcpSocketFile::send_syn_ack(const Route &r, const TcpHeader &header, con
     rcv_mss = route_mss();
     snd_mss = std::min<uint32_t>(opts.mss ? opts.mss : DEFAULT_MSS, rcv_mss);
 
-    if (auto errno = transmit(prepare_packet(SYN | ACK, {}, rcv_mss))) return errno;
-
-    LockGuard g2{connection_lock};
-    connections.put(four_hash(), StrongRef{self});
+    {
+        LockGuard g2{connection_lock};
+        connections.put(four_hash(), StrongRef{self});
+    }
+    if (auto errno = transmit(prepare_packet(SYN | ACK, {}, rcv_mss))) {
+        LockGuard g2{connection_lock};
+        connections.remove(four_hash());
+        rto_due = 0;
+        return errno;
+    }
     return 0;
 }
 
@@ -477,7 +502,9 @@ void TcpSocketFile::abort(int64_t errno, bool unbind) {
     }
 
     set_error(errno);
+    rto_due = 0; // lazy cancel
 
+    state_change.trigger();
     has_data.trigger();
     has_space.trigger();
     poll_queue.notify(mask_locked());
@@ -523,7 +550,6 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
         if (header.rst) {
             if (header.ack) { // refused
                 abort(Syscall::ECONNREFUSED, true);
-                wait_for_syn_ack.set(Syscall::ECONNREFUSED);
             }
             return;
         }
@@ -533,16 +559,15 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
             snd_una = header.ack_num;
             snd_wnd = header.window;
             snd_mss = std::min<uint32_t>(opts.mss ? opts.mss : DEFAULT_MSS, rcv_mss);
+            ack_advanced();
             state = ESTABLISHED;
             was_connected = true;
 
             if (auto errno = transmit(prepare_packet(ACK))) {
                 abort(errno, true);
-                wait_for_syn_ack.set(errno);
                 return;
             }
-            wait_for_syn_ack.set(0);
-            has_space.trigger();
+            state_change.trigger();
             poll_queue.notify(mask_locked()); // OUT for nonblocking connect
             // TODO: data on SYN-ACK
         }
@@ -575,9 +600,10 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
 
             snd_una = header.ack_num;
             snd_wnd = header.window;
+            ack_advanced();
             state = ESTABLISHED;
             was_connected = true;
-            has_space.trigger();
+            state_change.trigger();
 
             // final ACK may carry data
             process_segment(packet, header, info);
@@ -625,11 +651,14 @@ void TcpSocketFile::process_segment(UniqueRef<Packet> &packet, const TcpHeader &
     if (seq_lt(snd_una, h.ack_num)) {
         snd_queue.discard(h.ack_num - snd_una);
         snd_una = h.ack_num;
+        ack_advanced();
         has_space.trigger();
         poll_queue.notify(mask_locked());
-        // TODO: restart retransmit timer
     }
-    if (seq_le(snd_una, h.ack_num)) snd_wnd = h.window; // TODO: SND.WL1/WL2
+    if (seq_le(snd_una, h.ack_num)) {
+        snd_wnd = h.window; // TODO: SND.WL1/WL2
+        if (snd_wnd == 0) rto_retries = 0; // answered a zero-window probe: peer's alive
+    }
     try_send(); // window may have opened / Nagle released
 
     // TODO: URG
@@ -727,7 +756,15 @@ void TcpSocketFile::try_send() {
         uint64_t unsent = snd_queue.size() - in_flight;
         uint32_t room = snd_wnd > in_flight ? snd_wnd - in_flight : 0;
         uint32_t n = std::min<uint64_t>({unsent, snd_mss, room});
-        if (n == 0) break; // TODO: zero-window probe
+        if (n == 0) {
+            // zero window, nothing in flight: the RTO timer sends probes
+            if (unsent > 0 && room == 0 && in_flight == 0 && !rto_due) {
+                rto_first = rdtsc();
+                rto_due = rto_first + rto;
+                arm_timer();
+            }
+            break;
+        }
 
         // not enough data for a full segment
         if (unsent < snd_mss) {
@@ -735,12 +772,125 @@ void TcpSocketFile::try_send() {
             if (!nodelay && in_flight > 0) break; // Nagle
         }
 
-        auto payload = UniqueRef{new Packet};
-        snd_queue.peek(in_flight, n, [&payload](const char *bytes, uint64_t count) {
-            memcpy(payload->append(count), bytes, count);
-        });
-        transmit(prepare_packet(ACK | (n == unsent ? PSH : 0), payload));
+        transmit(prepare_packet(ACK | (n == unsent ? PSH : 0), queue_payload(in_flight, n)));
     }
+}
+
+// n bytes of snd_queue from offset, in a new packet
+UniqueRef<Packet> TcpSocketFile::queue_payload(uint32_t offset, uint32_t n) {
+    auto payload = UniqueRef{new Packet};
+    snd_queue.peek(offset, n, [&payload](const char *bytes, uint64_t count) {
+        memcpy(payload->append(count), bytes, count);
+    });
+    return payload;
+}
+
+// snd_una just advanced
+void TcpSocketFile::ack_advanced() {
+    uint64_t now = rdtsc();
+    if (rtt_timing && seq_ge(snd_una, rtt_seq)) {
+        rtt_sample(now - rtt_start);
+        rtt_timing = false;
+    }
+    rto_retries = 0;
+    rto_due = snd_una == snd_nxt ? 0 : now + rto; // stop, or restart (lazy)
+    if (rto_due) {
+        rto_first = now;
+        arm_timer();
+    }
+}
+
+void TcpSocketFile::rtt_sample(uint64_t r) {
+    if (!has_rtt) {
+        srtt = r;
+        rttvar = r / 2;
+        has_rtt = true;
+    } else {
+        uint64_t err = srtt > r ? srtt - r : r - srtt;
+        rttvar = (3 * rttvar + err) / 4;
+        srtt = (7 * srtt + r) / 8;
+    }
+    rto = srtt + std::max(ms_to_tsc(CLOCK_G_MS), 4 * rttvar);
+    rto = std::min(std::max(rto, ms_to_tsc(MIN_RTO_MS)), rto_max());
+}
+
+uint64_t TcpSocketFile::rto_max() {
+    LockGuard g{tcp_options_lock};
+    return ms_to_tsc(tcp_options.rto_max_ms);
+}
+
+// after changing any *_due
+void TcpSocketFile::arm_timer() {
+    uint64_t due = next_due();
+    if (due == 0) return; // cancelled: let it fire and find nothing
+    if (!timer_pending) {
+        timer_pending = true;
+        timer_ref = StrongRef<OpenFile>{self};
+        timer_at = due;
+        impl::timer_insert(&timer_node, due);
+    } else if (due < timer_at && impl::timer_move(&timer_node, due)) {
+        timer_at = due;
+    } // else: later (lazy), or already firing (run_timer rearms)
+}
+
+void TcpSocketFile::TcpTimer::fire() {
+    run_timer(sock->timer_ref); // queues it; nobody writes timer_ref while pending
+}
+
+async<void> TcpSocketFile::run_timer(StrongRef<OpenFile> ref) {
+    auto *s = (TcpSocketFile*)ref.operator->();
+    LockGuard g{s->tcb_lock};
+    s->timer_pending = false;
+    s->timer_ref = nullptr; // ref keeps us alive until we return
+    s->on_timer();
+    co_return;
+}
+
+void TcpSocketFile::on_timer() {
+    uint64_t now = rdtsc();
+    if (rto_due && rto_due <= now) on_rto(now);
+    arm_timer(); // whatever is still due
+}
+
+void TcpSocketFile::on_rto(uint64_t now) {
+    rto_due = 0;
+    rtt_timing = false; // Karn: no samples from retransmitted data
+
+    uint32_t limit;
+    int user_timeout;
+    {
+        LockGuard g{tcp_options_lock};
+        limit = state == SYN_SENT ? tcp_options.syncnt : state == SYN_RECV ? SYNACK_RETRIES : MAX_RETRIES;
+        user_timeout = tcp_options.user_timeout;
+    }
+    bool timed_out = user_timeout > 0 && state != SYN_SENT && state != SYN_RECV
+                     && now - rto_first >= ms_to_tsc(user_timeout);
+    if (rto_retries >= limit || timed_out) {
+        if (state == SYN_RECV) leave_syn_queue();
+        abort(Syscall::ETIMEDOUT, !child);
+        return;
+    }
+    rto_retries += 1;
+    rto = std::min(rto * 2, rto_max());
+
+    if (state == SYN_SENT) {
+        transmit(prepare_packet_at(snd_una, SYN, {}, rcv_mss));
+    } else if (state == SYN_RECV) {
+        transmit(prepare_packet_at(snd_una, SYN | ACK, {}, rcv_mss));
+    } else if (state == ESTABLISHED) {
+        uint32_t in_flight = snd_nxt - snd_una;
+        if (in_flight > 0) { // oldest segment only, until congestion control
+            uint32_t n = std::min(snd_mss, in_flight);
+            transmit(prepare_packet_at(snd_una, ACK | (n == in_flight ? PSH : 0), queue_payload(0, n)));
+        } else if (!snd_queue.empty()) { // zero-window probe: 1 byte past the window
+            transmit(prepare_packet(ACK, queue_payload(0, 1)));
+        } else {
+            return;
+        }
+    } else {
+        return; // TODO: teardown states
+    }
+    rto_due = now + rto;
 }
 
 int64_t TcpSocketFile::getsockname(SockAddr &out) {
@@ -757,6 +907,20 @@ UniqueRef<Packet> TcpSocketFile::prepare_packet(uint8_t flags, UniqueRef<Packet>
     uint32_t len = payload == nullptr ? 0 : payload->length();
     uint32_t seq = snd_nxt;
     snd_nxt += len + !!(flags & SYN) + !!(flags & FIN);
+
+    if (snd_nxt != seq) { // uses sequence space: time it, make sure it's retransmitted
+        uint64_t now = rdtsc();
+        if (!rtt_timing) {
+            rtt_timing = true;
+            rtt_seq = snd_nxt;
+            rtt_start = now;
+        }
+        if (!rto_due) {
+            rto_due = now + rto;
+            rto_first = now;
+            arm_timer();
+        }
+    }
     return prepare_packet_at(seq, flags, payload, mss);
 }
 

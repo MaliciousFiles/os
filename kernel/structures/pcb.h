@@ -613,6 +613,22 @@ constexpr uint64_t PROCESS_STACK_SIZE = 64 * 1024;
 void free_strings(char **v);
 sync<void> sleep_until(uint64_t deadline);
 void poll_sleepers();
+
+// Sleep-queue node: fire() runs once the TSC deadline passes.
+// - fire() runs in the scheduler loop with no locks held: only queue work
+// - don't reinsert a node until its fire() has run
+// - lazy rearm: owners keep their own deadline and recheck in fire();
+//   only moving a deadline earlier needs timer_move
+struct TimerNode {
+    uint64_t deadline = 0;
+    TimerNode *next = nullptr;
+    bool queued = false;
+    virtual void fire() = 0;
+protected:
+    ~TimerNode() = default;
+};
+void timer_insert(TimerNode *n, uint64_t deadline);
+bool timer_move(TimerNode *n, uint64_t deadline); // false if not queued (already firing)
 void wake_expired_threads();
 
 struct TCB {

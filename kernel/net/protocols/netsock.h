@@ -7,21 +7,21 @@ namespace Net {
 class NetSockFile : public SocketFile {
 protected:
     struct NetOptions {
-        int tos;
-        int ttl;
-        unsigned char* options;
-        int recvopts;
-        int retopts;
-        int pktinfo;
-        int recvttl;
-        int recvtos;
-        int freebind;
-        int recvorigdstaddr;
-        int minttl;
-        int checksum;
-        int bind_address_no_port;
-        uint32_t local_port_range;
-    } net_options;
+        int tos = 0;
+        int ttl = 64;
+        unsigned char* options = nullptr;
+        int recvopts = 0;
+        int retopts = 0;
+        int pktinfo = 0;
+        int recvttl = 0;
+        int recvtos = 0;
+        int freebind = 0;
+        int recvorigdstaddr = 0;
+        int minttl = 0;
+        int checksum = 0;
+        int bind_address_no_port = 0;
+        uint32_t local_port_range = 0;
+    } net_options{};
     SpinLock net_options_lock;
 public:
     NetSockFile(int type, int protocol) : SocketFile(AF_INET, type, protocol) {}

@@ -40,33 +40,74 @@ bool current_thread_dead() {
 }
 namespace {
 SpinLock sleep_lock;
-struct Sleeper {
-    uint64_t deadline;
+TimerNode *timers = nullptr; // sorted by deadline
+
+void insert_locked(TimerNode *n, uint64_t deadline) {
+    n->deadline = deadline;
+    auto **p = &timers;
+    while (*p && (*p)->deadline <= deadline) p = &(*p)->next;
+    n->next = *p;
+    *p = n;
+    n->queued = true;
+}
+
+bool unlink_locked(TimerNode *n) {
+    if (!n->queued) return false;
+    auto **p = &timers;
+    while (*p != n) p = &(*p)->next;
+    *p = n->next;
+    n->queued = false;
+    return true;
+}
+
+struct Sleeper final : TimerNode {
     coroutine waiter;
-    Sleeper *next = nullptr;
-    static Sleeper *sleepers;
+    explicit Sleeper(uint64_t d) { deadline = d; }
+    void fire() override { ready_queue.add(waiter); }
     bool await_ready() { return rdtsc() >= deadline; }
     void await_suspend(std::coroutine_handle<> h) {
         LockGuard g{sleep_lock};
         waiter = make_coroutine(h);
-        auto **p = &sleepers;
-        while (*p && (*p)->deadline <= deadline) p = &(*p)->next;
-        next = *p;
-        *p = this;
+        insert_locked(this, deadline);
     }
     void await_resume() {}
 };
-Sleeper *Sleeper::sleepers = nullptr;
 }
-sync<void> sleep_until(uint64_t deadline) { co_await Sleeper{deadline, {}}; }
-void poll_sleepers() {
+
+void timer_insert(TimerNode *n, uint64_t deadline) {
     LockGuard g{sleep_lock};
-    uint64_t now = rdtsc();
-    while (Sleeper::sleepers && Sleeper::sleepers->deadline <= now) {
-        auto *s = Sleeper::sleepers;
-        Sleeper::sleepers = s->next;
-        auto waiter = s->waiter;
-        ready_queue.add(waiter);
+    insert_locked(n, deadline);
+}
+
+bool timer_move(TimerNode *n, uint64_t deadline) {
+    LockGuard g{sleep_lock};
+    if (!unlink_locked(n)) return false;
+    insert_locked(n, deadline);
+    return true;
+}
+
+sync<void> sleep_until(uint64_t deadline) { co_await Sleeper{deadline}; }
+
+void poll_sleepers() {
+    // unlink under the lock, fire outside it
+    TimerNode *expired = nullptr;
+    {
+        LockGuard g{sleep_lock};
+        uint64_t now = rdtsc();
+        TimerNode **tail = &expired;
+        while (timers && timers->deadline <= now) {
+            auto *n = timers;
+            timers = n->next;
+            n->queued = false;
+            n->next = nullptr;
+            *tail = n;
+            tail = &n->next;
+        }
+    }
+    while (expired) {
+        auto *n = expired;
+        expired = n->next; // before fire(): a woken sleeper's node goes away
+        n->fire();
     }
 }
 

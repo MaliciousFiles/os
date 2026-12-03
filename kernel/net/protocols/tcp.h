@@ -10,6 +10,9 @@
 #include "net/netif.h"
 #include "net/byte_queue.h"
 #include "async/event.h"
+#include "async/async.h"
+#include "machine/machine.h"
+#include "system_main.h"
 #include "machine/random.cc"
 
 namespace Net {
@@ -106,7 +109,29 @@ private:
     // SND.UNA < ack <= SND.NXT
     bool ack_acceptable(uint32_t ack) const { return seq_lt(snd_una, ack) && seq_le(ack, snd_nxt); }
 
-    Future<int64_t> wait_for_syn_ack;
+    Event state_change{}; // any state transition
+
+    // retransmission (RFC 6298); times in TSC ticks
+    static uint64_t ms_to_tsc(uint64_t ms) { return ms * Sys::tsc_hz / 1000; }
+    uint64_t rto = ms_to_tsc(1000);
+    uint64_t srtt = 0, rttvar = 0;
+    bool has_rtt = false;
+    bool rtt_timing = false; // timing one segment: acked once ack >= rtt_seq
+    uint32_t rtt_seq = 0;
+    uint64_t rtt_start = 0;
+    uint64_t rto_due = 0; // 0 = off
+    uint32_t rto_retries = 0;
+    uint64_t rto_first = 0; // first send of the data being retried (TCP_USER_TIMEOUT)
+
+    // one kernel timer per socket, lazily rearmed to the earliest *_due
+    struct TcpTimer final : impl::TimerNode {
+        TcpSocketFile *sock = nullptr;
+        void fire() override;
+    } timer_node{};
+    bool timer_pending = false;     // queued, or fired and run_timer not done yet
+    uint64_t timer_at = 0;          // where it's queued
+    StrongRef<OpenFile> timer_ref{}; // keeps us alive while pending
+    static async<void> run_timer(StrongRef<OpenFile> ref);
 
     static constexpr uint16_t DEFAULT_MSS = 536;
     uint32_t rcv_mss = DEFAULT_MSS; // ours, advertised
@@ -161,6 +186,7 @@ private:
     [[nodiscard]] FourHash four_hash() const { return {src_ip, src_port, dst_ip, dst_port}; }
 
     TcpSocketFile() : NetSockFile(SOCK_STREAM, PROTO_TCP) {
+        timer_node.sock = this;
         buf_limit = std::min<int>(options.rcvbuf, MAX_RCVBUF);
         snd_limit = std::min<int>(options.sndbuf, MAX_SNDBUF);
     }
@@ -247,6 +273,14 @@ private:
     void drain_ooo();
     void maybe_send_window_update();
     void try_send();
+    UniqueRef<Packet> queue_payload(uint32_t offset, uint32_t n);
+    void ack_advanced();
+    void rtt_sample(uint64_t r);
+    uint64_t rto_max();
+    uint64_t next_due() const { return rto_due; }
+    void arm_timer();
+    void on_timer();
+    void on_rto(uint64_t now);
     uint32_t mask_locked();
 public:
     ~TcpSocketFile() override {
@@ -289,21 +323,22 @@ public:
 
 protected:
     struct TcpOptions {
-        int nodelay;
-        int maxseg;
-        int cork;
-        int keepidle;
-        int keepintvl;
-        int keepcnt;
-        int syncnt;
-        int linger2;
-        int defer_accept;
-        int window_clamp;
-        int user_timeout;
-        int notsent_lowat;
-        int inq;
-        int tx_delay;
-        int rto_max_ms;
+        // Linux defaults
+        int nodelay = 0;
+        int maxseg = 0;
+        int cork = 0;
+        int keepidle = 7200; // s
+        int keepintvl = 75;  // s
+        int keepcnt = 9;
+        int syncnt = 6;
+        int linger2 = 60;    // s
+        int defer_accept = 0;
+        int window_clamp = 0;
+        int user_timeout = 0; // ms, 0 = off
+        int notsent_lowat = -1;
+        int inq = 0;
+        int tx_delay = 0;
+        int rto_max_ms = 120000;
     } tcp_options{};
     SpinLock tcp_options_lock;
 public:
