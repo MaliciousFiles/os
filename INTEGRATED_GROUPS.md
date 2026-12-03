@@ -7,6 +7,14 @@ merges; do not replace them by blindly taking an upstream file.
 
 Repository: `MaliciousFiles/os`.
 
+## Integration base
+
+Pre-integration `main`: `807f9d105cfdc240787a49caca032b9213ba4bce`
+(`update .gitignore`). This is the fixed starting revision for the integration,
+even if `main` advances later. The original local `main` still points here.
+
+## Group revisions
+
 Per-PR changes, shared infrastructure decisions, tests, and remaining gaps:
 [INTEGRATION.md](INTEGRATION.md).
 
