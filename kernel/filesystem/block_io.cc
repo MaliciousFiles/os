@@ -72,8 +72,6 @@ sync<int64_t> BlockIO::read(uint32_t offset, uint32_t desired_n, char *buffer) {
     char *temp = new char[block_size];
     // Debug::printf("reading partial block %d\n",block_number);
     co_await read_block(block_number, temp);
-    // Debug::printf("getting %d bytes starting at block offset
-    // %d\n",actual_n,offset_in_block);
     ::memcpy(buffer, &temp[offset_in_block], actual_n);
     delete[] temp;
   }

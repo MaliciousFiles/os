@@ -15,16 +15,11 @@
 
         .text
 
-// long __clone3(struct clone_args *args, size_t size,
-//               void (*child)(struct pthread *), struct pthread *self)
-//
-// The new thread comes back from the system call with the same registers on
-// its own stack (16-byte aligned), and RAX = 0: it calls child(self), which
-// doesn't return. The caller gets the tid (or -errno).
+// Child resumes on aligned stack, RAX zero
         .global __clone3
 __clone3:
-        mov %rdx, %r8           // the system call keeps them, the new
-        mov %rcx, %r9           // thread needs them
+        mov %rdx, %r8           // Preserve across syscall
+        mov %rcx, %r9
         mov $435, %eax          // clone3
         syscall
         test %rax, %rax
@@ -35,11 +30,7 @@ __clone3:
 1:
         ret
 
-// pthread_t pthread_self(void)
-//
-// The FS base is the thread's struct pthread: CLONE_SETTLS for the threads
-// pthread_create makes, crt0 for the main thread. User mode can read it
-// (CR4.FSGSBASE).
+// FS base points to struct pthread
         .global pthread_self
 pthread_self:
         rdfsbase %rax

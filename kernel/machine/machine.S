@@ -157,9 +157,7 @@ context_switch_:
 	push %r14
 
 	cli               // IF=0  
-	                  // disable interrupts until we restore them correctly
-	                  // below. Handles the case where B wants interrupts disabled
-					  // but A has them enabled.
+	                  // Restore target interrupt state below
 
 	mov %rsp, %fs:8   // IF=0
 
@@ -183,8 +181,7 @@ context_switch_:
 	pop %rbp
 	pop %rbx
 
-	// prev is both the return value (for old threads) and
-	// the first arguments (for new threads)
+	// prev doubles as new-thread argument
 	mov %rax, %rdi
 
 	ret
@@ -216,19 +213,11 @@ generalProtectionHandler_:
         btsq $63, (%rsp) // distinguish #GP from #PF, same hardware frame
         jmp pageFaultHandler_
 pageFaultHandler_:
-        // An interrupt gate: interrupts are disabled until the C++ code turns
-        // them back on, nothing can come in before GS is sorted out.
-        // From user mode (CS RPL 3): switch to the kernel's GS; swap back
-        // before iretq when returning to CPL3.
+        // Establish kernel GS before enabling interrupts
         testb $3, 16(%rsp)
         jz 1f
         swapgs
 1:
-    // we're about to call C++ code
-        //     - Strictly speaking, we only need to to save the caller-saved registers
-        //     - but it is better for debugging purposes to save all of them
-        //     - this will also allow signal handlers to manipulate the machine state in
-        //       the future
         push %r15
         push %r14
         push %r13
@@ -245,12 +234,7 @@ pageFaultHandler_:
         push %rbx
         push %rax
 
-        // The C++ code (and whatever the event loop runs while we wait) is free
-        // to use the x87/MMX/XMM registers, but the interrupted code might have
-        // live values in them. Save them below the trap frame.
-        //     - fxsave needs a 512 byte, 16-byte aligned area
-        //     - this also leaves %rsp 16-byte aligned for the call
-        //     - %rbx is callee-saved, it survives the call
+        // Preserve interrupted FPU state across C++ calls
         mov %rsp, %rbx
         sub $512, %rsp
         and $-16, %rsp
@@ -292,9 +276,7 @@ pageFaultHandler_:
         add $8, %rsp // pop error code
         iretq
 
-	// void call_on_stack_(void *arg, void (*fn)(void *), void *stack_top)
-	//     runs fn(arg) on the given stack then returns on the caller's stack
-	//     stack_top must be 16-byte aligned
+	// stack_top must be 16-byte aligned
 	.global call_on_stack_
 call_on_stack_:
 	push %rbp
@@ -305,10 +287,7 @@ call_on_stack_:
 	pop %rbp
 	ret
 
-	// TLB shootdown IPI, an interrupt gate so IF=0 in here. Saves the
-	// caller-saved general registers and the x87/SSE state: the C++ code may
-	// use the XMM registers, and the interrupted code (kernel or user) can
-	// have live values in them. The kernel is built with -mno-red-zone.
+	// Preserve registers used by C++ handler
 	.global tlbHandler_
 tlbHandler_:
         // from user mode (CS RPL 3): switch to the kernel's GS
@@ -327,8 +306,7 @@ tlbHandler_:
         push %r11
         push %rbx
 
-        // fxsave needs a 512 byte, 16-byte aligned area, this also leaves
-        // %rsp aligned for the call
+        // FXSAVE requires 512 bytes, 16-byte aligned
         mov %rsp, %rbx    // callee-saved, survives the call
         sub $512, %rsp
         and $-16, %rsp
@@ -357,9 +335,7 @@ tlbHandler_:
 1:
         iretq
 
-	// The MXCSR kernel code runs with: all SSE exceptions masked, round to
-	// nearest. Loaded (with fninit for the x87 side) after saving the
-	// interrupted code's state on every entry to the kernel that saves it.
+	// Mask SSE exceptions, round to nearest
 	.section .rodata
 	.balign 4
 	.global kernel_mxcsr
@@ -371,9 +347,7 @@ kernel_mxcsr:
 spuriousHandler_:
         iretq
 
-	// Kill IPI: leave dead-process CR3 on every core; if a zombie was in user,
-	// bounce to the event loop instead of iretq. ACK is done in killHandler
-	// before any bounce. rdi = from_user for killHandler(bool).
+	// Acknowledge kill before abandoning user context
 	.global killHandler_
 killHandler_:
         testb $3, 8(%rsp)
@@ -435,8 +409,7 @@ killHandler_:
         // zombie in user — abandon frame; bounce_to_yield_ resets RSP
         jmp bounce_to_yield_
 
-	// APIC timer. From kernel: acknowledge and return. From user: save the
-	// interrupted state into the TCB (as syscallHandler_ does) and bounce to the scheduler.
+	// Preempt user context only
 	.global timerHandler_
 timerHandler_:
 	testb $3, 8(%rsp)
@@ -501,8 +474,6 @@ timerHandler_:
 	call timerHandler
 	jmp bounce_to_yield_
 
-// CCB layout:          0 self, 8 id, 12 apic_id, 16 stack_top, 24 current_thread, 32 user_rsp
-	// UserContext layout:  0 rax .. 112 r15, 120 rip, 128 rsp, 136 rflags, 144 fs, 152 gs, 160 fpu
 
 	.global bounce_to_yield_
 bounce_to_yield_:

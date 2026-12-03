@@ -11,14 +11,7 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
-/*
- * The kernel's own kernel_main: runs /sbin/init from the ramdisk in an
- * address space of its own, prints its exit code ("init exited: N"), and
- * shuts down once it (every thread of it) is done.
- *
- * Weak: a test with a kernel_main of its own (a kernel-side test) replaces
- * it.
- */
+// Kernel-side tests may override this entry
 
 #include "async/async.h"
 #include "lib/debug.h"
@@ -27,12 +20,12 @@
 #include "kernel_main.h"
 #include "machine/machine.h"
 #include "structures/pcb.h"
-#include "structures/elf.h"
 #include "lib/print.h"
 #include "filesystem/ramdisk.h"
 #include "lib/shared.h"
 #include "io/ps2.h"
 
+#include "net/virtio_driver.h"
 namespace impl { StrongRef<Ext2> fs; }
 
 using namespace impl;
@@ -40,6 +33,7 @@ using namespace impl;
 async<void> kernel_main() {
     PS2::start_interrupts();
     StrongRef<BlockIO> ide{new RamDisk(0)};
+    Net::virtio_net_init();
     fs = co_await Ext2::mount(ide);
 
     StrongRef<Node> init = (co_await fs->find(fs->root, "/sbin/init")).file;

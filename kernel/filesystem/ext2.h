@@ -172,10 +172,6 @@ public:
 
   ~Node() override = default;
 
-  // How many bytes does this i-node represent
-  //    - for a file, the size of the file
-  //    - for a directory, implementation dependent
-  //    - for a symbolic link, the length of the name
   sync<uint32_t> size_in_bytes() override { co_return (co_await inode.readonly()).data().size_low; }
 private:
   sync<uint32_t> get_block(const Ext2Inode& roProof, Mutex<Ext2Inode>::Proof& write, uint32_t number, bool force);
@@ -188,12 +184,8 @@ public:
     co_await device->write(inode_offset, proof.data());
   }
 
-  // read the given block
-  // remember that block size is defined by the file system not the device
   sync<void> read_block(uint32_t block, char *buffer) override // number is LBN
   {
-    // if in shared map, read from that
-    // FRAME_SIZE >= block_size, so this is fine
     uint32_t aligned = ((block*block_size)/FRAME_SIZE)*FRAME_SIZE;
     uint32_t frame_idx = (block*block_size) % FRAME_SIZE;
     auto map_proof = co_await mapped_blocks.readonly();
@@ -214,8 +206,6 @@ public:
   }
 
   sync<void> write_block(uint32_t block, const char *buffer) override {
-    // if in shared map, write to that
-    // FRAME_SIZE >= block_size, so this is fine
     uint32_t aligned = ((block*block_size)/FRAME_SIZE)*FRAME_SIZE;
     uint32_t frame_idx = (block*block_size) % FRAME_SIZE;
     auto map_proof = co_await mapped_blocks;
@@ -307,13 +297,7 @@ public:
   // true if this node is a symbolic link
   sync<bool> is_symlink() { co_return co_await get_type() == Ext2Inode::SymbolicLink; }
 
-  // If this node is a symbolic link, fill the buffer with
-  // the name the link referes to.
-  //
-  // Panics if the node is not a symbolic link
-  //
-  // The buffer needs to be at least as big as the the value
-  // returned by size_in_byte()
+  // Requires symlink and size_in_bytes-sized buffer
   sync<void> get_symbol(char *buffer)
   {
     ASSERT(co_await is_symlink());
@@ -395,8 +379,6 @@ public:
     co_return entry;
   }
 
-  // Returns the number of entries in a directory node
-  // Panics if not a directory
   sync<uint32_t> entry_count()
   {
     uint32_t entries = 0;
@@ -501,13 +483,10 @@ private:
   Ext2(StrongRef<BlockIO> device) : device(device) { }
 
 public:
-  // Required (INCOMPAT) feature bits we support. FILETYPE is common and
-  // compatible with our directory entry parsing (name length is 8 bits).
   static constexpr uint32_t INCOMPAT_FILETYPE = 0x2;
   static constexpr uint32_t INCOMPAT_SUPPORTED = INCOMPAT_FILETYPE;
 
-  // Mount an existing file system residing on the given device
-  // Panics if the file system is invalid
+  // Invalid filesystem panics
   static sync<StrongRef<Ext2>> mount(StrongRef<BlockIO> device)
   {
     auto ext2 = StrongRef{new Ext2{StrongRef<BlockIO>{new CachedBlockIO{device}}}};
@@ -566,13 +545,9 @@ public:
 
   ~Ext2() = default;
 
-  // Returns the block size of the file system. Doesn't have
-  // to match that of the underlying device
+  // May differ from device block size
   sync<uint32_t> get_block_size() { co_return 1024 << (co_await superblock.readonly()).data().block_size_shift; }
 
-  // Returns the actual size of an i-node. Ext2 specifies that
-  // an i-node will have a minimum size of 128B but could have
-  // more bytes for extended attributes
   sync<uint32_t> get_inode_size() {
     auto proof = co_await superblock.readonly();
     co_return proof.data().major_version < 1 ? V0_INODE_SIZE : proof.data().inode_size;
@@ -747,7 +722,8 @@ public:
   }
 
   struct FileResult { StrongRef<Node> file; int64_t error; };
-  sync<FileResult> create(StrongRef<Node> start, char *path, uint32_t mode) {
+  sync<FileResult> create(StrongRef<Node> start, char *path, uint32_t mode,
+                          uint16_t type = Ext2Inode::File, bool exclusive = false) {
     if ((co_await superblock.readonly()).data().unallocated_inodes == 0) co_return {{}, Syscall::ENOSPC}; // out of inodes!
 
     struct Copy { char *p; ~Copy() { delete[] p; } } copy{new char[strlen(path) + 1]};
@@ -770,7 +746,7 @@ public:
 
     auto dir_proof = co_await dir->dir_lock; // one create at a time per directory
     if (auto exists = co_await dir->find_entry_inode(name); exists != nullptr)
-      co_return {co_await get_node(exists->inode), 0};
+      co_return exclusive ? FileResult{{}, Syscall::EEXIST} : FileResult{co_await get_node(exists->inode), 0};
 
     uint32_t now = Sys::unix_time();
     co_await dir->edit_inode([now](Ext2Inode& inode) { inode.ctime = std::max(inode.ctime, now); });
@@ -811,7 +787,7 @@ public:
     wr_proof.unlock();
 
     Ext2Inode inode{
-      .mode = (uint16_t)((mode & 0xFFF) | Ext2Inode::File),
+      .mode = (uint16_t)((mode & 0xFFF) | type),
       .atime = now,
       .ctime = now,
       .mtime = now,
@@ -854,17 +830,7 @@ public:
     co_return {ret, 0};
   }
 
-  // Traverse "path" starting at the given node
-  //
-  // Path might be absolute or relative.
-  //
-  // Follows symbolic links for intermediate nodes
-  //
-  // Returns StrongPtr{} (null) in case of errors. For example:
-  //   - node is not a directory
-  //   - the path is invalid
-  //   - too many symbolic link traversals (> 100)
-  //
+  // Follows intermediate symlinks, null on failure
   static constexpr uint8_t MAX_SYMLINKS = 100;
   sync<FileResult> find(StrongRef<Node> dir, const char *path, bool followSyms = true)
   {

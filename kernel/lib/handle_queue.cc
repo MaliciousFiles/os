@@ -131,6 +131,8 @@ namespace impl {
     bool active = true;
     while (true) {
       poll_sleepers();
+      poll_timers();
+      wake_expired_threads();
       if (run_one_coroutine(active)) continue;
       if (run_one_thread(active)) continue;
 

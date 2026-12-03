@@ -1,17 +1,14 @@
 #pragma once
 
 typedef unsigned long nfds_t;
-
-struct pollfd {
-    int fd;
-    short events;
-    short revents;
-};
-
-#define POLLIN   0x0001
-#define POLLOUT  0x0004
-#define POLLERR  0x0008
-#define POLLHUP  0x0010
-#define POLLNVAL 0x0020
-
-int poll(struct pollfd* fds, nfds_t nfds, int timeout);
+struct pollfd { int fd; short events, revents; };
+#define POLLIN 0x001
+#define POLLPRI 0x002
+#define POLLOUT 0x004
+#define POLLERR 0x008
+#define POLLHUP 0x010
+#define POLLNVAL 0x020
+#define POLLRDNORM 0x040
+#define POLLWRNORM 0x100
+#define POLLRDHUP 0x2000
+int poll(struct pollfd *fds, nfds_t count, int timeout);

@@ -16,6 +16,7 @@
 
 #include "ccb.h"
 #include "lib/handle_queue.h"
+#include "async/async.h"
 #include "machine/machine.h"
 #include "machine/x86_64.h"
 #include "structures/gdt.h"
@@ -29,9 +30,83 @@
 static_assert(offsetof(impl::TCB, context) == 0);
 
 namespace impl {
+
+sync<uint64_t> OpenFile::read(char *, uint64_t) { co_return Syscall::EINVAL; }
+sync<uint64_t> OpenFile::write(char *, uint64_t) { co_return Syscall::EINVAL; }
 bool current_thread_dead() {
     auto *t = CCB::current()->current_thread;
     return t && t->zombie;
+}
+bool current_signal_pending() {
+    auto *t = CCB::current()->current_thread;
+    return t && t->signal_pending();
+}
+namespace {
+SpinLock sleep_lock;
+TimerNode *timers = nullptr; // sorted by deadline
+
+void insert_locked(TimerNode *n, uint64_t deadline) {
+    n->deadline = deadline;
+    auto **p = &timers;
+    while (*p && (*p)->deadline <= deadline) p = &(*p)->next;
+    n->next = *p;
+    *p = n;
+    n->queued = true;
+}
+
+bool unlink_locked(TimerNode *n) {
+    if (!n->queued) return false;
+    auto **p = &timers;
+    while (*p != n) p = &(*p)->next;
+    *p = n->next;
+    n->queued = false;
+    return true;
+}
+}
+
+void timer_insert(TimerNode *n, uint64_t deadline) {
+    LockGuard g{sleep_lock};
+    insert_locked(n, deadline);
+}
+
+bool timer_move(TimerNode *n, uint64_t deadline) {
+    LockGuard g{sleep_lock};
+    if (!unlink_locked(n)) return false;
+    insert_locked(n, deadline);
+    return true;
+}
+
+bool timer_remove(TimerNode *n) {
+    LockGuard g{sleep_lock};
+    return unlink_locked(n);
+}
+
+namespace {
+async<void> run_close_cleanup(StrongRef<OpenFile> f) { co_await f->close_cleanup(); }
+}
+void spawn_close_cleanup(StrongRef<OpenFile> f) { run_close_cleanup(f); }
+
+void poll_timers() {
+    // Fire outside timer lock
+    TimerNode *expired = nullptr;
+    {
+        LockGuard g{sleep_lock};
+        uint64_t now = rdtsc();
+        TimerNode **tail = &expired;
+        while (timers && timers->deadline <= now) {
+            auto *n = timers;
+            timers = n->next;
+            n->queued = false;
+            n->next = nullptr;
+            *tail = n;
+            tail = &n->next;
+        }
+    }
+    while (expired) {
+        auto *n = expired;
+        expired = n->next; // fire may destroy node
+        n->fire();
+    }
 }
 
 ChainingHashMap<WeakRef<PCB>> PCB::process_table{1024};
@@ -721,7 +796,10 @@ bool TCB::deliver_signal(const FaultInfo &fault) {
                 PCB::queue_signal(process->pending, process->signal_source, process->signal_rt_queue, 14, {0, PCB::SI_KERNEL});
         }
         if (!sig) sig = take_pending(source);
-        if (!sig) return true;
+        if (!sig) {
+            if (restore_wait_mask) { blocked_signals = saved_wait_mask; restore_wait_mask = false; }
+            return true;
+        }
         action = process->actions[sig];
         if (action.handler > PCB::SIG_IGN && (action.flags & Syscall::SA_RESETHAND)) process->actions[sig] = {};
     }
@@ -770,7 +848,8 @@ bool TCB::deliver_signal(const FaultInfo &fault) {
     frame.uc.stack[0] = altstack.sp;
     frame.uc.stack[1] = stack_flags;
     frame.uc.stack[2] = altstack.size;
-    frame.uc.mask = old_mask;
+    frame.uc.mask = restore_wait_mask ? saved_wait_mask : old_mask;
+    restore_wait_mask = false;
     frame.uc.fpregs = (sp + offsetof(SignalFrame, fpstate) + 15) & ~15ull;
     memcpy(reinterpret_cast<uint8_t*>(&frame) + frame.uc.fpregs - sp, context.fpu, sizeof(context.fpu));
     // the ucontext is what rt_sigreturn restores, so it has the restart applied

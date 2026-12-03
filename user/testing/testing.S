@@ -11,12 +11,6 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
-// u64 preserved(void), see testing.h
-//
-// Loads known values into every register a system call has to preserve
-// (all but RAX, RCX, R11), makes a sched_yield (which blocks, the thread can
-// come back on another core) and returns a nonzero value if any changed.
-// Keeps the callee-saved registers it uses, an ordinary function to C.
 
         .text
         .global preserved

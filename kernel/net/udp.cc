@@ -1,0 +1,536 @@
+// Acquire table, socket, then poll locks.
+
+#include "async/event.h"
+#include "machine/machine.h"
+#include "net/byte_order.h"
+#include "net/netif.h"
+#include "net/socket.h"
+#include "net/protocols/netsock.h"
+#include "structures/polling.h"
+#include "syscall.h"
+
+namespace Net {
+
+namespace {
+
+struct [[gnu::packed]] UdpHeader {
+  uint16_t src_port; // big-endian, like the rest
+  uint16_t dst_port;
+  uint16_t length;   // header + payload
+  uint16_t checksum; // Zero disables checksum
+};
+static_assert(sizeof(UdpHeader) == 8);
+
+constexpr uint16_t EPHEMERAL_FIRST = 32768; // Linux's default range
+constexpr uint16_t EPHEMERAL_LAST = 60999;
+constexpr uint32_t MAX_GROUPS = 8;          // memberships per socket
+constexpr int DEFAULT_RCVBUF = 212992;      // Linux's default
+// Charge whole frames, even for tiny datagrams
+constexpr uint64_t DATAGRAM_COST = FRAME_SIZE;
+
+struct Datagram {
+  Datagram *next = nullptr;
+  UniqueRef<Packet> packet;
+  Ipv4Addr src;
+  uint16_t src_port;
+};
+
+class UdpSocket;
+
+SpinLock table_lock;
+UdpSocket *all_sockets = nullptr; // every UDP socket, bound or not
+uint16_t next_ephemeral = EPHEMERAL_FIRST;
+
+UniqueRef<Packet> copy_of(Packet &packet) {
+  UniqueRef<Packet> copy{new Packet};
+  memcpy(copy->append(packet.length()), packet.data(), packet.length());
+  return copy;
+}
+
+NetIf *netif_with_addr(Ipv4Addr addr) {
+  for (NetIf *n = netifs(); n; n = n->next_registered) {
+    if (n->addr == addr) return n;
+  }
+  return nullptr;
+}
+
+class UdpSocket final : public NetSockFile {
+  // Guarded by table_lock
+  UdpSocket *prev_socket = nullptr;
+  UdpSocket *next_socket = nullptr;
+  bool bound = false;
+  bool listed = true;
+  bool address_only = false;
+  bool reuse_addr = false; // Reuse policy at bind time
+  bool reuse_port = false;
+  Ipv4Addr local_addr = IPV4_ANY;
+  uint16_t local_port = 0;
+  bool connected = false;
+  Ipv4Addr peer_addr = 0;
+  uint16_t peer_port = 0;
+  struct Membership {
+    Ipv4Addr group;
+    NetIf *netif;
+  } groups[MAX_GROUPS];
+  uint32_t group_count = 0;
+
+  // Guarded by lock
+  SpinLock lock;
+  Datagram *head = nullptr;
+  Datagram *tail = nullptr;
+  uint64_t queued = 0; // DATAGRAM_COST per queued datagram
+  Event has_data;
+  bool read_shut = false;
+  bool write_shut = false;
+
+public:
+  UdpSocket() : NetSockFile(SOCK_DGRAM, IPPROTO_UDP) {
+    options.rcvbuf = DEFAULT_RCVBUF;
+    LockGuard g{table_lock};
+    next_socket = all_sockets;
+    if (all_sockets) all_sockets->prev_socket = this;
+    all_sockets = this;
+  }
+
+  // Serialize destruction with udp_input
+  ~UdpSocket() override {
+    detach();
+    while (head) {
+      Datagram *d = head;
+      head = d->next;
+      delete d;
+    }
+  }
+
+  void detach() {
+    {
+      LockGuard g{table_lock};
+      if (!listed) return;
+      listed = false;
+      if (prev_socket) prev_socket->next_socket = next_socket;
+      else all_sockets = next_socket;
+      if (next_socket) next_socket->prev_socket = prev_socket;
+      for (uint32_t i = 0; i < group_count; i++) leave_locked(groups[i]);
+      group_count = 0; bound = false;
+    }
+    LockGuard g{lock};
+    read_shut = write_shut = true;
+    has_data.trigger();
+    poll_queue.notify(Poll::IN | Poll::HUP);
+  }
+
+  sync<void> close_cleanup() override { detach(); co_return; }
+
+  static int64_t create(int type, int protocol, StrongRef<impl::OpenFile> &out) {
+    if (type != SOCK_DGRAM) return Syscall::EPROTONOSUPPORT;
+    if (protocol != 0 && protocol != IPPROTO_UDP) return Syscall::EPROTONOSUPPORT;
+    out = StrongRef<impl::OpenFile>{new UdpSocket};
+    return 0;
+  }
+
+
+  sync<int64_t> bind(const SockAddr &sa) override {
+    Ipv4Addr addr;
+    uint16_t port;
+    if (auto error = to_inet(sa, addr, port)) co_return error;
+    NetOptions ip;
+    { LockGuard g{net_options_lock}; ip = net_options; }
+    if (!ip.freebind && addr != IPV4_ANY && !is_loopback(addr) && !is_multicast(addr) && addr != IPV4_BROADCAST &&
+        netif_with_addr(addr) == nullptr)
+      co_return Syscall::EADDRNOTAVAIL;
+
+    bool want_reuse_addr, want_reuse_port;
+    {
+      LockGuard g{options_lock};
+      want_reuse_addr = options.reuse_addr;
+      want_reuse_port = options.reuse_port;
+    }
+
+    LockGuard g{table_lock};
+    if (bound || address_only) co_return Syscall::EINVAL;
+    reuse_addr = want_reuse_addr;
+    reuse_port = want_reuse_port;
+    if (!port && ip.bind_address_no_port) {
+      local_addr = addr; address_only = true;
+      co_return 0;
+    }
+    if (port == 0) {
+      port = free_ephemeral_port_locked();
+      if (port == 0) co_return Syscall::EADDRINUSE;
+    } else if (conflicts_locked(addr, port)) {
+      co_return Syscall::EADDRINUSE;
+    }
+    local_addr = addr;
+    local_port = port;
+    bound = true;
+    co_return 0;
+  }
+
+  sync<int64_t> connect(const SockAddr &sa, bool) override {
+    if (sa.family() == AF_UNSPEC) {
+      LockGuard g{table_lock};
+      connected = false;
+      co_return 0;
+    }
+    Ipv4Addr addr;
+    uint16_t port;
+    if (auto error = to_inet(sa, addr, port)) co_return error;
+    if (port == 0) co_return Syscall::EINVAL;
+    if (addr == IPV4_ANY) addr = IPV4_LOOPBACK;
+    Route r = route(addr);
+    if (r.netif == nullptr) co_return Syscall::ENETUNREACH;
+
+    LockGuard g{table_lock};
+    if (!bound) {
+      if (auto error = autobind_locked()) co_return error;
+    }
+    if (local_addr == IPV4_ANY) local_addr = r.src;
+    connected = true;
+    peer_addr = addr;
+    peer_port = port;
+    co_return 0;
+  }
+
+  int64_t getsockname(SockAddr &out) override {
+    LockGuard g{table_lock};
+    out = from_inet(local_addr, local_port);
+    return 0;
+  }
+
+  int64_t getpeername(SockAddr &out) override {
+    LockGuard g{table_lock};
+    if (!connected) return Syscall::ENOTCONN;
+    out = from_inet(peer_addr, peer_port);
+    return 0;
+  }
+
+  int64_t shutdown(int how) override {
+    if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) return Syscall::EINVAL;
+    {
+      LockGuard g{table_lock};
+      if (!connected) return Syscall::ENOTCONN;
+    }
+    LockGuard g{lock};
+    if (how != SHUT_WR) read_shut = true;
+    if (how != SHUT_RD) write_shut = true;
+    has_data.trigger();
+    poll_queue.notify(mask_locked());
+    return 0;
+  }
+
+
+  sync<int64_t> sendto(const IoBuffer &data, uint64_t len, int, const SockAddr *dest) override {
+    if (len + sizeof(UdpHeader) > Packet::MAX_PAYLOAD) co_return Syscall::EMSGSIZE;
+    {
+      LockGuard g{lock};
+      if (write_shut) co_return Syscall::EPIPE;
+    }
+
+    Ipv4Addr dst = IPV4_ANY;
+    uint16_t dst_port = 0;
+    if (dest) {
+      if (auto error = to_inet(*dest, dst, dst_port)) co_return error;
+      if (dst_port == 0) co_return Syscall::EINVAL;
+    }
+
+    int send_ttl, send_mc_ttl, loop, broadcast;
+    NetOptions ip;
+    { LockGuard g{net_options_lock}; ip = net_options; }
+    Ipv4Addr mc_if;
+    {
+      LockGuard g{options_lock};
+      send_ttl = ip.ttl;
+      send_mc_ttl = ip.multicast_ttl;
+      loop = ip.multicast_loop;
+      mc_if = ip.multicast_if;
+      broadcast = options.broadcast;
+    }
+
+    Ipv4Addr src;
+    uint16_t src_port;
+    {
+      LockGuard g{table_lock};
+      if (!dest) {
+        if (!connected) co_return Syscall::EDESTADDRREQ;
+        dst = peer_addr;
+        dst_port = peer_port;
+      }
+      if (!bound) {
+        if (auto error = autobind_locked()) co_return error;
+      }
+      src = is_multicast(local_addr) ? IPV4_ANY : local_addr; // a group isn't a source
+      src_port = local_port;
+    }
+
+    if (dst == IPV4_BROADCAST && !broadcast) co_return Syscall::EACCES;
+    if (dst == IPV4_ANY) dst = IPV4_LOOPBACK;
+
+    // Resolve source before checksumming
+    NetIf *via = nullptr;
+    if (is_multicast(dst) && mc_if != IPV4_ANY) {
+      via = netif_with_addr(mc_if);
+      if (via == nullptr) co_return Syscall::EADDRNOTAVAIL;
+    }
+    Route r = via ? Route{via, dst, via->addr, netif_gen()} : route(dst);
+    if (r.netif == nullptr) co_return Syscall::ENETUNREACH;
+    if (src == IPV4_ANY) src = r.src;
+
+    UniqueRef<Packet> packet{new Packet};
+    data.read(0, packet->append(uint32_t(len)), len);
+    auto *h = (UdpHeader *)packet->prepend(sizeof(UdpHeader));
+    uint16_t length = uint16_t(packet->length());
+    h->src_port = hton16(src_port);
+    h->dst_port = hton16(dst_port);
+    h->length = hton16(length);
+    h->checksum = 0;
+    uint16_t sum = checksum_finish(checksum_add(packet->data(), length, pseudo_header_sum(src, dst, PROTO_UDP, length)));
+    h->checksum = sum ? sum : 0xFFFF; // 0 would mean "no checksum"
+
+    uint8_t out_ttl = uint8_t(is_multicast(dst) ? send_mc_ttl : send_ttl);
+    // Avoid duplicate loopback delivery
+    if (is_multicast(dst) && loop && !r.netif->is_loopback()) {
+      Route local{&loopback(), dst, src, netif_gen()};
+      ip_output(copy_of(*packet.operator->()), local, src, dst, PROTO_UDP, out_ttl, ip.tos, ip.options, ip.options_len);
+    }
+    if (int64_t error = ip_output(packet, r, src, dst, PROTO_UDP, out_ttl, ip.tos, ip.options, ip.options_len)) co_return error;
+    co_return int64_t(len);
+  }
+
+
+  sync<int64_t> recvfrom(IoBuffer &data, uint64_t len, int flags, SockAddr *src) override {
+    uint64_t deadline = 0;
+    {
+      LockGuard g{options_lock};
+      const auto &timeout = options.rcvtimeo;
+      if (timeout.sec || timeout.usec) {
+        uint64_t ticks, fraction = uint64_t(timeout.usec) * (Sys::tsc_hz / 1000000);
+        if (__builtin_mul_overflow(uint64_t(timeout.sec), Sys::tsc_hz, &ticks) ||
+            __builtin_add_overflow(ticks, fraction, &ticks) ||
+            __builtin_add_overflow(rdtsc(), ticks, &deadline)) deadline = ~uint64_t(0);
+      }
+    }
+    struct Watcher : PollWaiter {
+      impl::WaitingThread waiter;
+      PollQueue &queue;
+      explicit Watcher(PollQueue &queue) : queue(queue) { queue.add(this); }
+      ~Watcher() override { queue.remove(this); }
+      void wake(uint32_t) override { waiter.wakeup(); }
+    } watcher{poll_queue};
+    LockGuard g{lock};
+    while (head == nullptr) {
+      if (read_shut) co_return 0;
+      if ((flags & MSG_DONTWAIT) || (deadline && rdtsc() >= deadline)) co_return Syscall::EAGAIN;
+      if (impl::current_signal_pending()) co_return Syscall::EINTR;
+      watcher.waiter.reset();
+      uint64_t check_at = rdtsc() + Sys::tsc_hz / 100;
+      lock.unlock();
+      co_await watcher.waiter.sleep_until(deadline ? std::min(deadline, check_at) : check_at);
+      lock.lock();
+      if (impl::current_thread_dead()) co_return Syscall::EINTR;
+    }
+    Datagram *d = head;
+    uint64_t size = d->packet->length();
+    uint64_t copy = size < len ? size : len;
+    data.write(0, d->packet->data(), copy);
+    if (src) *src = from_inet(d->src, d->src_port);
+    if (!(flags & MSG_PEEK)) {
+      head = d->next;
+      if (head == nullptr) tail = nullptr;
+      queued -= DATAGRAM_COST;
+      delete d;
+      poll_queue.notify(mask_locked());
+    }
+    co_return int64_t((flags & MSG_TRUNC) ? size : copy);
+  }
+
+  uint32_t poll_mask() override {
+    LockGuard g{lock};
+    return mask_locked();
+  }
+
+  // table_lock held
+  void deliver(UniqueRef<Packet> packet, Ipv4Addr src, uint16_t src_port) {
+    int rcvbuf;
+    {
+      LockGuard g{options_lock};
+      rcvbuf = options.rcvbuf;
+    }
+    LockGuard g{lock};
+    if (read_shut) return;
+    if (queued + DATAGRAM_COST > uint64_t(rcvbuf)) return;
+    auto *d = new Datagram{.next = nullptr, .packet = packet, .src = src, .src_port = src_port};
+    if (tail) tail->next = d;
+    else head = d;
+    tail = d;
+    queued += DATAGRAM_COST;
+    has_data.trigger();
+    poll_queue.notify(mask_locked());
+  }
+
+  // table_lock held, higher score wins
+  int match_locked(Ipv4Addr dst, uint16_t dst_port, Ipv4Addr src, uint16_t src_port) const {
+    if (!bound || local_port != dst_port) return -1;
+    int score = 0;
+    if (local_addr != IPV4_ANY) {
+      if (local_addr != dst) return -1;
+      score += 2;
+    }
+    if (connected) {
+      if (peer_addr != src || peer_port != src_port) return -1;
+      score += 4;
+    }
+    return score;
+  }
+
+  bool joined_locked(Ipv4Addr group) const {
+    for (uint32_t i = 0; i < group_count; i++) {
+      if (groups[i].group == group) return true;
+    }
+    return false;
+  }
+
+  UdpSocket *next() const { return next_socket; }
+
+
+  int64_t membership(Ipv4Addr group, NetIf *netif, bool join) override {
+    LockGuard g{table_lock};
+    return join ? join_locked(group, netif) : drop_locked(group, netif);
+  }
+
+private:
+  uint32_t mask_locked() const {
+    uint32_t mask = Poll::OUT | Poll::WRNORM; // sending never waits
+    if (head || read_shut) mask |= Poll::IN | Poll::RDNORM;
+    return mask;
+  }
+
+  // table_lock held
+  bool conflicts_locked(Ipv4Addr addr, uint16_t port) const {
+    for (UdpSocket *s = all_sockets; s; s = s->next_socket) {
+      if (s == this || !s->bound || s->local_port != port) continue;
+      bool overlap = s->local_addr == addr || s->local_addr == IPV4_ANY || addr == IPV4_ANY;
+      if (!overlap) continue;
+      bool shared = (reuse_addr && s->reuse_addr) || (reuse_port && s->reuse_port);
+      if (!shared) return true;
+    }
+    return false;
+  }
+
+  // table_lock held, zero on exhaustion
+  uint16_t free_ephemeral_port_locked() {
+    uint32_t range;
+    { LockGuard g{net_options_lock}; range = net_options.local_port_range; }
+    uint16_t first = std::max<uint16_t>(EPHEMERAL_FIRST, uint16_t(range));
+    uint16_t last = uint16_t(range >> 16) ? std::min<uint16_t>(EPHEMERAL_LAST, uint16_t(range >> 16)) : EPHEMERAL_LAST;
+    if (last < first) return 0;
+    uint32_t RANGE = uint32_t(last) - first + 1;
+    if (next_ephemeral < first || next_ephemeral > last) next_ephemeral = first;
+    for (uint32_t tries = 0; tries < RANGE; tries++) {
+      uint16_t port = next_ephemeral;
+      next_ephemeral = port == last ? first : uint16_t(port + 1);
+      bool used = false;
+      for (UdpSocket *s = all_sockets; s && !used; s = s->next_socket) used = s->bound && s->local_port == port;
+      if (!used) return port;
+    }
+    return 0;
+  }
+
+  int64_t autobind_locked() {
+    uint16_t port = free_ephemeral_port_locked();
+    if (port == 0) return Syscall::EAGAIN;
+    address_only = false;
+    local_port = port;
+    bound = true;
+    return 0;
+  }
+
+  // table_lock held
+  static bool host_joined_locked(Ipv4Addr group, NetIf *netif, const UdpSocket *skip) {
+    for (UdpSocket *s = all_sockets; s; s = s->next_socket) {
+      if (s == skip) continue;
+      for (uint32_t i = 0; i < s->group_count; i++) {
+        if (s->groups[i].group == group && s->groups[i].netif == netif) return true;
+      }
+    }
+    return false;
+  }
+
+  int64_t join_locked(Ipv4Addr group, NetIf *netif) {
+    for (uint32_t i = 0; i < group_count; i++) {
+      if (groups[i].group == group && groups[i].netif == netif) return Syscall::EADDRINUSE;
+    }
+    if (group_count == MAX_GROUPS) return Syscall::ENOBUFS;
+    if (!host_joined_locked(group, netif, this)) netif->multicast_changed(group, true);
+    groups[group_count++] = {group, netif};
+    return 0;
+  }
+
+  int64_t drop_locked(Ipv4Addr group, NetIf *netif) {
+    for (uint32_t i = 0; i < group_count; i++) {
+      if (groups[i].group == group && groups[i].netif == netif) {
+        Membership m = groups[i];
+        groups[i] = groups[--group_count];
+        leave_locked(m);
+        return 0;
+      }
+    }
+    return Syscall::EADDRNOTAVAIL;
+  }
+
+  void leave_locked(Membership m) {
+    if (!host_joined_locked(m.group, m.netif, this)) m.netif->multicast_changed(m.group, false);
+  }
+};
+
+void udp_input(UniqueRef<Packet> packet, const Ipv4Info &info) {
+  if (packet->length() < sizeof(UdpHeader)) return;
+  auto *h = (UdpHeader *)packet->data();
+  uint16_t length = ntoh16(h->length);
+  if (length < sizeof(UdpHeader) || length > packet->length()) return;
+  packet->truncate(length);
+  if (h->checksum != 0 &&
+      checksum_finish(checksum_add(packet->data(), length, pseudo_header_sum(info.src, info.dst, PROTO_UDP, length))) != 0)
+    return;
+  uint16_t src_port = ntoh16(h->src_port);
+  uint16_t dst_port = ntoh16(h->dst_port);
+  packet->strip(sizeof(UdpHeader));
+
+  LockGuard g{table_lock};
+
+  if (is_multicast(info.dst) || info.dst == IPV4_BROADCAST) {
+    // IP_MULTICAST_ALL includes other sockets' memberships.
+    // Loopback membership matches any interface.
+    if (is_multicast(info.dst)) {
+      bool joined = false;
+      for (UdpSocket *s = all_sockets; s && !joined; s = s->next()) joined = s->joined_locked(info.dst);
+      if (!joined) return;
+    }
+    UdpSocket *last = nullptr;
+    for (UdpSocket *s = all_sockets; s; s = s->next()) {
+      if (s->match_locked(info.dst, dst_port, info.src, src_port) < 0) continue;
+      if (last) last->deliver(copy_of(*packet.operator->()), info.src, src_port);
+      last = s;
+    }
+    if (last) last->deliver(packet, info.src, src_port);
+    return;
+  }
+
+  // Most specific unicast match wins
+  UdpSocket *best = nullptr;
+  int best_score = -1;
+  for (UdpSocket *s = all_sockets; s; s = s->next()) {
+    int score = s->match_locked(info.dst, dst_port, info.src, src_port);
+    if (score > best_score) {
+      best = s;
+      best_score = score;
+    }
+  }
+  if (best) best->deliver(packet, info.src, src_port);
+}
+
+[[maybe_unused]] const RegisterSocketType udp_socket{AF_INET, SOCK_DGRAM, UdpSocket::create, nullptr};
+[[maybe_unused]] const RegisterProtocol udp_protocol{PROTO_UDP, udp_input};
+
+} // namespace
+
+} // namespace Net

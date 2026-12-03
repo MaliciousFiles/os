@@ -15,28 +15,8 @@
 
 #include <cstdint>
 
-/*
- * Per-core GDT and TSS
- *
- * Each core has its own (in its CCB), so each core's TSS can sit at the same
- * selector, and ltr marking it busy doesn't affect the other cores.
- *
- * Entries 0..6 are copied from Limine's GDT, so the kernel segments keep
- * their selectors and values:
- * https://codeberg.org/Limine/limine-protocol/src/branch/trunk/PROTOCOL.md
- *
- *     0x00 null
- *     0x08 16-bit code    0x10 16-bit data
- *     0x18 32-bit code    0x20 32-bit data
- *     0x28 64-bit code    0x30 64-bit data
- *
- * followed by
- *
- *     0x38 user data      0x40 user code      0x48 TSS (two entries)
- *
- * syscall/sysret (see IA32_STAR) need kernel data right after kernel code,
- * and user data right before user code.
- */
+// Per-core TSS avoids shared busy bits.
+// STAR requires adjacent code/data selectors.
 class GDT {
 public:
   static constexpr uint16_t KERNEL_CS = 0x28;
@@ -59,12 +39,10 @@ public:
 
   static constexpr uint64_t N_LIMINE = 7; // entries copied from Limine
 
-  // Only load() uses it. Public like everything else: the CCB contains a GDT
-  // and has to stay standard-layout for offsetof (see syscallEntry_).
+  // Public to preserve CCB standard layout
   uint64_t entries[N_LIMINE + 4];
 
-  // rsp[0] is the stack the CPU switches to on an interrupt or exception in
-  // user mode. Has to be set before entering user mode.
+  // Set before entering user mode
   TSS tss{};
 
   // Copies the kernel entries from the current (Limine's) GDT
@@ -72,7 +50,5 @@ public:
   GDT(const GDT &) = delete;
   GDT &operator=(const GDT &) = delete;
 
-  // Loads this GDT and the TSS on the current core. The segment registers
-  // keep their (Limine) selectors, they mean the same thing here.
   void load();
 };

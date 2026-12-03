@@ -16,10 +16,23 @@
 // System call numbers, Linux x86-64's (kernel/syscall.h)
 
 #define SYS_read 0
+#define SYS_poll 7
+#define SYS_sendmsg 46
+#define SYS_recvmsg 47
+#define SYS_epoll_wait 232
+#define SYS_epoll_ctl 233
+#define SYS_epoll_pwait 281
+#define SYS_timerfd_create 283
+#define SYS_timerfd_settime 286
+#define SYS_timerfd_gettime 287
+#define SYS_eventfd2 290
+#define SYS_epoll_create1 291
+#define SYS_recvmmsg 299
+#define SYS_sendmmsg 307
+#define SYS_epoll_pwait2 441
 #define SYS_write 1
 #define SYS_open 2
 #define SYS_close 3
-#define SYS_poll 7
 #define SYS_lseek 8
 #define SYS_mmap 9
 #define SYS_brk 12
@@ -34,10 +47,24 @@
 #define SYS_alarm 37
 #define SYS_getpid 39
 #define SYS_clone 56
+#define SYS_socket 41
+#define SYS_connect 42
+#define SYS_accept 43
+#define SYS_sendto 44
+#define SYS_recvfrom 45
+#define SYS_shutdown 48
+#define SYS_bind 49
+#define SYS_listen 50
+#define SYS_getsockname 51
+#define SYS_getpeername 52
+#define SYS_socketpair 53
+#define SYS_setsockopt 54
+#define SYS_getsockopt 55
 #define SYS_fork 57
 #define SYS_execve 59
 #define SYS_exit 60        // ends the calling thread
 #define SYS_wait4 61
+#define SYS_fcntl 72
 #define SYS_kill 62
 #define SYS_getcwd 79
 #define SYS_chdir 80
@@ -57,6 +84,7 @@
 #define SYS_openat 257
 #define SYS_dup3 292
 #define SYS_pipe2 293
+#define SYS_accept4 288
 #define SYS_execveat 322
 #define SYS_clone3 435
 #define SYS_graphics_fill 1000

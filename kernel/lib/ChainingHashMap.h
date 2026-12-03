@@ -1,6 +1,3 @@
-//
-// Created by mtr2462 on 10/13/26.
-//
 
 #pragma once
 #include <cstdint>
@@ -8,12 +5,14 @@
 
 namespace impl
 {
-template<typename T> class ChainingHashMap
+template<typename T, typename K=uint64_t> class ChainingHashMap
 {
+using HashFunc = uint64_t(*)(K);
+
 struct Chain
 {
     Chain *next;
-    uint64_t key;
+    K key;
     T item;
 };
 
@@ -22,9 +21,15 @@ uint64_t items;
 
 Chain **table;
 
-[[nodiscard]] uint64_t hash(uint64_t key) const
+HashFunc hash_func;
+
+static uint64_t default_hash(uint64_t key) {
+    return (key ^ (key>>16)) * 11400714819323198485ULL;
+}
+
+[[nodiscard]] uint64_t hash(K key) const
 {
-    return ((key ^ (key>>16)) * 11400714819323198485ULL) & (buckets-1);
+    return hash_func(key) & (buckets-1);
 }
 
 void rehash()
@@ -62,14 +67,10 @@ public:
             for (auto *p = table[i]; p; p = p->next) visit(p->item);
     }
 
-    explicit ChainingHashMap(uint64_t default_size)
-    {
-        buckets = default_size;
-        items = 0;
-        table = new Chain*[buckets]();
-    }
+    explicit ChainingHashMap(uint64_t default_size, HashFunc hash_func = default_hash)
+        : buckets(default_size), items(0), table(new Chain*[buckets]()), hash_func(hash_func) {}
 
-    void remove(uint64_t key)
+    void remove(K key)
     {
         Chain **chain = table + hash(key);
         while (*chain)
@@ -87,7 +88,7 @@ public:
         }
     }
 
-    void put(uint64_t key, T item)
+    void put(K key, T item)
     {
         Chain **chain = table + hash(key);
         while (*chain)
@@ -106,7 +107,7 @@ public:
         if (items > buckets*0.75f) rehash();
     }
 
-    std::optional<T> get(uint64_t key) const
+    std::optional<T> get(K key) const
     {
         Chain *chain = table[hash(key)];
         while (chain)

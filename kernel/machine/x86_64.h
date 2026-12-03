@@ -127,8 +127,7 @@ public:
   DivideConfigurationRegister() : Msr{0x83E} {}
 };
 
-// Swapped with the GS base by swapgs. Holds the user's GS base while in the
-// kernel and the CCB while in user mode.
+// User GS in kernel, CCB in user mode
 class KernelGSBase : public Msr {
 public:
   KernelGSBase() : Msr{0xC0000102} {}

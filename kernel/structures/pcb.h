@@ -17,10 +17,12 @@
 #include <utility>
 
 #include "structures/aslr.h"
+#include "async/atomic.h"
 #include "async/future.h"
 #include "lib/shared.h"
 #include "async/spin_lock.h"
 #include "machine/user_context.h"
+#include "syscall.h"
 #include "system_main.h"
 #include <cstdint>
 
@@ -28,6 +30,7 @@
 #include "elf.h"
 #include "async/event.h"
 #include "async/interruptible.h"
+#include "async/poll_queue.h"
 #include "io/console.h"
 #include "memory/vmm.h"
 #include "io/ps2.h"
@@ -37,27 +40,44 @@ namespace impl
 class AddressSpace;
 struct TCB;
 bool current_thread_dead();
+bool current_signal_pending();
 
-enum FileType { SEEKING, CONSOLE, PIPE, INPUT };
+enum FileType { SEEKING, CONSOLE, PIPE, INPUT, SOCKET, EPOLL, EVENTFD, TIMERFD };
 
 class SeekingFile;
 
 class OpenFile {
+    bool nonblocking = false; // Shared across duplicated descriptors
+
 protected:
     OpenFile(FileType type, bool rd, bool wr) : rd(rd), wr(wr), type(type) {}
 
 public:
+    WeakRef<OpenFile> self;
     const bool rd;
     const bool wr;
+
 
     virtual ~OpenFile() = default;
 
     const FileType type;
 
+    // Notify poll_queue on readiness changes
+    PollQueue poll_queue;
+    virtual uint32_t poll_mask() { return Poll::IN | Poll::RDNORM | Poll::OUT | Poll::WRNORM; }
+
+    bool is_nonblocking() const { return __atomic_load_n(&nonblocking, __ATOMIC_ACQUIRE); }
+    void set_nonblocking(bool on) { __atomic_store_n(&nonblocking, on, __ATOMIC_RELEASE); }
+
     SeekingFile* seeking() { return type == SEEKING ? (SeekingFile*)this : nullptr; }
     virtual sync<uint64_t> read(char *buf, uint64_t len);
     virtual sync<uint64_t> write(char *buf, uint64_t len);
+
+    Atomic<uint64_t> fd_refs{0};
+    virtual sync<void> close_cleanup() { co_return; }
 };
+
+void spawn_close_cleanup(StrongRef<OpenFile> f);
 
 class InputFile : public OpenFile {
     bool nonblocking;
@@ -178,6 +198,7 @@ class PipeFile : public OpenFile {
         PipePage *head = nullptr, *tail = nullptr;
         uint64_t pages = 0;
         bool reader = true, writer = true;
+        PipeFile* read_write_ends[2] = {nullptr, nullptr};
 
         ~State() {
             while (head) {
@@ -189,12 +210,35 @@ class PipeFile : public OpenFile {
         }
     };
     StrongRef<State> state;
+    bool endpoint_closed = false; // state->lock
+
+    static uint32_t ready_bitmask(State &s, bool read_pipe) {
+      if (read_pipe) return (!s.writer ? Poll::HUP : 0) | (s.head ? Poll::IN | Poll::RDNORM : 0);
+      if (s.pages >= PIPE_CAPACITY && !(s.tail && FRAME_SIZE - s.tail->writeOffset >= PIPE_BUF)) {
+        return !s.reader ? Poll::ERR : 0;
+      } else {
+        return Poll::OUT | Poll::WRNORM | (!s.reader ? Poll::ERR : 0);
+      }
+    }
+
+    static void notify_read_and_write_ends(State &s) {
+      if (s.read_write_ends[0]) s.read_write_ends[0]->poll_queue.notify(ready_bitmask(s, true));
+      if (s.read_write_ends[1]) s.read_write_ends[1]->poll_queue.notify(ready_bitmask(s, false));
+    }
 
     PipeFile(StrongRef<State> state, bool read) : OpenFile(PIPE, read, !read), state(state) {}
 
 public:
-    ~PipeFile() override {
+  uint32_t poll_mask() override {
+    LockGuard g{state->lock};
+    return ready_bitmask(*state.operator->(), rd);
+  }
+    void close_endpoint() {
         LockGuard g{state->lock};
+        if (endpoint_closed) return;
+        endpoint_closed = true;
+        State &s = *state.operator->();
+        s.read_write_ends[rd ? 0 : 1] = nullptr;
         if (rd) {
             state->reader = false;
             state->writable.trigger();
@@ -202,12 +246,16 @@ public:
             state->writer = false;
             state->readable.trigger();
         }
+        notify_read_and_write_ends(s);
     }
+    ~PipeFile() override { close_endpoint(); }
+    sync<void> close_cleanup() override { close_endpoint(); co_return; }
 
     static std::pair<StrongRef<OpenFile>, StrongRef<OpenFile>> create() {
         StrongRef state{new State};
-        return {StrongRef<OpenFile>{new PipeFile{state, true}},
-                StrongRef<OpenFile>{new PipeFile{state, false}}};
+        auto *read = new PipeFile{state, true}, *write = new PipeFile{state, false};
+        state->read_write_ends[0] = read; state->read_write_ends[1] = write;
+        return {StrongRef<OpenFile>{read}, StrongRef<OpenFile>{write}};
     }
 
     sync<uint64_t> read(char *buf, uint64_t len) override {
@@ -235,6 +283,7 @@ public:
         {
             LockGuard g{s.lock};
             while (s.head == nullptr && s.writer) {
+                if (is_nonblocking()) co_return Syscall::EAGAIN;
                 if (co_await s.readable.wait(s.lock)) co_return Syscall::EINTR;
                 if (current_thread_dead()) co_return 0;
             }
@@ -267,6 +316,7 @@ public:
                 s.writable.trigger();
             }
         }
+        notify_read_and_write_ends(s);
 
         co_return read ? read : left ? Syscall::EFAULT : 0;
     }
@@ -280,6 +330,8 @@ public:
             // Reserve enough room before copying any of this atomic chunk.
             while (s.reader && s.pages == PIPE_CAPACITY &&
                    (s.tail == nullptr || FRAME_SIZE - s.tail->writeOffset < writing)) {
+                if (is_nonblocking())
+                  co_return written ? written : Syscall::EAGAIN;
                 if (co_await s.writable.wait(s.lock)) co_return written ? written : Syscall::EINTR;
                 if (current_thread_dead()) co_return written;
             }
@@ -305,6 +357,7 @@ public:
                 len -= to_write;
             }
             s.readable.trigger();
+            notify_read_and_write_ends(s);
         }
 
         co_return written;
@@ -314,6 +367,33 @@ public:
 struct FileDescriptor {
     StrongRef<OpenFile> file;
     bool close_on_exec = false;
+
+    FileDescriptor() = default;
+    FileDescriptor(StrongRef<OpenFile> f, bool cloexec) : file(f), close_on_exec(cloexec) { acquire(); }
+    FileDescriptor(const FileDescriptor &o) : file(o.file), close_on_exec(o.close_on_exec) { acquire(); }
+    FileDescriptor &operator=(const FileDescriptor &o) {
+        StrongRef<OpenFile> old = file;
+        file = o.file;
+        close_on_exec = o.close_on_exec;
+        acquire();
+        release(old);
+        return *this;
+    }
+    ~FileDescriptor() { release(file); }
+
+    // Last descriptor returns file for cleanup
+    StrongRef<OpenFile> release_last() {
+        StrongRef<OpenFile> f = file;
+        file = nullptr;
+        if (f == nullptr || f->fd_refs.sub_fetch(1) != 0) return {};
+        return f;
+    }
+
+private:
+    void acquire() { if (file != nullptr) file->fd_refs.add_fetch(1); }
+    static void release(StrongRef<OpenFile> f) {
+        if (f != nullptr && f->fd_refs.sub_fetch(1) == 0) spawn_close_cleanup(f);
+    }
 };
 
 struct FileDescriptorTable {
@@ -389,7 +469,8 @@ struct FileDescriptorTable {
         if (next_fd >= soft_limit) return Syscall::EMFILE;
         if (next_fd == capacity) resize();
         uint64_t fd = next_fd;
-        table[fd] = { .file = file, .close_on_exec = cloexec };
+        file->self = WeakRef{file};
+        table[fd] = FileDescriptor{file, cloexec};
         free_fds[fd/64] &= ~(1ull << (fd % 64));
         find_next();
 
@@ -421,7 +502,7 @@ struct FileDescriptorTable {
         if (newFd >= capacity) resize(newFd+1);
         if (!is_free(newFd)) do_close(newFd);
 
-        table[newFd] = { .file = table[oldFd].file, .close_on_exec = cloexec };
+        table[newFd] = FileDescriptor{table[oldFd].file, cloexec};
         free_fds[newFd/64] &= ~(1ull << (newFd % 64));
 
         if (newFd == next_fd) find_next();
@@ -436,25 +517,38 @@ struct FileDescriptorTable {
         return table[fd].file;
     }
 
+    int64_t get_cloexec(uint64_t fd) {
+        LockGuard g{lock};
+        if (fd >= capacity || is_free(fd)) return Syscall::EBADF;
+        return table[fd].close_on_exec;
+    }
+    int64_t set_cloexec(uint64_t fd, bool cloexec) {
+        LockGuard g{lock};
+        if (fd >= capacity || is_free(fd)) return Syscall::EBADF;
+        table[fd].close_on_exec = cloexec;
+        return 0;
+    }
+
     void do_close(uint64_t fd) {
         ASSERT(!is_free(fd));
 
-        table[fd].file = nullptr;
+        table[fd] = FileDescriptor{}; // Cleanup runs asynchronously
 
         free_fds[fd/64] |= 1ull << (fd % 64);
     }
 
-    bool close(uint64_t fd) {
-        LockGuard g{lock};
-        if (fd >= capacity) return false;
-
-        if (is_free(fd)) return false;
-
-        do_close(fd);
-
-        find_next();
-
-        return true;
+    // Last descriptor waits for cleanup
+    sync<bool> close(uint64_t fd) {
+        StrongRef<OpenFile> last;
+        {
+            LockGuard g{lock};
+            if (fd >= capacity || is_free(fd)) co_return false;
+            last = table[fd].release_last();
+            free_fds[fd/64] |= 1ull << (fd % 64);
+            find_next();
+        }
+        if (last != nullptr) co_await last->close_cleanup();
+        co_return true;
     }
 
     void copy_from(FileDescriptorTable &parent) {
@@ -482,25 +576,7 @@ struct FileDescriptorTable {
     }
 };
 
-/*
- * Ownership (no PCB↔TCB strong cycles):
- *
- * PCB
- *   - StrongRef<AddressSpace> as: owns the mm
- *   - WeakRef<PCB> self: upgrade for free_mm / mmap without StrongRef{this}
- *   - process_table: WeakRef (lookup only)
- *   - leader/tail: non-owning intrusive list
- *
- * TCB
- *   - StrongRef<PCB> process: thread keeps process alive
- *   - WeakRef<TCB> self: upgrade from raw TCB* (current_thread, list walk)
- *   - StrongRef<TCB> anchor: process membership pin; cleared in free_mm
- *   - StrongRef<TCB> queue_pin: held while on thread_queue
- *
- * CCB::current_thread stays a raw TCB* for assembly. Never leave a StrongRef
- * on the stack across bounce_to_yield_ / resume_user_ (those abandon the stack).
- * Blocking syscalls hold StrongRef in the finish_syscall coroutine frame.
- */
+// Stack-abandoning calls must not strand StrongRefs
 struct PCB {
     StrongRef<AddressSpace> const as{};
     WeakRef<PCB> self;
@@ -729,6 +805,22 @@ struct FaultInfo {
     uint64_t err = 0;     // the exception error code
 };
 
+// fire only queues work, without locks.
+// Reinsert afterward, rechecking lazy deadlines.
+struct TimerNode {
+    uint64_t deadline = 0;
+    TimerNode *next = nullptr;
+    bool queued = false;
+    virtual void fire() = 0;
+protected:
+    ~TimerNode() = default;
+};
+void timer_insert(TimerNode *n, uint64_t deadline);
+bool timer_move(TimerNode *n, uint64_t deadline); // False if not queued
+bool timer_remove(TimerNode *n); // Retain node if already firing
+void poll_timers(); // Fire expired TimerNodes
+void wake_expired_threads();
+
 struct TCB {
     static SpinLock tid_lock;
     static uint64_t current_tid;
@@ -791,13 +883,14 @@ struct TCB {
     uint32_t no_new_privs = 0;
     char name[16] = "init";
     void interrupt_wait();
+    uint64_t saved_wait_mask = 0;
+    bool restore_wait_mask = false;
     bool signal_pending();
     bool deliver_signal(const FaultInfo &fault = {});
 
     bool restore_signal();
 
-    // Only stacks allocated by setup_stack are kernel-owned. clone3 stacks
-    // are caller-owned and must not be unmapped by the thread-exit path.
+    // Never unmap caller-owned clone3 stacks
     uint64_t stack_base = 0, stack_size = 0, guard_size = 0;
 
     TCB(StrongRef<PCB> process, uint64_t tid)

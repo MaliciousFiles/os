@@ -1,0 +1,135 @@
+[1] socket API and binding
+ok   reject non-TCP protocol
+ok   creation flags NONBLOCK and CLOEXEC
+ok   TCP socket identity
+ok   fresh socket is unbound
+ok   unconnected peer name
+ok   unconnected shutdown
+ok   reject nonlocal bind
+ok   bind port zero allocates a port
+ok   reject second bind
+ok   exclusive address collision
+ok   listen on bound socket
+ok   listener SO_ACCEPTCONN
+ok   empty nonblocking accept
+ok   listen updates backlog
+ok   closed unused listener releases port
+ok   listen implicitly binds
+[2] localhost routes and endpoint names
+ok   loopback route connects
+ok   loopback route accepts
+ok   loopback route connects
+ok   loopback route accepts
+ok   loopback route connects
+ok   loopback route accepts
+ok   loopback route connects
+ok   loopback route accepts
+ok   client/server endpoint tuples agree on every route
+ok   bidirectional data on every loopback route
+ok   explicit client source bind
+ok   connect with explicit loopback source
+ok   accept explicit source
+ok   explicit source IP and port preserved
+[3] asynchronous handshake and readiness
+ok   empty listener is not readable
+ok   nonblocking connect starts handshake
+ok   connect completion is writable
+ok   successful connect SO_ERROR
+ok   pending accept makes listener readable
+ok   accept4 pending connection
+ok   accept4 applies both descriptor flags
+ok   connected socket rejects reconnect
+ok   accept drains listener readiness
+ok   accepted nonblocking socket starts empty
+ok   reserve refused destination
+ok   blocking connect receives refusal
+ok   nonblocking connect reports refusal
+ok   SO_ERROR clears after retrieval
+[4] byte streams, peeking, options, and descriptors
+ok   accepted socket is not a listener
+ok   TCP_NODELAY round trip
+ok   SO_KEEPALIVE round trip
+ok   TCP_INFO established and MSS
+ok   zero-length I/O
+ok   MSG_DONTWAIT on empty blocking socket
+ok   MSG_DONTWAIT does not change file flags
+ok   multiple writes enqueue stream
+ok   data makes receiver readable
+ok   MSG_PEEK observes prefix
+ok   repeated peek does not consume
+ok   MSG_WAITALL spans writes
+ok   drained stream is not readable
+ok   binary data via write and recv
+ok   duplicate keeps connection alive
+ok   data survives original descriptor close
+ok   fcntl enables nonblocking reads
+ok   fcntl restores blocking reads
+ok   connection survives listener close
+[5] queued clients and four-tuple demultiplexing
+ok   queue client before accept
+ok   queued client sends before accept
+ok   queue client before accept
+ok   queued client sends before accept
+ok   queue client before accept
+ok   queued client sends before accept
+ok   queue client before accept
+ok   queued client sends before accept
+ok   queue client before accept
+ok   queued client sends before accept
+ok   queue client before accept
+ok   queued client sends before accept
+ok   queue client before accept
+ok   queued client sends before accept
+ok   queue client before accept
+ok   queued client sends before accept
+ok   accept queued client
+ok   accepted child receives queued data
+ok   reply on accepted child
+ok   accept queued client
+ok   accepted child receives queued data
+ok   reply on accepted child
+ok   accept queued client
+ok   accepted child receives queued data
+ok   reply on accepted child
+ok   accept queued client
+ok   accepted child receives queued data
+ok   reply on accepted child
+ok   accept queued client
+ok   accepted child receives queued data
+ok   reply on accepted child
+ok   accept queued client
+ok   accepted child receives queued data
+ok   reply on accepted child
+ok   accept queued client
+ok   accepted child receives queued data
+ok   reply on accepted child
+ok   accept queued client
+ok   accepted child receives queued data
+ok   reply on accepted child
+ok   concurrent clients get distinct source ports
+ok   no cross-talk between queued connections
+[6] segmented transfer and receive-window reopening
+ok   configure small buffers
+ok   nonblocking send reaches backpressure
+ok   drain preserves every byte across window updates
+ok   draining restores sender readiness
+ok   send resumes after backpressure
+ok   fork bulk reader
+ok   large bidirectional stream, partial I/O, and FIN ordering
+[7] half-close, EOF, urgent data, and reset
+ok   half-close after queued data
+ok   FIN makes WAITALL return short data
+ok   EOF persists across reads
+ok   EOF is poll-readable
+ok   send after SHUT_WR returns EPIPE
+ok   half-close preserves reverse direction
+ok   reverse FIN completes graceful close
+ok   close sender with queued data
+ok   close delivers data before EOF
+ok   send TCP urgent byte
+ok   urgent byte signals POLLPRI
+ok   peek and consume urgent byte
+ok   urgent byte excluded from normal stream
+ok   abortive close with SO_LINGER zero
+ok   peer receives ECONNRESET
+done

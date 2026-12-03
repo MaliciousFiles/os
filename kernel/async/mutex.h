@@ -17,11 +17,7 @@
 #include "spin_lock.h"
 #include <optional>
 
-// A blocking mutual exclusion lock that protects a value of type T. The value
-// can be accessed by doing co_await on the mutex, which will block until the
-// mutex is available. The caller will receive a Proof object that can be used
-// to access the value. The Proof object will automatically unlock the mutex
-// when it is destroyed.
+// Awaiting returns an RAII lock proof
 
 template <typename T> class Mutex {
   T data;
@@ -31,23 +27,9 @@ template <typename T> class Mutex {
   HandleQueue<SpinLock> queue;
   HandleQueue<SpinLock> ro_queue;
 
-  /* SEMANTICS
-  * on normal co_await:
-  *  - if `wr_locked` or `rd_locked`, go in `queue`
-  *  - else, execute
-  * on RO co_await:
-  *  - if `wr_locked` or `queue` not empty, go in ro_queue
-  *  - else, execute
-  * on release:
-  *  - if `queue` not empty, execute next in `queue`
-  *  - else if `ro_queue` not empty, execute all in `ro_queue`, unlock `wr_locked`
-  *  - else, unlock
-  */
+  // Waiting writers take priority over readers
 
 public:
-  // Returned by co_awaiting on the mutex:
-  //     - indicates that the caller has acquired the mutex
-  //     - allows the caller to access the protected data
   class [[nodiscard]] IProof {
     friend class Mutex;
     bool readonly;
@@ -57,11 +39,9 @@ public:
     IProof(Mutex *mutex, bool readonly) : readonly(readonly), mutex(mutex) {}
 
   public:
-    // can't copy
     IProof(const IProof &) = delete;
     IProof &operator=(const IProof &) = delete;
 
-    // can move
     IProof(IProof &&other) noexcept
     {
       mutex = other.mutex;
@@ -127,8 +107,6 @@ public:
 
   explicit Mutex(T initial_value = {}) : data(initial_value), wr_locked(false), readers(0) { }
 
-  // The awaitable interface, blocks the caller until the mutex is available and
-  // returns a Proof object that can be used to access the protected data.
   bool await_ready()
   {
     LockGuard g(lock);

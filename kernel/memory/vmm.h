@@ -214,20 +214,8 @@ void vma_check(impl::AddressSpace *as);
 } // namespace VMM
 
 namespace impl {
-/*
- * An address space
- *
- * Low-mem (user memory, [VA_START, VA_END)) is its own: its own page tables
- * and VMEs. High-mem is shared with the kernel: the upper half of its PML4 is
- * a copy of the kernel's, and that half of the kernel's PML4 doesn't change
- * once the first one is created (see create).
- *
- * The kernel itself always runs in kernel(), whose low-mem is the kernel's
- * own (e.g. kernel_main's mmaps). A process's address space is only loaded
- * while the process runs in user mode: every way into the kernel switches
- * back to kernel(). So the kernel never dereferences a process's addresses,
- * it uses copy_from_user and fill_user.
- */
+// Private lower half, shared kernel upper half.
+// Kernel accesses user memory through copy helpers.
 class AddressSpace {
 public:
   WeakRef<AddressSpace> self;
@@ -293,7 +281,6 @@ extern sync<void *> mmap(void *addr, std::size_t length,
 extern sync<uintptr_t> brk(uintptr_t requested);
 extern sync<int> mincore(uintptr_t addr, size_t length, unsigned char *vec);
 
-/* read the munmap spec for details on corner cases */
 extern sync<int> mprotect(uintptr_t addr, std::size_t length, int prot);
 extern sync<int> munmap(void *addr, std::size_t length);
 extern sync<int> madvise(uintptr_t addr, std::size_t length, int advice);
@@ -309,7 +296,7 @@ struct MappingInfo {
 
 // Current address space; hold vma_list_lock to keep the mapping stable.
 extern MappingInfo lookup_mapping(uintptr_t addr);
-// Returns zero if the page is not resident.
+// vma_list_lock held, zero if nonresident
 extern uint64_t physical_address(uintptr_t addr);
 
 // fully destroys it all
@@ -320,15 +307,10 @@ extern sync<void> reset(StrongRef<impl::AddressSpace> as);
 
 extern sync<void> copy_address_space(StrongRef<impl::AddressSpace> src, StrongRef<impl::AddressSpace> dst);
 
-// The kernel heap's region, high-mem under one PML4 entry.
-//   Q: Why must every address space see the same heap?
 constexpr uint64_t HEAP_START_VAL = UINT64_C(0xFFFFC00000000000);
 constexpr uint64_t HEAP_BYTES = UINT64_C(4) << 30;
 const VA HEAP_START{HEAP_START_VAL};
 
-// Device memory (PCI BARs), right after the heap.
-//   Q: Why can't the kernel reach a BAR through the HHDM?
-//   Q: Why does it matter that it doesn't share a PDPT entry with the heap?
 constexpr uint64_t DEVICE_START_VAL = HEAP_START_VAL + HEAP_BYTES;
 constexpr uint64_t DEVICE_BYTES = UINT64_C(4) << 30;
 const VA DEVICE_START{DEVICE_START_VAL};
@@ -336,8 +318,6 @@ static_assert(HEAP_BYTES % (UINT64_C(1) << 30) == 0);
 static_assert(((DEVICE_START_VAL + DEVICE_BYTES - 1) >> 39) ==
               (HEAP_START_VAL >> 39));
 
-// Maps device memory at pa and returns where.
-//   Q: Does anything ever unmap it?
 extern VA map_device(PA pa, uint64_t bytes);
 
 } // namespace VMM

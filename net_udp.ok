@@ -1,0 +1,45 @@
+ok   socket AF_INET SOCK_DGRAM
+ok   socket: UDP with IPPROTO_TCP
+ok   socketpair AF_INET: EOPNOTSUPP
+ok   getsockname before bind: 0.0.0.0:0
+ok   bind 127.0.0.1:5000
+ok   getsockname: port 5000
+ok   bind the same port: EADDRINUSE
+ok   bind port 0: a free port
+ok   bind twice: EINVAL
+ok   bind an address not ours: EADDRNOTAVAIL
+ok   sendto
+ok   recvfrom gets the datagram
+ok   recvfrom: the sender's address
+ok   boundaries kept: first
+ok   boundaries kept: second
+ok   MSG_PEEK
+ok   short buffer: cut short
+ok   the rest is gone
+ok   MSG_TRUNC: the real length
+ok   sendto from an unbound socket
+ok   it got a port
+ok   send unconnected: EDESTADDRREQ
+ok   getpeername unconnected: ENOTCONN
+ok   connect
+ok   getpeername
+ok   send connected
+ok   write/read
+ok   connected: others filtered out
+ok   connected: the peer gets in
+ok   connect AF_UNSPEC: disconnected
+ok   broadcast: EACCES
+ok   SO_REUSEADDR: both bind
+ok   IP_MULTICAST_TTL: 1
+ok   IP_MULTICAST_LOOP: on
+ok   bind 0.0.0.0:4445
+ok   send to the group before joining
+ok   not joined: nothing
+ok   IP_ADD_MEMBERSHIP
+ok   join twice: EADDRINUSE
+ok   send to the group
+ok   joined: the announcement arrives
+ok   IP_DROP_MEMBERSHIP
+ok   drop twice: EADDRNOTAVAIL
+ok   port free after close
+done

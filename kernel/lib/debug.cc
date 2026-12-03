@@ -48,8 +48,6 @@ void puts(const char *str) {
 void shutdown(bool show_stats) {
   auto total_tsc = Sys::core_count * (rdtsc() - Sys::start_tsc);
   if (show_stats) {
-    // SAY("checking leaks\n");
-    // impl::check_leaks();
     SpinLock::print_stats();
     KPRINT("@@@ total_tsc         = ?\n", Dec(total_tsc));
     if (total_tsc != 0) {
@@ -78,8 +76,7 @@ void abort() {
 }
 }
 
-// libstdc++ (GCC 15+) enables its precondition checks in unoptimized builds.
-// A failed check calls this; the hosted version lives in libstdc++.so.
+// Freestanding libstdc++ assertion handler
 namespace std {
 
 void __glibcxx_assert_fail(const char *file, int line, const char *function,

@@ -23,6 +23,7 @@
 #include "structures/tlb.h"
 #include "memory/vmm.h"
 #include "machine/x86_64.h"
+#include "machine/random.h"
 #include <cstdint>
 #include "io/ps2.h"
 
@@ -87,13 +88,8 @@ extern "C" [[noreturn]] void system_main(void) {
 
   using namespace Sys;
 
-  // Make sure we were loaded by a limine-compliant bootloader that supports the
-  // base revision we require
   ASSERT(base_revision.supported());
 
-  ///////////////////////////////////////////////////////////
-  // Check supported CPU features and enable required ones //
-  ///////////////////////////////////////////////////////////
 
   Features features{};
   features.dump();
@@ -105,6 +101,7 @@ extern "C" [[noreturn]] void system_main(void) {
   CR4().dump();
 
   start_tsc = rdtsc();
+  random_seed(start_tsc);
 
   Sys::hhdm_offset = limine_hhdm.response->offset;
 
@@ -137,45 +134,26 @@ extern "C" [[noreturn]] void system_main(void) {
   quantum_ticks = calibrate_apic();
   KPRINT("tsc ? Hz, boot time ?\n", Dec(tsc_hz), Dec(uint64_t(boot_unix_time)));
 
-  ///////////////////////////
-  // Initialize Global IDT //
-  ///////////////////////////
 
   IDT::init_system();
 
-  ////////////////////////////////////////
-  // Initialize the TLB shootdown logic //
-  ////////////////////////////////////////
 
   TLB::init_system();
 
-  ////////////////////
-  // Initialize VMM //
-  ////////////////////
 
   VMM::init_system();
 
-  ///////////////////////////
-  // Initialize core count //
-  ///////////////////////////
 
   ASSERT(mp.response);
 
   core_count = mp.response->cpu_count;
-  // Need x2apic support to be available and enabled. This allows access
-  // to the local APIC registers using MSRs instead of MMIO.
   ASSERT(mp.response->flags & LIMINE_MP_RESPONSE_X86_64_X2APIC);
 
-  ////////////////////////////////
-  // Initialize the kernel heap //
-  ////////////////////////////////
 
   heap::init(uintptr_t(the_heap), sizeof(the_heap));
 
   PS2::init();
-  ///////////////////////////////////////////////////////////////////////////
-  // Run global initializers -- has to be done after initializing the heap //
-  ///////////////////////////////////////////////////////////////////////////
+  // Global constructors need the heap
 
   KPRINT("_init_array_start:? _init_array_end:?\n", &_init_array_start,
          &_init_array_end);
@@ -185,9 +163,6 @@ extern "C" [[noreturn]] void system_main(void) {
     (*((&_init_array_start)[i]))();
   }
 
-  /////////////////////////
-  // Wake up other cores //
-  /////////////////////////
 
   KPRINT("has ? cores, flags=?, bsp_lapic_id=?\n", Dec(core_count),
          mp.response->flags, mp.response->bsp_lapic_id);

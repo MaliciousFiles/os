@@ -145,9 +145,6 @@ public:
 };
 } // namespace VMM
 
-/*
- * A simplified mmap implementation
- */
 static sync<int> munmap_impl(void *addr, std::size_t length,
                              const VMM::VirtualMemoryArea *replacement = nullptr);
 static sync<void> split_huge_range(impl::AddressSpace &as, uint64_t start, uint64_t end, bool partial_only);
@@ -539,7 +536,7 @@ void VMM::vma_check([[maybe_unused]] impl::AddressSpace *as) {
 sync<void*> VMM::mmap(void *addr, std::size_t length, int prot, int flags, StrongRef<Node> file, uint64_t offset, bool *collision)
 {
   auto *t = impl::CCB::current()->current_thread;
-  ASSERT(t != nullptr /* mmap is only for lower half memory, shouldn't happen in kernel */);
+  ASSERT(t != nullptr);
   StrongRef<impl::PCB> process = t->process;
 
   if (!(bool(flags & MAP_SHARED) ^ bool(flags & MAP_PRIVATE))) co_return MAP_FAILED;
@@ -822,13 +819,11 @@ static sync<bool> retain_cached_page(StrongRef<Node> file, uint64_t offset, uint
 
   if (--(*cached)->refcount == 0)
   {
-    // Flush while still published and locked: a write after munmap's earlier
-    // flush must not disappear when the last cached reference is removed.
+    // Flush under lock to preserve concurrent writes
     uint64_t size = co_await file->size_in_bytes();
     if ((*cached)->dirty && offset < size &&
         !co_await file->write_uncached(offset, min(FRAME_SIZE, size - offset), (char*)VA(PPN(ppn)).va())) {
-      // A full backing filesystem must not panic or lose mapped stores. Keep
-      // this page authoritative in memory until it can be flushed or truncated.
+      // Retain dirty page when backing store fills
       ++file->orphan_pages;
       file->cache_pin = file;
       co_return true;
@@ -959,7 +954,7 @@ static sync<int> munmap_impl(void *addr, std::size_t length,
 {
   using namespace VMM;
   auto *t = impl::CCB::current()->current_thread;
-  ASSERT(t != nullptr /* munmap is only for lower half memory, shouldn't happen in kernel */);
+  ASSERT(t != nullptr);
   StrongRef<impl::PCB> process = t->process;
 
   if (!is_canonical((uint64_t)addr) || (uint64_t)addr % FRAME_SIZE != 0)
@@ -1068,8 +1063,7 @@ static sync<int> munmap_impl(void *addr, std::size_t length,
     delete r;
     r = next;
   }
-  // Publish a fixed replacement before releasing the VMA lock: neither another
-  // mapper nor a fault may observe the temporary hole.
+  // Hide replacement hole under VMA lock
   if (replacement) {
     auto *r = replacement;
     ASSERT(reserve_area(as, addr, r->length, r->prot,
@@ -1078,8 +1072,7 @@ static sync<int> munmap_impl(void *addr, std::size_t length,
   vma_check(as);
   // drop the VMA lock before sleeping on shootdown so other cores can fault
   proof.unlock();
-  // IF=0 from syscall/page-fault gates; other cores need us to ack their
-  // shootdowns while we wait, and they need IF=1 to ack ours
+  // Enable interrupts for mutual shootdown acknowledgments
   sti();
   co_await TLB::Shootdown{VPN{o_base}, VPN{o_base + o_frames}};
   co_await release_pages(list);
@@ -1406,8 +1399,7 @@ sync<void> VMM::truncate_file(StrongRef<Node> file, uint32_t length) {
       if (hold != nullptr) spaces = new Space{spaces, hold};
     }
   }
-  // Lock VMAs before the page cache, matching faults/unmap. Other VM operations
-  // hold only one VMA lock; fork is excluded above. Keep faults out until shootdown.
+  // VMA before page cache, exclude faults through shootdown
   for (auto *s = spaces; s; s = s->next) s->proof = co_await s->as->vma_list_lock;
   auto cache = co_await file->mapped_blocks;
   uint64_t old_size = co_await file->size_in_bytes();
@@ -1438,9 +1430,7 @@ sync<void> VMM::truncate_file(StrongRef<Node> file, uint32_t length) {
     }
     sti();
     co_await TLB::Shootdown{VA_START.vpn(), VPN{VA_END >> LOG_FRAME_SIZE}};
-    // No stale TLB can store into a removed page after this point.
-    // Also clear cached pages whose last unmap/COW is awaiting release. A
-    // subsequent write may regrow the file before those references disappear.
+    // Clear pending-release pages before file can regrow
     for (uint64_t offset = uint64_t(length) / FRAME_SIZE * FRAME_SIZE;
          offset < old_size; offset += FRAME_SIZE) {
       auto cached = cache.data().get(offset);
@@ -1815,8 +1805,7 @@ void VMM::init_system() {
 }
 
 sync<void> VMM::reset(StrongRef<impl::AddressSpace> as) {
-  // Teardown can block and resume on another core. Never leave a dying CR3
-  // loaded on the scheduler's original core while its root may be freed elsewhere.
+  // Switch CR3 before teardown can migrate
   auto *root = (PageTableEntry*)as->cr3;
 
   auto *list = new DeferredFreeList();

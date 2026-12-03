@@ -17,12 +17,6 @@
 
 int sched_yield(void);
 
-/*
- * clone3, for threads (pthread.h does it for you). Linux's values. The
- * kernel needs CLONE_VM | CLONE_SIGHAND | CLONE_THREAD, takes CLONE_FS,
- * CLONE_FILES, and CLONE_SYSVSEM (they mean nothing yet), and does
- * CLONE_SETTLS, CLONE_PARENT_SETTID, and CLONE_CHILD_CLEARTID.
- */
 
 #define CLONE_VM 0x100
 #define CLONE_FS 0x200

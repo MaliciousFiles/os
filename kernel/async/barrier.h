@@ -27,10 +27,6 @@ public:
     // create a barrier that will block until 'count' awaiters have arrived
     explicit Barrier(std::uint64_t count) { counter = count; }
 
-    // awaitable interface
-    //     co_await barrier; // indicates that the caller has arrived at the
-    //     barrier
-    //                       // and blocks until all other awaiters have arrived
     bool await_ready() noexcept { return future.await_ready(); }
     bool await_suspend(std::coroutine_handle<> handle) noexcept
     {
