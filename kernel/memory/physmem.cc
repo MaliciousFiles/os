@@ -16,8 +16,10 @@
 #include "machine/limine++.h"
 #include "machine/limine.h"
 #include "lib/print.h"
+#include "structures/ccb.h"
 #include "vmm.h"
 #include <cstdint>
+#include <new>
 
 using namespace limine;
 
@@ -58,116 +60,336 @@ void do_print(const Offset &offset) {
   do_print(")");
 }
 
+static constexpr uint64_t block_frames(unsigned order) {
+  return uint64_t{1} << order;
+}
+
+static void clear_frames(uint64_t ppn, uint64_t count) {
+  memset(VA(PPN{ppn}), 0, count * FRAME_SIZE);
+}
+
 PhysMem::PhysMem() {
-  using namespace impl;
+  if (Sys::core_count != 0) core_caches = new CoreCache *[Sys::core_count]{};
 
-  free_ranges = nullptr;
+  auto *map = impl::limine_memmap.response;
+  if (!map) return;
 
-  if (limine_memmap.response) {
-    for (uint64_t i = 0; i < limine_memmap.response->entry_count; i++) {
-      auto const *entry = limine_memmap.response->entries[i];
+  for (uint64_t i = 0; i < map->entry_count; i++) {
+    auto const *entry = map->entries[i];
+    if (entry->type != LIMINE_MEMMAP_USABLE) continue;
 
-      if (entry->type == LIMINE_MEMMAP_USABLE) {
-        auto range = new Range(entry->base, entry->length);
-        range->next = free_ranges;
-        free_ranges = range;
+    uint64_t first = entry->base / FRAME_SIZE + (entry->base % FRAME_SIZE != 0);
+    uint64_t end = (entry->base + entry->length) / FRAME_SIZE;
+    if (first >= end) continue;
 
-        auto snap = new Range(entry->base >> LOG_FRAME_SIZE, entry->length >> LOG_FRAME_SIZE);
-        snap->next = ppn_ranges;
-        ppn_ranges = snap;
+    ppn_ranges = new Range{ppn_ranges, first, end - first, frame_count};
+    frame_count += end - first;
+  }
 
-        total_memory += range->length;
+  KPRINT("available memory: ?\n", Dec(frame_count * FRAME_SIZE));
+  if (frame_count == 0) return;
+
+  frames = VA(reserve_boot_frames(frame_count * sizeof(Frame)));
+  VMM::present_ptes = VA(reserve_boot_frames(2 * frame_count * sizeof(uint16_t)));
+  VMM::frame_refs = VMM::present_ptes + frame_count;
+  for (uint64_t i = 0; i < 2 * frame_count; i++) VMM::present_ptes[i] = 0;
+
+  for (auto *range = ppn_ranges; range; range = range->next) {
+    for (uint64_t i = 0; i < range->length; i++) {
+      new (frames + range->first_index + i) Frame{.ppn = range->base + i};
+    }
+  }
+
+  for (auto *range = ppn_ranges; range; range = range->next) {
+    uint64_t end = range->base + range->length;
+    for (uint64_t ppn = range->base + range->reserved; ppn < end;) {
+      unsigned order = 0;
+      while (order < MAX_ORDER && block_frames(order + 1) <= end - ppn &&
+             (ppn & (block_frames(order + 1) - 1)) == 0) {
+        ++order;
       }
+      coalesce(frames + range->first_index + (ppn - range->base), order);
+      ppn += block_frames(order);
     }
   }
-
-  KPRINT("avaialble memory: ?\n", Dec(total_memory));
-
-  uint64_t ptes_len = 2 * total_frames() * sizeof(uint16_t);
-  ptes_len = (ptes_len + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1);
-
-  Range *p = free_ranges;
-  Range **prev = &free_ranges;
-  while (p) {
-    if (ptes_len != 0 && p->length >= ptes_len)
-    {
-      VMM::present_ptes = VA(PA(p->base));
-      VMM::frame_refs = VMM::present_ptes + total_frames();
-      KPRINT("FOUND PTE AREA: ?\n", VMM::present_ptes);
-      for (uint64_t i = 0; i < 2 * total_frames(); i++) VMM::present_ptes[i] = 0;
-      p->base += ptes_len;
-      p->length -= ptes_len;
-      ptes_len = 0;
-      if (p->length == 0) p = *prev = p->next;
-    }
-    KPRINT("    0x? ?\n", p->base, Dec(p->length / FRAME_SIZE));
-    prev = &p->next;
-    p = p->next;
-  }
-  if (ptes_len != 0) KPANIC("Not enough contiguous memory for PTE ref count array! (? bytes required)", ptes_len);
 }
 
-PPN PhysMem::alloc() {
-  lock.lock();
-
-  auto frame = avail;
-  PA pa{0};
-
-  if (frame != nullptr) {
-    // recycled frames hold old data, zeroed below
-    avail = frame->next;
-    pa = PA{frame->ppn()};
-  } else {
-    if (free_ranges == nullptr) {
-      lock.unlock();
-      KPANIC("?\n", "out of frames");
-    }
-
-    pa = PA{free_ranges->base};
-
-    free_ranges->base += FRAME_SIZE;
-    free_ranges->length -= FRAME_SIZE;
-    if (free_ranges->length == 0) {
-      free_ranges = free_ranges->next;
-    }
+void PhysMem::register_core_cache(uint32_t id, CoreCache &cache) {
+  LockGuard guard{buddy_lock};
+  ASSERT(id < Sys::core_count && core_caches[id] == nullptr);
+  core_caches[id] = &cache;
+  if (++registered_caches == Sys::core_count) {
+    // Every core has installed its GS base and published its cache pointer.
+    caches_ready.store(true, std::memory_order_release);
   }
-  n_allocated += 1;
-
-  lock.unlock();
-
-  uint64_t *const ptr = VA(pa);
-
-  for (uint64_t i = 0; i < FRAME_SIZE / sizeof(uint64_t); i++) {
-    ptr[i] = 0;
-  }
-  return PPN{pa};
 }
 
-void PhysMem::free(PPN ppn) {
-  impl::AvailFrame *frame = VA(PA(ppn));
-  lock.lock();
-  frame->next = avail;
-  avail = frame;
-  n_allocated -= 1;
-  lock.unlock();
+PPN PhysMem::reserve_boot_frames(uint64_t bytes) {
+  uint64_t count = bytes / FRAME_SIZE + (bytes % FRAME_SIZE != 0);
+  for (auto *range = ppn_ranges; range; range = range->next) {
+    if (count <= range->length - range->reserved) {
+      PPN base{range->base + range->reserved};
+      range->reserved += count;
+      return base;
+    }
+  }
+  KPANIC("Not enough contiguous memory for frame metadata (? bytes required)\n", bytes);
+}
+
+uint64_t PhysMem::find_ppn_index(uint64_t ppn) const {
+  for (auto *range = ppn_ranges; range; range = range->next) {
+    if (ppn >= range->base && ppn - range->base < range->length) {
+      return range->first_index + (ppn - range->base);
+    }
+  }
+  return frame_count;
 }
 
 uint64_t PhysMem::ppn_index(uint64_t ppn) {
-  uint64_t idx = 0;
-  for (auto *r = ppn_ranges; r; r = r->next) {
-    uint64_t base = r->base;
-    uint64_t n = r->length;
-    if (ppn >= base && ppn < base + n) return idx + (ppn - base);
-    idx += n;
-  }
-
-  KPANIC("PPN not in useable memmap: ?", ppn);
+  uint64_t index = find_ppn_index(ppn);
+  if (index == frame_count) KPANIC("PPN not in usable memmap: ?\n", ppn);
+  return index;
 }
 
-uint64_t PhysMem::allocated()
-{
-  LockGuard g{lock};
-  return n_allocated;
+PhysMem::Frame *PhysMem::find_frame(uint64_t ppn) const {
+  uint64_t index = find_ppn_index(ppn);
+  return index == frame_count ? nullptr : frames + index;
+}
+
+void PhysMem::link_free(Frame *frame, unsigned order) {
+  ASSERT(frame->status.load(std::memory_order_relaxed).state == FrameState::Unlisted);
+  // The merged block can include dirty frames, so discard cached zeroing progress.
+  frame->cleared_frames = 0;
+  frame->status.store({FrameState::Free, uint8_t(order)}, std::memory_order_relaxed);
+  frame->next = free_lists[order];
+  frame->previous_link = &free_lists[order];
+  if (frame->next) frame->next->previous_link = &frame->next;
+  free_lists[order] = frame;
+}
+
+void PhysMem::unlink_free(Frame *frame) {
+  ASSERT(frame->status.load(std::memory_order_relaxed).state == FrameState::Free);
+  *frame->previous_link = frame->next;
+  if (frame->next) frame->next->previous_link = frame->previous_link;
+  frame->next = nullptr;
+  frame->previous_link = nullptr;
+  frame->status.store({}, std::memory_order_relaxed);
+}
+
+void PhysMem::coalesce(Frame *frame, unsigned order) {
+  while (order < MAX_ORDER) {
+    // Only blocks on the buddy lists can merge. Cached blocks must be drained first.
+    auto *buddy = find_frame(frame->ppn ^ block_frames(order));
+    FrameStatus free_status{FrameState::Free, uint8_t(order)};
+    if (!buddy || buddy->status.load(std::memory_order_relaxed) != free_status) break;
+
+    unlink_free(buddy);
+    if (buddy->ppn < frame->ppn) frame = buddy;
+    ++order;
+  }
+  link_free(frame, order);
+}
+
+PhysMem::Frame *PhysMem::take_buddy_block(unsigned order) {
+  unsigned available = order;
+  while (available <= MAX_ORDER && !free_lists[available]) ++available;
+  if (available > MAX_ORDER) return nullptr;
+
+  auto *frame = free_lists[available];
+  unlink_free(frame);
+  while (available > order) {
+    --available;
+    auto *right = find_frame(frame->ppn + block_frames(available));
+    ASSERT(right != nullptr);
+    link_free(right, available);
+  }
+  return frame;
+}
+
+PhysMem::CoreCache *PhysMem::current_cache() const {
+  if (!caches_ready.load(std::memory_order_acquire)) return nullptr;
+  return core_caches[impl::CCB::current()->id];
+}
+
+void PhysMem::put_cached_block(CoreCache &cache, Frame *frame, unsigned order) {
+  auto &dirty = cache.lists[order].dirty;
+  if (!dirty) {
+    unsigned pending = cache.dirty_orders.load(std::memory_order_relaxed);
+    cache.dirty_orders.store(pending | (1u << order), std::memory_order_relaxed);
+  }
+  frame->cleared_frames = 0;
+  frame->status.store({FrameState::Cached, uint8_t(order)}, std::memory_order_relaxed);
+  frame->next = dirty;
+  dirty = frame;
+  cache.frame_count += block_frames(order);
+}
+
+PhysMem::Frame *PhysMem::pop_dirty_block(CoreCache &cache, unsigned order) {
+  auto &dirty = cache.lists[order].dirty;
+  auto *frame = dirty;
+  if (!frame) return nullptr;
+  dirty = frame->next;
+  if (!dirty) {
+    unsigned pending = cache.dirty_orders.load(std::memory_order_relaxed);
+    cache.dirty_orders.store(pending & ~(1u << order), std::memory_order_relaxed);
+  }
+  return frame;
+}
+
+PhysMem::Frame *PhysMem::take_cached_block(CoreCache &cache, unsigned order, bool prefer_clean) {
+  auto &lists = cache.lists[order];
+  Frame *frame;
+  if (lists.clean && (prefer_clean || !lists.dirty)) {
+    frame = lists.clean;
+    lists.clean = frame->next;
+  } else {
+    frame = pop_dirty_block(cache, order);
+    if (!frame) return nullptr;
+  }
+  cache.frame_count -= block_frames(order);
+  frame->next = nullptr;
+  frame->status.store({}, std::memory_order_relaxed);
+  return frame;
+}
+
+void PhysMem::zero_cached_frame() {
+  auto *cache = current_cache();
+  if (!cache || !cache->dirty_orders.load(std::memory_order_relaxed) || !cache->lock.tryLock()) return;
+
+  // A remote drain may have emptied the list while we acquired the lock.
+  unsigned pending = cache->dirty_orders.load(std::memory_order_relaxed);
+  if (pending) {
+    unsigned order = __builtin_ctz(pending);
+    auto &lists = cache->lists[order];
+    auto *frame = lists.dirty;
+    // Keep the frame on the cache list while writing it so a drain cannot
+    // return an in-flight block to the buddy allocator.
+    clear_frames(frame->ppn + frame->cleared_frames, 1);
+    if (++frame->cleared_frames == block_frames(order)) {
+      frame = pop_dirty_block(*cache, order);
+      frame->next = lists.clean;
+      lists.clean = frame;
+    }
+  }
+  cache->lock.unlock();
+}
+
+// Transfers take the buddy lock before the cache lock. Local hits need only
+// the cache lock and release it before entering the shared allocator.
+void PhysMem::refill_cache(CoreCache &cache, unsigned order) {
+  LockGuard guard{cache.lock};
+  unsigned size = block_frames(order);
+  // The caller has already taken one block toward this batch.
+  for (unsigned n = size; n < CACHE_BATCH_FRAMES && cache.frame_count + size <= CACHE_MAX_FRAMES;
+       n += size) {
+    auto *frame = take_buddy_block(order);
+    if (!frame) break;
+    put_cached_block(cache, frame, order);
+  }
+}
+
+void PhysMem::drain_cache(CoreCache &cache, unsigned target_frames) {
+  for (int order = MAX_CACHED_ORDER; order >= 0 && cache.frame_count > target_frames; --order) {
+    while (cache.frame_count > target_frames) {
+      auto *frame = take_cached_block(cache, order, /*prefer_clean=*/false);
+      if (!frame) break;
+      coalesce(frame, order);
+    }
+  }
+}
+
+void PhysMem::drain_all_caches() {
+  for (uint64_t i = 0; i < Sys::core_count; ++i) {
+    auto &cache = *core_caches[i];
+    LockGuard guard{cache.lock};
+    drain_cache(cache, 0);
+  }
+}
+
+PhysMem::Frame *PhysMem::take_block(unsigned order) {
+  auto *cache = order <= MAX_CACHED_ORDER ? current_cache() : nullptr;
+  if (cache) {
+    LockGuard guard{cache->lock};
+    if (auto *frame = take_cached_block(*cache, order, /*prefer_clean=*/true)) return frame;
+  }
+
+  LockGuard guard{buddy_lock};
+  auto *frame = take_buddy_block(order);
+  if (!frame && caches_ready.load(std::memory_order_acquire)) {
+    drain_all_caches();
+    return take_buddy_block(order);
+  }
+  if (frame && cache) refill_cache(*cache, order);
+  return frame;
+}
+
+PPN PhysMem::alloc() {
+  auto page = try_alloc();
+  if (!page) KPANIC("?\n", "out of frames");
+  return *page;
+}
+
+std::optional<PPN> PhysMem::try_alloc(unsigned order) {
+  if (order > MAX_ORDER) return std::nullopt;
+  auto *frame = take_block(order);
+  if (!frame) return std::nullopt;
+
+  PPN ppn{frame->ppn};
+  unsigned cleared = frame->cleared_frames;
+  if (cleared < block_frames(order)) {
+    clear_frames(frame->ppn + cleared, block_frames(order) - cleared);
+  }
+  frame->status.store({FrameState::Allocated, uint8_t(order)}, std::memory_order_relaxed);
+  n_allocated.fetch_add(block_frames(order), std::memory_order_relaxed);
+  return ppn;
+}
+
+void PhysMem::free(PPN ppn, unsigned order) {
+  auto *frame = find_frame(ppn.ppn());
+  FrameStatus allocated_status{FrameState::Allocated, uint8_t(order)};
+  if (order > MAX_ORDER || !frame ||
+      !frame->status.compare_exchange_strong(allocated_status, {}, std::memory_order_relaxed)) {
+    KPANIC("Invalid physical free of ? at order ?\n", ppn, Dec(order));
+  }
+  unsigned size = block_frames(order);
+  n_allocated.fetch_sub(size, std::memory_order_relaxed);
+
+  auto *cache = order <= MAX_CACHED_ORDER ? current_cache() : nullptr;
+  if (cache) {
+    LockGuard guard{cache->lock};
+    if (cache->frame_count + size <= CACHE_MAX_FRAMES) {
+      put_cached_block(*cache, frame, order);
+      return;
+    }
+  }
+
+  LockGuard guard{buddy_lock};
+  if (cache) {
+    LockGuard cache_guard{cache->lock};
+    if (cache->frame_count + size > CACHE_MAX_FRAMES) {
+      drain_cache(*cache, CACHE_MAX_FRAMES - CACHE_BATCH_FRAMES);
+    }
+    put_cached_block(*cache, frame, order);
+  } else {
+    coalesce(frame, order);
+  }
+}
+
+uint64_t PhysMem::allocated() {
+  return n_allocated.load(std::memory_order_relaxed);
+}
+
+void PhysMem::split_allocation(PPN ppn, unsigned order) {
+  ASSERT(order != 0 && order <= MAX_ORDER);
+  LockGuard guard{buddy_lock};
+  FrameStatus allocated{FrameState::Allocated, uint8_t(order)};
+  auto *head = find_frame(ppn.ppn());
+  ASSERT(head && head->status.load(std::memory_order_relaxed) == allocated);
+  for (uint64_t i = 0; i < block_frames(order); ++i) {
+    auto *frame = find_frame(ppn.ppn() + i);
+    ASSERT(frame && (i == 0 || frame->status.load(std::memory_order_relaxed).state == FrameState::Unlisted));
+    frame->status.store({FrameState::Allocated, 0}, std::memory_order_relaxed);
+  }
 }
 
 PhysMem physMem{};

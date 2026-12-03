@@ -22,6 +22,9 @@
 #define SYS_poll 7
 #define SYS_lseek 8
 #define SYS_mmap 9
+#define SYS_brk 12
+#define SYS_mincore 27
+#define SYS_madvise 28
 #define SYS_munmap 11
 #define SYS_rt_sigaction 13
 #define SYS_rt_sigreturn 15
@@ -49,3 +52,4 @@
 #define SYS_graphics_fill 1000
 #define SYS_graphics_get_info 1001
 #define SYS_graphics_present 1002
+#define SYS_mprotect 10

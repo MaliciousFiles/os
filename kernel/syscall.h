@@ -38,6 +38,9 @@ constexpr uint64_t MMAP = 9;         // mmap(addr, length, prot, flags, fd,
                                      //      offset), anonymous or MAP_PRIVATE
                                      //      file (MAP_FILE is 0)
 constexpr uint64_t MUNMAP = 11;      // munmap(addr, length)
+constexpr uint64_t BRK = 12;
+constexpr uint64_t MINCORE = 27;
+constexpr uint64_t MADVISE = 28;
 constexpr uint64_t RT_SIGACTION = 13;
 constexpr uint64_t RT_SIGRETURN = 15;
 constexpr uint64_t NANOSLEEP = 35;
@@ -67,6 +70,7 @@ constexpr uint64_t PIPE2 = 293;      // pipe2(pipefd[2], flags)
 constexpr uint64_t EXECVEAT = 322;   // execveat(dirfd, path, argv, envp,
                                      //      flags)
 constexpr uint64_t CLONE3 = 435;     // clone3(args, size), threads only
+constexpr uint64_t MPROTECT = 10;
 constexpr uint64_t GRAPHICS_FILL = 1000; // test: fill the active framebuffer
 constexpr uint64_t GRAPHICS_GET_INFO = 1001; // graphics_info *out
 constexpr uint64_t GRAPHICS_PRESENT = 1002;  // pixels, stride, pixel format
@@ -121,6 +125,7 @@ constexpr int64_t ESRCH = -3;
 constexpr int64_t EBADF = -9;
 constexpr int64_t ECHILD = -10;
 constexpr int64_t EAGAIN = -11;
+constexpr int64_t ENOMEM = -12;
 constexpr int64_t EACCES = -13;
 constexpr int64_t EFAULT = -14;
 constexpr int64_t EEXIST = -17;

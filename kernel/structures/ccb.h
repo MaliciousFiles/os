@@ -14,6 +14,7 @@
 #pragma once
 
 #include "gdt.h"
+#include "memory/physmem.h"
 #include "tlb.h"
 #include <cstdint>
 namespace impl
@@ -48,6 +49,8 @@ struct CCB {
   TLB::Mailbox tlb_mailbox; // shootdown requests for this core
 
   GDT gdt; // this core's GDT and TSS
+
+  PhysMem::CoreCache frame_cache;
 
   CCB(uint32_t id, uint32_t apic_id, uint64_t stack_top);
   CCB() = delete;

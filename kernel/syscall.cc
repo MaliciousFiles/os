@@ -72,12 +72,12 @@ bool user_range(uintptr_t start, uint64_t len) {
 
 // Caller holds vma_list_lock (used only for the futex physical-page pin).
 bool readable_range(TCB *t, uintptr_t addr, uint64_t len) {
-  if (!t->process->as->memory_areas) return false;
+  if (!VMM::vma_alive(t->process->as.operator->())) return false;
   uint64_t start = addr >> LOG_FRAME_SIZE;
   uint64_t end = (addr + len - 1) >> LOG_FRAME_SIZE;
 
   for (uint64_t vpn = start; vpn <= end; vpn++) {
-    auto *vma = VMM::find_vma(t->process->as->memory_areas, vpn);
+    auto *vma = VMM::vma_find(t->process->as.operator->(), vpn);
     if (vma->free || vpn >= vma->base + vma->length ||
            !(vma->prot & VMM::PROT_READ)) return false;
   }
@@ -242,7 +242,7 @@ FutexWait *futex_waiters = nullptr;
 // Shared mappings use the physical word, so aliases and fork agree.
 FutexKey futex_key(TCB *t, uintptr_t addr, bool priv) {
   auto as = t->process->as;
-  auto *area = VMM::find_vma(as->memory_areas, addr >> LOG_FRAME_SIZE);
+  auto *area = VMM::vma_find(as.operator->(), addr >> LOG_FRAME_SIZE);
   if (!priv && (area->flags & VMM::MAP_SHARED))
     return {0, VMM::physical_address(addr)};
   return {as->cr3_phys(), addr};
@@ -525,6 +525,11 @@ sync<uint64_t> dispatch(TCB *t) {
     }
     co_return 0;
   }
+  case Syscall::BRK: co_return co_await VMM::brk(c.rdi);
+  case Syscall::MINCORE: co_return co_await VMM::mincore(c.rdi, c.rsi, (unsigned char*)c.rdx);
+  case Syscall::MADVISE:
+    if (!user_range(c.rdi, c.rsi)) co_return Syscall::ENOMEM;
+    co_return co_await VMM::madvise(c.rdi, c.rsi, c.rdx);
   case Syscall::MMAP: {
     // mmap(addr, length, prot, flags, fd, offset), anonymous only
     auto *addr = (char*)c.rdi;
@@ -534,6 +539,7 @@ sync<uint64_t> dispatch(TCB *t) {
     uint64_t fd = c.r8;
     uint64_t offset = c.r9;
 
+    flags &= ~uint64_t(VMM::VMA_DENY_WRITE);
     StrongRef<Node> file{};
     if (!(flags & VMM::MAP_ANONYMOUS)) {
       auto of = t->process->fd_table.get(fd);
@@ -541,12 +547,19 @@ sync<uint64_t> dispatch(TCB *t) {
       if (!of->rd) co_return Syscall::EACCES;
       if (of->type != impl::SEEKING || co_await of->seeking()->file->is_dir()) co_return Syscall::ENODEV;
       if ((flags & VMM::MAP_SHARED) && (prot & VMM::PROT_WRITE) && !of->wr) co_return Syscall::EACCES;
+      if ((flags & VMM::MAP_SHARED) && !of->wr)
+        flags |= VMM::VMA_DENY_WRITE;
       file = of->seeking()->file;
     }
 
-    if (addr != nullptr && !user_range((uintptr_t)addr, length)) co_return Syscall::EFAULT;
+    if (addr != nullptr && !user_range((uintptr_t)addr, length)) {
+      if (flags & (VMM::MAP_FIXED | VMM::MAP_FIXED_NOREPLACE)) co_return Syscall::EINVAL;
+      addr = nullptr;
+    }
 
-    void *p = co_await VMM::mmap(addr, length, prot, flags, file, offset);
+    bool collision = false;
+    void *p = co_await VMM::mmap(addr, length, prot, flags, file, offset, &collision);
+    if (collision) co_return Syscall::EEXIST;
     if (p == VMM::MAP_FAILED) co_return Syscall::EINVAL;
     co_return (uintptr_t)p;
   }
@@ -835,6 +848,17 @@ sync<uint64_t> dispatch(TCB *t) {
 
     co_return co_await t->process->exec(t, res.file, kargv, kenvp);
   }
+  case Syscall::MPROTECT: {
+    const uintptr_t addr = c.rdi;
+    const uint64_t length = c.rsi;
+    const int prot = static_cast<int>(c.rdx);
+
+    if (addr % FRAME_SIZE != 0) co_return Syscall::EINVAL;
+    if (length == 0) co_return 0;
+    if (prot & ~(VMM::PROT_READ | VMM::PROT_WRITE | VMM::PROT_EXEC))
+    co_return Syscall::EINVAL;
+    co_return co_await VMM::mprotect(c.rdi, c.rsi, static_cast<int>(c.rdx));
+  }
   default:
     co_return Syscall::ENOSYS;
   }
@@ -853,7 +877,7 @@ sync<void> TCB::clear_tid() {
 
   if (!addr || !store_tid(addr, 0) || addr % sizeof(uint32_t)) co_return;
   auto mapping = co_await process->as->vma_list_lock;
-  if (process->as->memory_areas) futex_wake(futex_key(this, addr, false), 1);
+  if (VMM::vma_alive(process->as.operator->())) futex_wake(futex_key(this, addr, false), 1);
 }
 
 void Syscall::init_core() {
