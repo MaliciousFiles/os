@@ -150,6 +150,11 @@ uint32_t TcpSocketFile::poll_mask() {
 }
 
 int64_t TcpSocketFile::bind(const SockAddr &addr) {
+    LockGuard g{tcb_lock};
+    return bind_locked(addr);
+}
+
+int64_t TcpSocketFile::bind_locked(const SockAddr &addr) {
     if (src_port != 0 || state != CLOSE) return Syscall::EINVAL;
     if (int64_t errno = to_inet(addr, src_ip, src_port)) return errno;
 
@@ -186,22 +191,25 @@ int64_t TcpSocketFile::bind(const SockAddr &addr) {
         return Syscall::EADDRINUSE;
     }
 
-    bindings.put(two_hash(), StrongRef{self});
+    bound_key = two_hash();
+    bindings.put(bound_key, StrongRef{self});
     return 0;
 }
 
 int64_t TcpSocketFile::listen(int backlog) {
+    LockGuard g{tcb_lock};
     if (state != CLOSE && state != LISTEN) return Syscall::EINVAL;
-    if (src_ip == 0) {
-        if (int64_t errno = bind(from_inet(0, 0))) return errno;
+    if (src_port == 0) {
+        if (int64_t errno = bind_locked(from_inet(0, 0))) return errno;
     }
 
     if (state != LISTEN) {
         state = LISTEN;
-        LockGuard g{listening_lock};
+        LockGuard g2{listening_lock};
         listening.put(two_hash(), StrongRef{self});
     }
 
+    LockGuard g2{aq_lock};
     backlog_length = backlog;
     return 0;
 }
@@ -260,35 +268,52 @@ void TcpSocketFile::leave_syn_queue() {
 
 sync<int64_t> TcpSocketFile::connect(const SockAddr &addr, bool nonblock) {
     // TODO: AF_UNSPEC
-    if (state == SYN_SENT && nonblock) co_return Syscall::EALREADY; // already trying to connect
-    if (state != CLOSE) co_return Syscall::EINVAL;
-    if (dst_ip != 0) co_return Syscall::EISCONN;
-    if (dst_ip == IPV4_BROADCAST) co_return Syscall::ENETUNREACH;
-    if (src_ip == 0) {
-        if (int64_t errno = bind(from_inet(0, 0))) co_return errno;
-    }
-
-    if (int64_t ret = to_inet(addr, dst_ip, dst_port)) co_return ret;
-    if (dst_port == 0) {
-        dst_ip = 0;
-        co_return Syscall::ECONNREFUSED;
-    }
-    if (dst_ip == IPV4_ANY) dst_ip = IPV4_LOOPBACK;
-
-    cur_route = route(dst_ip);
-    if (!cur_route.netif) {
-        dst_ip = dst_port = 0;
-        co_return Syscall::ENETUNREACH;
-    }
-
     {
-        LockGuard g{connection_lock};
-        connections.put(four_hash(), StrongRef{self});
+        LockGuard g{tcb_lock};
+        if (state == SYN_SENT) co_return Syscall::EALREADY; // already trying to connect
+        if (state == ESTABLISHED) co_return Syscall::EISCONN;
+        if (state != CLOSE) co_return Syscall::EINVAL;
+        if (src_port == 0) {
+            if (int64_t errno = bind_locked(from_inet(0, 0))) co_return errno;
+        }
+
+        if (int64_t ret = to_inet(addr, dst_ip, dst_port)) co_return ret;
+        if (dst_ip == IPV4_BROADCAST) {
+            dst_ip = dst_port = 0;
+            co_return Syscall::ENETUNREACH;
+        }
+        if (dst_port == 0) {
+            dst_ip = 0;
+            co_return Syscall::ECONNREFUSED;
+        }
+        if (dst_ip == IPV4_ANY) dst_ip = IPV4_LOOPBACK;
+
+        cur_route = route(dst_ip);
+        if (!cur_route.netif) {
+            dst_ip = dst_port = 0;
+            co_return Syscall::ENETUNREACH;
+        }
+
+        // a wildcard bind gets narrowed to the outgoing interface's address; the checksum and our
+        // connections key must use the address the peer will actually send to
+        if (src_ip == IPV4_ANY) src_ip = cur_route.src;
+
+        // set everything up before the SYN leaves; the reply can arrive before transmit returns
+        init_iss();
+        state = SYN_SENT;
+        if (auto errno = transmit(prepare_packet(SYN))) {
+            state = CLOSE;
+            src_ip = bound_key.src_ip;
+            dst_ip = dst_port = 0;
+            co_return errno;
+        }
+
+        {
+            LockGuard g2{connection_lock};
+            connections.put(four_hash(), StrongRef{self});
+        }
     }
 
-    if (auto errno = transmit(prepare_packet(SYN))) co_return errno;
-
-    state = SYN_SENT;
     if (!nonblock) co_return co_await wait_for_syn_ack; // TODO: timeout/retransmission
     co_return 0;
 }
@@ -298,22 +323,27 @@ int64_t TcpSocketFile::shutdown(int how) {
 }
 
 int64_t TcpSocketFile::send_syn_ack(const Route &r, const TcpHeader &header, const Ipv4Info &info) {
+    LockGuard g{tcb_lock};
     state = SYN_RECV;
     src_ip = info.dst;
     src_port = header.dst_port;
     dst_ip = info.src;
     dst_port = header.src_port;
-    ack_num = header.seq_num+1;
     cur_route = r;
+
+    init_iss();
+    rcv_nxt = header.seq_num + 1; // their SYN takes one sequence number
+    buf_right_edge = rcv_nxt;
+    snd_wnd = header.window;
 
     if (auto errno = transmit(prepare_packet(SYN | ACK))) return errno;
 
-    LockGuard g{connection_lock};
+    LockGuard g2{connection_lock};
     connections.put(four_hash(), StrongRef{self});
     return 0;
 }
 
-void TcpSocketFile::abort(int64_t errno, bool unbind) { // TODO: seterrno always just is_nonblocking()?
+void TcpSocketFile::abort(int64_t errno, bool unbind) {
     state = CLOSE;
 
     {
@@ -323,7 +353,7 @@ void TcpSocketFile::abort(int64_t errno, bool unbind) { // TODO: seterrno always
 
     if (unbind) { // TODO: maybe just if state was SYN_SENT?
         LockGuard g{binding_lock};
-        bindings.remove(two_hash());
+        bindings.remove(bound_key);
     }
 
     set_error(errno);
@@ -339,6 +369,8 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
         | (header.syn ? SYN : 0)
         | (header.fin ? FIN : 0);
 
+    LockGuard g{tcb_lock};
+
     if (state == LISTEN) {
         if (header.ack) {
             send_rst(header, packet->length(), info);
@@ -349,7 +381,7 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
             if (r.netif == nullptr) return;
 
             {
-                LockGuard g{aq_lock};
+                LockGuard g2{aq_lock};
                 // silently drop; the client will retransmit, maybe after accept() has made room
                 if (accept_queue_len >= backlog_length || syn_queue_len >= backlog_length) return;
                 syn_queue_len += 1;
@@ -364,26 +396,58 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
             sock->tcp_options = tcp_options;
 
             if (sock->send_syn_ack(r, header, info) != 0) {
-                LockGuard g{aq_lock};
+                LockGuard g2{aq_lock};
                 syn_queue_len -= 1;
             }
         }
     } else if (state == SYN_SENT) {
-        if (flags == (SYN | ACK)) {
+        if (header.ack && !ack_acceptable(header.ack_num)) {
+            send_rst(header, packet->length(), info);
+            return;
+        }
+        if (header.rst) {
+            if (header.ack) { // the ACK is acceptable (checked above): they refused us
+                abort(Syscall::ECONNREFUSED, true);
+                wait_for_syn_ack.set(Syscall::ECONNREFUSED);
+            }
+            return;
+        }
+        if (header.syn && header.ack) {
+            rcv_nxt = header.seq_num + 1; // their SYN takes one sequence number
+            buf_right_edge = rcv_nxt;
+            snd_una = header.ack_num;
+            snd_wnd = header.window;
+            state = ESTABLISHED;
+
+            // rcv_nxt is set, so this ACK acknowledges their SYN
             if (auto errno = transmit(prepare_packet(ACK))) {
                 abort(errno, true);
-                wait_for_syn_ack.set(Syscall::ECONNREFUSED);
+                wait_for_syn_ack.set(errno);
                 return;
             }
-            state = ESTABLISHED;
-            ack_num = header.seq_num+1;
             wait_for_syn_ack.set(0);
-        } else if (flags == (RST | ACK) && header.ack_num == seq_num) {
-            abort(Syscall::ECONNREFUSED, true);
-            wait_for_syn_ack.set(Syscall::ECONNREFUSED);
         }
+        // TODO: SYN without ACK is a simultaneous open; dropped until we can retransmit SYNs
     } else if (state == SYN_RECV) {
-        if (flags == ACK) {
+        if (header.rst) {
+            if (seq_in_win(header.seq_num)) {
+                // not even in accepted queue; just silently drop
+                leave_syn_queue();
+                abort(Syscall::ECONNREFUSED, false);
+            }
+            return;
+        }
+        if (header.syn && !header.ack && seq_eq(header.seq_num, rcv_nxt - 1)) {
+            // they retransmitted their SYN, so our SYN-ACK was probably lost: resend it as-is
+            transmit(prepare_packet_at(snd_una, SYN | ACK));
+            return;
+        }
+        if (header.ack) {
+            if (!ack_acceptable(header.ack_num)) {
+                send_rst(header, packet->length(), info); // RST <SEQ=SEG.ACK>
+                return;
+            }
+
             StrongRef p{parent};
             if (p == nullptr) { // listener closed; nobody will ever accept us
                 transmit(prepare_packet(RST));
@@ -391,18 +455,16 @@ void TcpSocketFile::handle_packet(UniqueRef<Packet> packet, TcpHeader header, co
                 return;
             }
 
+            snd_una = header.ack_num;
+            snd_wnd = header.window;
             state = ESTABLISHED;
+
             ((TcpSocketFile*)p.operator->())->enqueue_accept(StrongRef{self});
-        } else if ((flags == RST && seq_in_win(header.seq_num))
-                || (flags == (RST|ACK) && header.ack_num == seq_num)) {
-            // not even in accepted queue; just silently drop
-            leave_syn_queue();
-            abort(Syscall::ECONNREFUSED, false);
         }
     } else if (state == ESTABLISHED) {
         if (flags == ACK) {
             // TODO:
-        } else if (flags & RST && seq_eq(header.seq_num, ack_num)) { // valid RST
+        } else if (flags & RST && seq_eq(header.seq_num, rcv_nxt)) { // valid RST
             abort(Syscall::ECONNRESET, !child);
         } else if (flags & RST && seq_in_win(header.seq_num)) { // stale/invalid; send Challenge ACK
             transmit(prepare_packet(ACK));
@@ -425,7 +487,13 @@ int64_t TcpSocketFile::getpeername(SockAddr &out) {
 }
 
 UniqueRef<Packet> TcpSocketFile::prepare_packet(uint8_t flags, const IoBuffer &data) {
-    uint32_t seq = seq_num.fetch_add(data.size() + !!(flags & SYN) + !!(flags & FIN));
-    return build_segment(src_ip, src_port, dst_ip, dst_port, seq, ack_num.get(), flags, compute_rcv_wnd(), data);
+    // SYN and FIN each occupy one sequence number
+    uint32_t seq = snd_nxt;
+    snd_nxt += data.size() + !!(flags & SYN) + !!(flags & FIN);
+    return prepare_packet_at(seq, flags, data);
+}
+
+UniqueRef<Packet> TcpSocketFile::prepare_packet_at(uint32_t seq, uint8_t flags, const IoBuffer &data) {
+    return build_segment(src_ip, src_port, dst_ip, dst_port, seq, rcv_nxt, flags, compute_rcv_wnd(), data);
 }
 }

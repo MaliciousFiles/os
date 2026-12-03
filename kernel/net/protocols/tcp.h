@@ -80,17 +80,32 @@ private:
     Ipv4Addr dst_ip = 0;
     uint16_t dst_port = 0;
 
+    // the binding as registered in bindings; src_ip may later be narrowed from IPV4_ANY by connect
+    TwoHash bound_key{};
+
     static bool seq_eq(uint32_t a, uint32_t b) { return a == b; }
     static bool seq_lt(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
+    static bool seq_le(uint32_t a, uint32_t b) { return (int32_t)(a - b) <= 0; }
     static bool seq_ge(uint32_t a, uint32_t b) { return (int32_t)(a - b) >= 0; }
-    bool seq_in_win(uint32_t seq) { return seq_ge(seq, ack_num) && seq_lt(seq_num, buf_right_edge); }
 
-    Atomic<uint32_t> seq_num = random();
-    Atomic<uint32_t> ack_num = 0;
+    // everything below up to buffer is guarded by tcb_lock, as is state
+    SpinLock tcb_lock{};
+
+    uint32_t snd_una = 0; // oldest unacknowledged sequence number
+    uint32_t snd_nxt = 0; // next sequence number to send
+    uint32_t snd_wnd = 0; // peer's advertised window
+    uint32_t rcv_nxt = 0; // next sequence number we expect
+
+    void init_iss() { snd_una = snd_nxt = (uint32_t)random(); }
+
+    // RCV.NXT <= seq < RCV.NXT + RCV.WND
+    bool seq_in_win(uint32_t seq) const { return seq_ge(seq, rcv_nxt) && seq_lt(seq, buf_right_edge); }
+    // SND.UNA < ack <= SND.NXT
+    bool ack_acceptable(uint32_t ack) const { return seq_lt(snd_una, ack) && seq_le(ack, snd_nxt); }
 
     Future<int64_t> wait_for_syn_ack;
 
-    uint32_t rcv_mss = 0; // TODO
+    uint32_t rcv_mss = 536; // RFC default until we parse the peer's MSS option
 
     // listener side, all guarded by aq_lock
     uint32_t backlog_length = 0;
@@ -106,11 +121,10 @@ private:
 
     struct PendingPacket { PendingPacket *next; uint32_t seq_num, len; } *pending = nullptr;
 
-    SpinLock buffer_lock{};
     int buf_size = 0;
     int buf_limit = 0;
     int buf_head = 0, buf_len = 0;
-    uint32_t buf_right_edge;
+    uint32_t buf_right_edge = 0; // RCV.NXT + RCV.WND as last advertised
     uint8_t *buffer = nullptr;
 
     Route cur_route{};
@@ -125,7 +139,7 @@ private:
     }
 
     void adjust_rcvbuf(int rcvbuf) {
-        LockGuard g{buffer_lock};
+        LockGuard g{tcb_lock};
 
         if (rcvbuf > buf_size) {
             auto new_buf = (uint8_t*)malloc(rcvbuf);
@@ -149,7 +163,6 @@ private:
     }
 
     uint16_t compute_rcv_wnd() {
-        LockGuard g{buffer_lock};
         uint32_t free_space = (buf_limit > buf_len) ? (buf_limit - buf_len) : 0;
 
         // don't open the window for tiny increments
@@ -157,13 +170,13 @@ private:
         if (free_space < sws_thresh) free_space = 0;
 
         // never move the right edge backward
-        uint32_t old_wnd = ((int32_t)(buf_right_edge - ack_num) > 0) ? (buf_right_edge - ack_num) : 0;
+        uint32_t old_wnd = ((int32_t)(buf_right_edge - rcv_nxt) > 0) ? (buf_right_edge - rcv_nxt) : 0;
         uint32_t wnd = std::max(free_space, old_wnd);
 
         // update right edge
         auto wire_wnd = (uint16_t)wnd;
-        if ((int32_t)((buf_right_edge + wire_wnd) - ack_num) > 0) {
-            buf_right_edge = ack_num + wire_wnd;
+        if ((int32_t)((buf_right_edge + wire_wnd) - rcv_nxt) > 0) {
+            buf_right_edge = rcv_nxt + wire_wnd;
         }
 
         return wire_wnd;
@@ -182,11 +195,15 @@ private:
     void enqueue_accept(StrongRef<OpenFile> sock);
     void leave_syn_queue();
 
+    int64_t bind_locked(const SockAddr &addr);
     int64_t send_syn_ack(const Route &r, const TcpHeader &header, const Ipv4Info &info);
-    void abort(int64_t errno, bool unbind);
+    void abort(int64_t errno, bool unbind); // caller holds tcb_lock
 
     enum Flags : uint8_t { CWR = 1, ECE = 2, URG = 4, ACK = 8, PSH = 16, RST = 32, SYN = 64, FIN = 128 };
+    // caller holds tcb_lock. prepare_packet takes the next sequence number(s) and advances snd_nxt;
+    // prepare_packet_at resends at an explicit seq and leaves snd_nxt alone
     UniqueRef<Packet> prepare_packet(uint8_t flags, const IoBuffer &data = IoBuffer{0});
+    UniqueRef<Packet> prepare_packet_at(uint32_t seq, uint8_t flags, const IoBuffer &data = IoBuffer{0});
     static UniqueRef<Packet> build_segment(Ipv4Addr src_ip, uint16_t src_port, Ipv4Addr dst_ip, uint16_t dst_port,
                                            uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
                                            const IoBuffer &data = IoBuffer{0});
