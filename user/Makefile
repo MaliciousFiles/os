@@ -27,10 +27,10 @@ INITS = $(patsubst %/src,%/sbin/init,$(wildcard ../*.dir/src))
 all: $(INITS)
 
 .SECONDEXPANSION:
-../%/sbin/init: $$(wildcard ../$$*/src/*.c) $(LIBC) $(TESTING) $(HEADERS) \
+../%/sbin/init: $$(wildcard ../$$*/src/*.c ../$$*/src/*.cc) $(LIBC) $(TESTING) $(HEADERS) \
                 Makefile
 	mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(wildcard ../$*/src/*.c) $(LIBC) \
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(wildcard ../$*/src/*.c ../$*/src/*.cc) $(LIBC) \
 	      $(TESTING)
 
 clean:

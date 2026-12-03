@@ -1,7 +1,7 @@
 #include "tcp.h"
 
 #include "net/netif.h"
-#include "machine/random.cc"
+#include "machine/random.h"
 #include "net/byte_order.h"
 
 // TODO: impl all sockopts

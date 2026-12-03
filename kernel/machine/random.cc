@@ -1,4 +1,4 @@
-#include "async/atomic.h"
+#include "random.h"
 
 namespace {
     Atomic<uint64_t> state{0};

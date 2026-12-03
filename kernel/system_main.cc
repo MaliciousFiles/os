@@ -22,7 +22,7 @@
 #include "structures/tlb.h"
 #include "memory/vmm.h"
 #include "machine/x86_64.h"
-#include "machine/random.cc"
+#include "machine/random.h"
 #include <cstdint>
 
 using namespace limine;

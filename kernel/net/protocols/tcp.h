@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <cstring>
 
 #include "netsock.h"
 #include "net/ipv4.h"
@@ -14,7 +13,7 @@
 #include "async/async.h"
 #include "machine/machine.h"
 #include "system_main.h"
-#include "machine/random.cc"
+#include "machine/random.h"
 
 namespace Net {
 #pragma pack(push, 1)
@@ -535,7 +534,7 @@ private:
 
         if (level != IPPROTO_TCP) return NetSockFile::setsockopt(level, name, value, len);
         if (name == TCP_CONGESTION) {
-            if ((len == 4 || (len == 5 && value[4] == 0)) && memcmp(value, "reno", 4) == 0) return 0;
+            if ((len == 4 || (len == 5 && value[4] == 0)) && value[0] == 'r' && value[1] == 'e' && value[2] == 'n' && value[3] == 'o') return 0;
             return Syscall::ENOENT;
         }
         int v;
