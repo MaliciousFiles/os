@@ -37,8 +37,9 @@ namespace impl
 class AddressSpace;
 struct TCB;
 bool current_thread_dead();
+bool current_signal_pending();
 
-enum FileType { SEEKING, CONSOLE, PIPE, SOCKET, EPOLL, EVENTFD };
+enum FileType { SEEKING, CONSOLE, PIPE, SOCKET, EPOLL, EVENTFD, TIMERFD };
 
 class SeekingFile;
 
@@ -192,6 +193,7 @@ class PipeFile : public OpenFile {
         }
     };
     StrongRef<State> state;
+    bool endpoint_closed = false; // state->lock
 
     static uint32_t ready_bitmask(State &s, bool read_pipe) {
       if (read_pipe) return (!s.writer ? Poll::HUP : 0) | (s.head ? Poll::IN | Poll::RDNORM : 0);
@@ -214,8 +216,10 @@ public:
     LockGuard g{state->lock};
     return ready_bitmask(*state.operator->(), rd);
   }
-    ~PipeFile() override {
+    void close_endpoint() {
         LockGuard g{state->lock};
+        if (endpoint_closed) return;
+        endpoint_closed = true;
         State &s = *state.operator->();
         s.read_write_ends[rd ? 0 : 1] = nullptr;
         if (rd) {
@@ -227,6 +231,8 @@ public:
         }
         notify_read_and_write_ends(s);
     }
+    ~PipeFile() override { close_endpoint(); }
+    sync<void> close_cleanup() override { close_endpoint(); co_return; }
 
     static std::pair<StrongRef<OpenFile>, StrongRef<OpenFile>> create() {
         StrongRef state{new State};
@@ -662,6 +668,7 @@ protected:
 };
 void timer_insert(TimerNode *n, uint64_t deadline);
 bool timer_move(TimerNode *n, uint64_t deadline); // false if not queued (already firing)
+bool timer_remove(TimerNode *n); // false if already firing; caller must retain its lifetime
 void wake_expired_threads();
 
 struct TCB {
@@ -692,6 +699,9 @@ struct TCB {
     uint64_t clear_tid_addr = 0;
     sync<void> clear_tid();
     uint64_t blocked_signals = 0, signal_frame = 0;
+    uint64_t saved_wait_mask = 0;
+    bool restore_wait_mask = false;
+    bool signal_pending();
     bool deliver_signal(int forced = 0, uintptr_t address = 0, int code = 0);
     bool restore_signal();
 

@@ -416,6 +416,7 @@ sync<int64_t> TcpSocketFile::recvfrom(IoBuffer &data, uint64_t len, int flags, S
             got += n;
             if ((boundary && got) || ((flags & MSG_PEEK) && n)) break;
             if (!(flags & MSG_PEEK)) maybe_send_window_update();
+            poll_queue.notify(mask_locked());
         }
         if (got >= target) break;
 
@@ -468,11 +469,11 @@ uint32_t TcpSocketFile::mask_locked() {
     return mask;
 }
 
-int64_t TcpSocketFile::bind(const SockAddr &addr) {
+sync<int64_t> TcpSocketFile::bind(const SockAddr &addr) {
     LockGuard g{tcb_lock};
     int64_t result = bind_locked(addr);
     if (!result) { explicit_bind = true; explicit_key = two_hash(); }
-    return result;
+    co_return result;
 }
 
 // binding_lock held; only address overlap requires reuse permission

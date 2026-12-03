@@ -13,6 +13,8 @@
 #include "memory/vmm.h"
 #include "net/socket.h"
 #include "structures/pcb.h"
+#include "structures/timerfd.h"
+#include "structures/polling.h"
 #include "syscall.h"
 
 namespace Net {
@@ -104,6 +106,125 @@ sync<int64_t> receive(SocketFile *socket, char *buf, uint64_t len, int flags, So
   co_return got;
 }
 
+// Linux x86-64 msghdr/iovec/mmsghdr ABI. The shared helper keeps each datagram
+// atomic: gather/scatter iovecs around one transport operation, not one per iov.
+struct UserIov { uintptr_t base; uint64_t len; };
+struct UserMsg {
+  uintptr_t name;
+  uint32_t namelen, padding;
+  uintptr_t iov;
+  uint64_t iovlen;
+  uintptr_t control;
+  uint64_t controllen;
+  int32_t flags;
+  uint32_t padding2;
+};
+struct UserMmsg { UserMsg msg; uint32_t len, padding; };
+static_assert(sizeof(UserMsg) == 56 && sizeof(UserMmsg) == 64);
+
+sync<int64_t> message(SocketFile *socket, uintptr_t user, int flags, bool sending) {
+  UserMsg msg;
+  if (!read_user(&msg, user, sizeof(msg))) co_return Syscall::EFAULT;
+  if (msg.iovlen > 1024) co_return Syscall::EMSGSIZE;
+  UserIov iovs[1024];
+  if (msg.iovlen && !read_user(iovs, msg.iov, msg.iovlen * sizeof(UserIov))) co_return Syscall::EFAULT;
+  uint64_t total = 0;
+  for (uint64_t i = 0; i < msg.iovlen; ++i) {
+    if (iovs[i].len > uint64_t(INT64_MAX) - total) co_return Syscall::EMSGSIZE;
+    if (iovs[i].len && !user_range(iovs[i].base, iovs[i].len)) co_return Syscall::EFAULT;
+    total += iovs[i].len;
+  }
+  if (sending && socket->type != SOCK_STREAM && total > IoBuffer::MAX) co_return Syscall::EMSGSIZE;
+  if (sending && msg.controllen) co_return Syscall::EOPNOTSUPP; // no SCM_RIGHTS/ancillary send yet
+  uint64_t capacity = std::min(total, IoBuffer::MAX);
+  IoBuffer data{capacity};
+  SockAddr addr;
+  if (sending && msg.name) {
+    if (auto error = copy_addr_in(msg.name, msg.namelen, addr)) co_return error;
+  }
+  if (socket->is_nonblocking()) flags |= MSG_DONTWAIT;
+  char bounce[FRAME_SIZE];
+  if (sending) {
+    uint64_t at = 0;
+    for (uint64_t i = 0; i < msg.iovlen && at < capacity; ++i) {
+      for (uint64_t off = 0; off < iovs[i].len && at < capacity;) {
+        uint64_t n = std::min<uint64_t>({sizeof(bounce), iovs[i].len - off, capacity - at});
+        if (!read_user(bounce, iovs[i].base + off, n)) co_return Syscall::EFAULT;
+        data.write(at, bounce, n); at += n; off += n;
+      }
+    }
+    int64_t result = co_await socket->sendto(data, capacity, flags, msg.name ? &addr : nullptr);
+    if (result == Syscall::EPIPE) SocketFile::signal_pipe(flags);
+    co_return result;
+  }
+  // Always request the true datagram size so msg_flags can report truncation.
+  bool datagram = socket->type == SOCK_DGRAM;
+  int64_t got = co_await socket->recvfrom(data, capacity, flags | (datagram ? MSG_TRUNC : 0), msg.name ? &addr : nullptr);
+  if (got < 0) co_return got;
+  uint64_t copied = std::min<uint64_t>(got, capacity), at = 0;
+  for (uint64_t i = 0; i < msg.iovlen && at < copied; ++i) {
+    for (uint64_t off = 0; off < iovs[i].len && at < copied;) {
+      uint64_t n = std::min<uint64_t>({sizeof(bounce), iovs[i].len - off, copied - at});
+      data.read(at, bounce, n);
+      if (!write_user(iovs[i].base + off, bounce, n)) co_return Syscall::EFAULT;
+      at += n; off += n;
+    }
+  }
+  if (msg.name) {
+    if (!write_user(msg.name, addr.bytes, std::min(msg.namelen, addr.len))) co_return Syscall::EFAULT;
+    msg.namelen = addr.len;
+  }
+  msg.controllen = 0;
+  msg.flags = uint64_t(got) > capacity ? MSG_TRUNC : 0;
+  if (!write_user(user, &msg, sizeof(msg))) co_return Syscall::EFAULT;
+  co_return (flags & MSG_TRUNC) ? got : int64_t(copied);
+}
+
+sync<int64_t> messages(SocketFile *socket, uintptr_t user, uint32_t count, int flags, bool sending, uintptr_t timeout) {
+  count = std::min<uint32_t>(count, 1024);
+  if (!count) co_return 0;
+  if (!user_range(user, uint64_t(count) * sizeof(UserMmsg))) co_return Syscall::EFAULT;
+  uint64_t deadline = 0;
+  if (!sending && timeout) {
+    impl::KernelTimespec ts;
+    uint64_t ticks;
+    if (!read_user(&ts, timeout, sizeof(ts))) co_return Syscall::EFAULT;
+    if (!impl::timespec_ticks(ts, ticks) || __builtin_add_overflow(rdtsc(), ticks, &deadline)) co_return Syscall::EINVAL;
+  }
+  struct Watcher : PollWaiter {
+    impl::WaitingThread waiter;
+    void wake(uint32_t) override { waiter.wakeup(); }
+  } watcher;
+  if (deadline) socket->poll_queue.add(&watcher);
+  uint32_t done = 0;
+  int64_t error = 0;
+  while (done < count) {
+    watcher.waiter.reset();
+    int call_flags = flags & ~0x10000; // MSG_WAITFORONE is recvmmsg-only
+    if (deadline || (!sending && done && (flags & 0x10000))) call_flags |= MSG_DONTWAIT;
+    uintptr_t current = user + done * sizeof(UserMmsg);
+    int64_t result = co_await message(socket, current, call_flags, sending);
+    if (result == Syscall::EAGAIN && deadline && !socket->is_nonblocking() && !(flags & MSG_DONTWAIT) &&
+        !(done && (flags & 0x10000))) {
+      if (rdtsc() >= deadline) break;
+      if (impl::current_thread_dead()) { error = Syscall::EINTR; break; }
+      co_await watcher.waiter.sleep_until(deadline);
+      continue;
+    }
+    if (result < 0) { error = result; break; }
+    uint32_t len = result;
+    if (!write_user(current + offsetof(UserMmsg, len), &len, sizeof(len))) { error = Syscall::EFAULT; break; }
+    ++done;
+    if (!sending && !result && socket->type == SOCK_STREAM) break;
+  }
+  if (deadline) {
+    socket->poll_queue.remove(&watcher);
+    auto remaining = impl::ticks_timespec(deadline > rdtsc() ? deadline - rdtsc() : 0);
+    if (!write_user(timeout, &remaining, sizeof(remaining)) && !done) error = Syscall::EFAULT;
+  }
+  co_return done ? int64_t(done) : error;
+}
+
 sync<int64_t> do_socket(TCB *t, int domain, int type, int protocol) {
   int flags = type & (SOCK_NONBLOCK | SOCK_CLOEXEC);
   type &= ~flags;
@@ -174,8 +295,14 @@ sync<int64_t> dispatch(TCB *t) {
   case Syscall::BIND: {
     SockAddr addr;
     if (auto error = copy_addr_in(c.rsi, c.rdx, addr)) co_return error;
-    co_return socket->bind(addr);
+    co_return co_await socket->bind(addr);
   }
+  case Syscall::SENDMSG:
+  case Syscall::RECVMSG:
+    co_return co_await message(socket, c.rsi, int(c.rdx), c.rax == Syscall::SENDMSG);
+  case Syscall::SENDMMSG:
+  case Syscall::RECVMMSG:
+    co_return co_await messages(socket, c.rsi, uint32_t(c.rdx), int(c.r10), c.rax == Syscall::SENDMMSG, c.r8);
   case Syscall::LISTEN: co_return socket->listen(int(c.rsi));
   case Syscall::CONNECT: {
     SockAddr addr;

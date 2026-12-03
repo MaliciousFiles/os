@@ -1,6 +1,8 @@
 #pragma once
 
 #include <sys/types.h>
+#include <sys/uio.h>
+#include <time.h>
 
 // Sockets, Linux's values (kernel/net/socket.h)
 
@@ -38,6 +40,8 @@ struct sockaddr_storage {
 #define MSG_DONTWAIT 0x40
 #define MSG_WAITALL 0x100
 #define MSG_NOSIGNAL 0x4000
+#define MSG_WAITFORONE 0x10000
+#define MSG_CTRUNC 0x8
 
 #define SHUT_RD 0
 #define SHUT_WR 1
@@ -68,6 +72,21 @@ struct linger {
   int l_onoff;
   int l_linger;
 };
+
+struct msghdr {
+  void *msg_name;
+  socklen_t msg_namelen;
+  struct iovec *msg_iov;
+  size_t msg_iovlen;
+  void *msg_control;
+  size_t msg_controllen;
+  int msg_flags;
+};
+struct mmsghdr { struct msghdr msg_hdr; unsigned msg_len; };
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags);
+ssize_t recvmsg(int fd, struct msghdr *msg, int flags);
+int sendmmsg(int fd, struct mmsghdr *messages, unsigned count, int flags);
+int recvmmsg(int fd, struct mmsghdr *messages, unsigned count, int flags, struct timespec *timeout);
 
 int socket(int domain, int type, int protocol);
 int socketpair(int domain, int type, int protocol, int sv[2]);

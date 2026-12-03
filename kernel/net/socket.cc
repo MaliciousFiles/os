@@ -63,7 +63,7 @@ SockAddr unix_unnamed() {
   return sa;
 }
 
-int64_t SocketFile::bind(const SockAddr &) { return Syscall::EOPNOTSUPP; }
+sync<int64_t> SocketFile::bind(const SockAddr &) { co_return Syscall::EOPNOTSUPP; }
 int64_t SocketFile::listen(int) { return Syscall::EOPNOTSUPP; }
 sync<int64_t> SocketFile::accept(StrongRef<impl::OpenFile> &, SockAddr *, bool) { co_return Syscall::EOPNOTSUPP; }
 sync<int64_t> SocketFile::connect(const SockAddr &, bool) { co_return Syscall::EOPNOTSUPP; }

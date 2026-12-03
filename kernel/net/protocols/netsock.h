@@ -1,6 +1,8 @@
 #pragma once
 
 #include "net/socket.h"
+#include "net/byte_order.h"
+#include "net/netif.h"
 #include "async/spin_lock.h"
 
 namespace Net {
@@ -22,13 +24,32 @@ protected:
         int checksum = 0;
         int bind_address_no_port = 0;
         uint32_t local_port_range = 0;
+        int multicast_ttl = 1;
+        int multicast_loop = 1;
+        Ipv4Addr multicast_if = IPV4_ANY;
     } net_options{};
     SpinLock net_options_lock;
+    // Transport owns membership/delivery; parsing and IP option state live here.
+    virtual int64_t membership(Ipv4Addr, NetIf *, bool) { return Syscall::ENOPROTOOPT; }
 public:
     NetSockFile(int type, int protocol) : SocketFile(AF_INET, type, protocol) {}
 
     int64_t setsockopt(int level, int name, const uint8_t *value, uint32_t len) override {
         if (level != IPPROTO_IP) return SocketFile::setsockopt(level, name, value, len);
+        if (name == IP_ADD_MEMBERSHIP || name == IP_DROP_MEMBERSHIP) {
+            if (type != SOCK_DGRAM) return Syscall::ENOPROTOOPT;
+            if (len < 8) return Syscall::EINVAL;
+            uint32_t raw[2];
+            memcpy(raw, value, sizeof(raw));
+            Ipv4Addr group = ntoh32(raw[0]), iface = ntoh32(raw[1]);
+            if (!is_multicast(group)) return Syscall::EINVAL;
+            NetIf *netif = iface == IPV4_ANY ? route(group).netif : nullptr;
+            if (iface != IPV4_ANY) {
+                for (auto *n = netifs(); n; n = n->next_registered) if (n->addr == iface) { netif = n; break; }
+            }
+            if (!netif) return Syscall::ENODEV;
+            return membership(group, netif, name == IP_ADD_MEMBERSHIP);
+        }
         {
             LockGuard g{net_options_lock};
             switch (name) {
@@ -36,7 +57,9 @@ public:
                 case IP_TTL:
                 case IP_MINTTL: {
                     int v;
-                    if (auto error = set_int(v, value, len)) return error;
+                    if (len >= sizeof(v)) memcpy(&v, value, sizeof(v));
+                    else if (len) v = value[0];
+                    else return Syscall::EINVAL;
                     if (name == IP_TTL && v == -1) v = 64;
                     if (v < (name == IP_TTL ? 1 : 0) || v > 255) return Syscall::EINVAL;
                     if (name == IP_TOS) net_options.tos = type == SOCK_STREAM ? v & ~3 : v;
@@ -60,6 +83,29 @@ public:
                     memset(net_options.options, 0, sizeof(net_options.options));
                     memcpy(net_options.options, value, len);
                     net_options.options_len = (len + 3) & ~3u; // EOL padding
+                    return 0;
+                }
+                case IP_MULTICAST_TTL:
+                case IP_MULTICAST_LOOP: {
+                    if (type != SOCK_DGRAM) return Syscall::ENOPROTOOPT;
+                    int v;
+                    if (len >= sizeof(v)) memcpy(&v, value, sizeof(v));
+                    else if (len) v = value[0];
+                    else return Syscall::EINVAL;
+                    if (name == IP_MULTICAST_LOOP) net_options.multicast_loop = v != 0;
+                    else {
+                        if (v == -1) v = 1;
+                        if (v < 0 || v > 255) return Syscall::EINVAL;
+                        net_options.multicast_ttl = v;
+                    }
+                    return 0;
+                }
+                case IP_MULTICAST_IF: {
+                    if (type != SOCK_DGRAM) return Syscall::ENOPROTOOPT;
+                    if (len < 4) return Syscall::EINVAL;
+                    uint32_t raw[2]{};
+                    memcpy(raw, value, len >= 8 ? 8 : 4);
+                    net_options.multicast_if = ntoh32(len >= 8 ? raw[1] : raw[0]);
                     return 0;
                 }
                 case IP_RECVOPTS: return type == SOCK_DGRAM ? set_int(net_options.recvopts, value, len) : Syscall::ENOPROTOOPT;
@@ -88,6 +134,14 @@ public:
     int64_t getsockopt(int level, int name, uint8_t *value, uint32_t &len) override {
         if (level != IPPROTO_IP) return SocketFile::getsockopt(level, name, value, len);
         if (name == IP_PROTOCOL) return get_int(protocol, value, len);
+        if (name == IP_MTU) {
+            SockAddr peer;
+            if (auto error = getpeername(peer)) return error;
+            Ipv4Addr ip; uint16_t port;
+            if (auto error = to_inet(peer, ip, port)) return error;
+            auto r = route(ip);
+            return r.netif ? get_int(r.netif->mtu, value, len) : Syscall::ENETUNREACH;
+        }
         {
             LockGuard g{net_options_lock};
             switch (name) {
@@ -98,6 +152,16 @@ public:
                     memcpy(value, net_options.options, len);
                     return 0;
                 }
+                case IP_MULTICAST_TTL:
+                case IP_MULTICAST_LOOP: {
+                    if (type != SOCK_DGRAM) return Syscall::ENOPROTOOPT;
+                    int v = name == IP_MULTICAST_TTL ? net_options.multicast_ttl : net_options.multicast_loop;
+                    if (len && len < sizeof(int)) { value[0] = v; len = 1; return 0; }
+                    return get_int(v, value, len);
+                }
+                case IP_MULTICAST_IF:
+                    if (type != SOCK_DGRAM) return Syscall::ENOPROTOOPT;
+                    return get_int(hton32(net_options.multicast_if), value, len);
                 case IP_RECVOPTS: return type == SOCK_DGRAM ? get_int(net_options.recvopts, value, len) : Syscall::ENOPROTOOPT;
                 case IP_RETOPTS: return type == SOCK_DGRAM ? get_int(net_options.retopts, value, len) : Syscall::ENOPROTOOPT;
                 case IP_PKTINFO: return type == SOCK_DGRAM ? get_int(net_options.pktinfo, value, len) : Syscall::ENOPROTOOPT;

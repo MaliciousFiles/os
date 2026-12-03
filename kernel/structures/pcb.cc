@@ -39,6 +39,10 @@ bool current_thread_dead() {
     auto *t = CCB::current()->current_thread;
     return t && t->zombie;
 }
+bool current_signal_pending() {
+    auto *t = CCB::current()->current_thread;
+    return t && t->signal_pending();
+}
 namespace {
 SpinLock sleep_lock;
 TimerNode *timers = nullptr; // sorted by deadline
@@ -85,6 +89,11 @@ bool timer_move(TimerNode *n, uint64_t deadline) {
     if (!unlink_locked(n)) return false;
     insert_locked(n, deadline);
     return true;
+}
+
+bool timer_remove(TimerNode *n) {
+    LockGuard g{sleep_lock};
+    return unlink_locked(n);
 }
 
 sync<void> sleep_until(uint64_t deadline) { co_await Sleeper{deadline}; }
@@ -482,6 +491,22 @@ void import_regs(UserContext &c, const SignalContext &u) {
 }
 }
 
+bool TCB::signal_pending() {
+    LockGuard g{process->signal_lock};
+    if (process->alarm_deadline && rdtsc() >= process->alarm_deadline) {
+        process->alarm_deadline = 0;
+        process->pending |= 1ull << 13;
+        process->signal_sender[14] = 0;
+    }
+    uint64_t ready = process->pending & ~blocked_signals;
+    while (ready) {
+        int sig = __builtin_ctzll(ready) + 1;
+        if (process->actions[sig].handler != 1) return true;
+        ready &= ~(1ull << (sig - 1));
+    }
+    return false;
+}
+
 bool TCB::deliver_signal(int forced, uintptr_t address, int code) {
     StrongRef<TCB> hold{self}; // termination may concurrently release the process-list pin
     PCB::SignalAction action;
@@ -505,7 +530,10 @@ bool TCB::deliver_signal(int forced, uintptr_t address, int code) {
                 sig = 0;
             }
         }
-        if (!sig) return true;
+        if (!sig) {
+            if (restore_wait_mask) { blocked_signals = saved_wait_mask; restore_wait_mask = false; }
+            return true;
+        }
         action = process->actions[sig];
         sender = process->signal_sender[sig];
     }
@@ -524,7 +552,8 @@ bool TCB::deliver_signal(int forced, uintptr_t address, int code) {
     frame.restorer = action.restorer;
     frame.previous = signal_frame;
     frame.saved = context;
-    frame.uc.mask = blocked_signals;
+    frame.uc.mask = restore_wait_mask ? saved_wait_mask : blocked_signals;
+    restore_wait_mask = false;
     frame.uc.fpregs = (sp + offsetof(SignalFrame, fpstate) + 15) & ~15ull;
     memcpy(reinterpret_cast<uint8_t*>(&frame) + frame.uc.fpregs - sp, context.fpu, sizeof(context.fpu));
     export_regs(frame.uc, context);

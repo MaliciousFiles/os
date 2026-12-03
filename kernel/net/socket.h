@@ -121,6 +121,11 @@ constexpr int IP_CHECKSUM = 23;
 constexpr int IP_BIND_ADDRESS_NO_PORT = 24;
 constexpr int IP_LOCAL_PORT_RANGE = 51;
 constexpr int IP_PROTOCOL = 52;
+constexpr int IP_MULTICAST_IF = 32;
+constexpr int IP_MULTICAST_TTL = 33;
+constexpr int IP_MULTICAST_LOOP = 34;
+constexpr int IP_ADD_MEMBERSHIP = 35;
+constexpr int IP_DROP_MEMBERSHIP = 36;
 
 // A socket address in kernel memory: the bytes of a struct sockaddr_*
 // exactly as the user passed them (len of them), or as a socket fills one in.
@@ -163,7 +168,7 @@ public:
     return file && file->type == impl::SOCKET ? static_cast<SocketFile *>(file) : nullptr;
   }
 
-  virtual int64_t bind(const SockAddr &addr);
+  virtual sync<int64_t> bind(const SockAddr &addr);
   virtual int64_t listen(int backlog);
   // On success, out is the new connection's socket and peer (if not null) its
   // address

@@ -14,8 +14,11 @@
 #include "syscall.h"
 
 #include "async/async.h"
+#include "async/poll_queue.h"
+#include "lib/shared.h"
 #include "structures/ccb.h"
 #include "lib/debug.h"
+#include "structures/epoll.h"
 #include "structures/gdt.h"
 #include "lib/handle_queue.h"
 #include "structures/idt.h"
@@ -26,6 +29,8 @@
 #include "machine/x86_64.h"
 #include "net/socket_syscalls.h"
 #include "structures/polling.h"
+#include "structures/eventfd.h"
+#include "structures/timerfd.h"
 
 #include <utility>
 
@@ -315,6 +320,10 @@ sync<uint64_t> dispatch(TCB *t) {
   case Syscall::CONNECT:
   case Syscall::SENDTO:
   case Syscall::RECVFROM:
+  case Syscall::SENDMSG:
+  case Syscall::RECVMSG:
+  case Syscall::SENDMMSG:
+  case Syscall::RECVMMSG:
   case Syscall::SHUTDOWN:
   case Syscall::GETSOCKNAME:
   case Syscall::GETPEERNAME:
@@ -607,6 +616,127 @@ sync<uint64_t> dispatch(TCB *t) {
     co_return t->process->fd_table.open(StrongRef<impl::OpenFile>{new impl::SeekingFile(file, read, write,
       flags & Syscall::O_APPEND, flags & Syscall::O_NOATIME)}, flags & Syscall::O_CLOEXEC);
   }
+  case Syscall::EVENTFD2: {
+    uint64_t flags = c.rsi;
+    if (flags & ~(Syscall::EFD_NONBLOCK | Syscall::EFD_CLOEXEC | 1)) co_return Syscall::EINVAL;
+    StrongRef<impl::OpenFile> file{new impl::EventFd(uint32_t(c.rdi), flags & 1)};
+    if (flags & Syscall::EFD_NONBLOCK)
+      file->set_nonblocking(true);
+    co_return t->process->fd_table.open(file, flags & Syscall::EFD_CLOEXEC);
+  }
+  case Syscall::TIMERFD_CREATE: {
+    int clock = int(c.rdi);
+    uint64_t flags = c.rsi;
+    if (clock != 0 && clock != 1 && clock != 7) co_return Syscall::EINVAL;
+    if (flags & ~(Syscall::O_NONBLOCK | Syscall::O_CLOEXEC)) co_return Syscall::EINVAL;
+    StrongRef<impl::OpenFile> file{new impl::TimerFd(clock)};
+    file->set_nonblocking(flags & Syscall::O_NONBLOCK);
+    co_return t->process->fd_table.open(file, flags & Syscall::O_CLOEXEC);
+  }
+  case Syscall::TIMERFD_SETTIME:
+  case Syscall::TIMERFD_GETTIME: {
+    auto file = t->process->fd_table.get(c.rdi);
+    if (file == nullptr) co_return Syscall::EBADF;
+    if (file->type != impl::TIMERFD) co_return Syscall::EINVAL;
+    auto *timer = static_cast<impl::TimerFd *>(file.operator->());
+    impl::KernelItimerspec value;
+    if (c.rax == Syscall::TIMERFD_GETTIME) {
+      value = timer->get();
+      co_return write_user((void *)c.rsi, &value, sizeof(value)) ? 0 : Syscall::EFAULT;
+    }
+    if (!read_user(&value, (void *)c.rdx, sizeof(value))) co_return Syscall::EFAULT;
+    impl::KernelItimerspec old;
+    auto error = timer->set(int(c.rsi), value, old);
+    if (error) co_return error;
+    co_return !c.r10 || write_user((void *)c.r10, &old, sizeof(old)) ? 0 : Syscall::EFAULT;
+  }
+  case Syscall::EPOLL_CREATE1: {
+    uint64_t flags = c.rdi;
+    if (flags & ~Syscall::O_CLOEXEC) co_return Syscall::EINVAL;
+    StrongRef<impl::OpenFile> epoll{new impl::EPollFile};
+    co_return t->process->fd_table.open(epoll, flags & Syscall::O_CLOEXEC);
+  }
+  case Syscall::EPOLL_CTL: {
+    StrongRef<impl::OpenFile>
+    epoll_f = t->process->fd_table.get(c.rdi),
+    watchFd = t->process->fd_table.get(c.rdx);
+    int fd = int(c.rdx);
+    impl::EPollFile *epoll = impl::EPollFile::from(epoll_f);
+    if (epoll_f == nullptr || watchFd == nullptr) co_return Syscall::EBADF;
+    if (epoll == nullptr || epoll_f == watchFd) co_return Syscall::EINVAL;
+    impl::EPoll req{};
+
+    switch (c.rsi) {
+      case Syscall::EPOLL_CTL_ADD: {
+        if (!read_user(&req, (void *)c.r10, sizeof(req))) co_return Syscall::EFAULT;
+        co_return epoll->add(fd, watchFd, req);
+      }
+      case Syscall::EPOLL_CTL_MODIFY: {
+        if (!read_user(&req, (void *)c.r10, sizeof(req))) co_return Syscall::EFAULT;
+        co_return epoll->modify(fd, watchFd, req);
+      }
+      case Syscall::EPOLL_CTL_REMOVE: {
+        co_return epoll->remove(fd, watchFd);
+      }
+    }
+    co_return Syscall::EINVAL;
+  }
+  case Syscall::EPOLL_WAIT:
+  case Syscall::EPOLL_PWAIT:
+  case Syscall::EPOLL_PWAIT2: {
+    StrongRef<impl::OpenFile> epoll_f = t->process->fd_table.get(c.rdi);
+    impl::EPollFile *epoll = impl::EPollFile::from(epoll_f);
+    if (epoll_f == nullptr) co_return Syscall::EBADF;
+    if (epoll == nullptr) co_return Syscall::EINVAL;
+    if (int32_t(c.rdx) <= 0) co_return Syscall::EINVAL;
+    int32_t timeout = int32_t(c.r10);
+    uint64_t deadline;
+    if (c.rax == Syscall::EPOLL_PWAIT2) {
+      deadline = 0;
+      if (c.r10) {
+        impl::KernelTimespec ts;
+        uint64_t ticks;
+        if (!read_user(&ts, (void *)c.r10, sizeof(ts))) co_return Syscall::EFAULT;
+        if (!impl::timespec_ticks(ts, ticks) || __builtin_add_overflow(rdtsc(), ticks, &deadline))
+          co_return Syscall::EINVAL;
+      }
+      timeout = deadline ? 1 : -1;
+    } else deadline = impl::ms_from_now_to_ticks(timeout);
+    const int64_t MAX_EVENTS = 64;
+
+    int64_t max_size = std::min<int64_t>(int32_t(c.rdx), MAX_EVENTS);
+    impl::EPoll ready_events_results[MAX_EVENTS];
+    if (!user_range(c.rsi, max_size * sizeof(impl::EPoll))) co_return Syscall::EFAULT;
+    if (c.rax != Syscall::EPOLL_WAIT && c.r8) {
+      uint64_t mask;
+      if (c.r9 != sizeof(mask)) co_return Syscall::EINVAL;
+      if (!read_user(&mask, (void *)c.r8, sizeof(mask))) co_return Syscall::EFAULT;
+      t->saved_wait_mask = t->blocked_signals;
+      t->restore_wait_mask = true;
+      t->blocked_signals = mask & impl::PCB::SIGNALS & ~(1ull << 8); // SIGKILL cannot be blocked
+    }
+    struct FileWatcher : PollWaiter {
+      impl::WaitingThread waiter;
+      void wake(uint32_t) override { waiter.wakeup(); }
+    } watcher;
+    epoll->poll_queue.add(&watcher);
+    int64_t ready = 0;
+    while (true) {
+      watcher.waiter.reset();
+      ready = epoll->poll_whos_ready(ready_events_results, max_size);
+      if (ready > 0) break;
+      else if (timeout == 0 || impl::didDeadlinePass(deadline)) break;
+      else if (impl::current_thread_dead() || t->signal_pending()) { ready = Syscall::EINTR; break; }
+      else {
+        uint64_t check_at = rdtsc() + Sys::tsc_hz / 100;
+        co_await watcher.waiter.sleep_until(deadline ? std::min(deadline, check_at) : check_at);
+      }
+    }
+    epoll->poll_queue.remove(&watcher);
+    if (ready > 0 && !write_user((void *)c.rsi, ready_events_results, ready * sizeof(impl::EPoll)))
+      co_return Syscall::EFAULT;
+    co_return ready;
+  }
   case Syscall::DUP3: {
     uint64_t oldFd = c.rdi;
     uint64_t newFd = c.rsi;
@@ -651,7 +781,55 @@ sync<uint64_t> dispatch(TCB *t) {
         short events;     /* requested events */
         short revents;    /* returned events */
     };
-    co_return Syscall::ENOSYS;
+    struct FileWatcher: PollWaiter {
+      impl::WaitingThread* waiter = nullptr;
+      void wake(uint32_t) override { waiter->wakeup(); }
+    };
+    /** more stuff from the man page
+     *        int ppoll(struct pollfd *fds, nfds_t nfds,
+               const struct timespec *_Nullable tmo_p,
+               const sigset_t *_Nullable sigmask);
+     */
+    constexpr uint64_t FD_MAX_COUNT = 128;
+    uint64_t num_fds = c.rsi; if (num_fds > FD_MAX_COUNT) co_return Syscall::EINVAL;
+    int32_t timeout = int32_t(c.rdx); pollfd watch_requests[FD_MAX_COUNT];
+    if (num_fds != 0 && !read_user(watch_requests, (void *)c.rdi, num_fds * sizeof(pollfd))) co_return Syscall::EFAULT;
+    uint64_t deadline_rtime = impl::ms_from_now_to_ticks(timeout);
+    impl::WaitingThread waiter; FileWatcher watechers[FD_MAX_COUNT]; StrongRef<impl::OpenFile> watched_files[FD_MAX_COUNT];
+
+    for (uint64_t i = 0; i < num_fds; i++) {
+      if (watch_requests[i].fd < 0) continue;
+      else watched_files[i] = t->process->fd_table.get(watch_requests[i].fd);
+      if (watched_files[i] == nullptr) continue;
+      else watechers[i].waiter = &waiter;
+      watched_files[i]->poll_queue.add(&watechers[i]);
+    }
+    int64_t done = 0;
+    while (true) {
+      waiter.reset(); done = 0;
+      for (uint64_t i = 0; i < num_fds; i++) {
+        pollfd &req = watch_requests[i]; req.revents = 0;
+        if (req.fd < 0) continue;
+        else if (watched_files[i] == nullptr) req.revents = Poll::NVAL;
+        else {
+          uint32_t requested = uint16_t(req.events) | Poll::ERR | Poll::HUP;
+          uint32_t ready = watched_files[i]->poll_mask();
+          req.revents = short(ready & requested);
+        }
+        if (req.revents != 0) done ++;
+      }
+      if (done > 0) break;
+      else if (timeout == 0 || impl::didDeadlinePass(deadline_rtime)) break;
+      else if (impl::current_thread_dead() || t->signal_pending()) { done = Syscall::EINTR; break; }
+      else {
+        uint64_t check_at = rdtsc() + Sys::tsc_hz / 100;
+        co_await waiter.sleep_until(deadline_rtime ? std::min(deadline_rtime, check_at) : check_at);
+      }
+    }
+    for (uint64_t i = 0; i < num_fds; i++) { if (watched_files[i] != nullptr) watched_files[i]->poll_queue.remove(&watechers[i]); }
+    bool status = write_user((void *)c.rdi, watch_requests, (num_fds * sizeof(pollfd)));
+    if (num_fds != 0 && done >= 0 && !status) co_return Syscall::EFAULT;
+    else co_return done;
   }
   case Syscall::LSEEK: {
     // lseek(fd, offset, whence)

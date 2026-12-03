@@ -16,6 +16,20 @@
 // System call numbers, Linux x86-64's (kernel/syscall.h)
 
 #define SYS_read 0
+#define SYS_poll 7
+#define SYS_sendmsg 46
+#define SYS_recvmsg 47
+#define SYS_epoll_wait 232
+#define SYS_epoll_ctl 233
+#define SYS_epoll_pwait 281
+#define SYS_timerfd_create 283
+#define SYS_timerfd_settime 286
+#define SYS_timerfd_gettime 287
+#define SYS_eventfd2 290
+#define SYS_epoll_create1 291
+#define SYS_recvmmsg 299
+#define SYS_sendmmsg 307
+#define SYS_epoll_pwait2 441
 #define SYS_write 1
 #define SYS_open 2
 #define SYS_close 3

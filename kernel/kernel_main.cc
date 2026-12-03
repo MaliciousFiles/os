@@ -27,17 +27,17 @@
 #include "kernel_main.h"
 #include "machine/machine.h"
 #include "structures/pcb.h"
-#include "structures/elf.h"
 #include "lib/print.h"
 #include "filesystem/ramdisk.h"
 #include "lib/shared.h"
-
+#include "net/virtio_driver.h"
 namespace impl { StrongRef<Ext2> fs; }
 
 using namespace impl;
 
 async<void> kernel_main() {
     StrongRef<BlockIO> ide{new RamDisk(0)};
+    Net::virtio_net_init();
     fs = co_await Ext2::mount(ide);
 
     StrongRef<Node> init = (co_await fs->find(fs->root, "/sbin/init")).file;

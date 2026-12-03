@@ -437,7 +437,7 @@ public:
 
     uint32_t poll_mask() override;
 
-    int64_t bind(const SockAddr &addr) override;
+    sync<int64_t> bind(const SockAddr &addr) override;
 
     int64_t listen(int backlog) override;
 

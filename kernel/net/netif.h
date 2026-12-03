@@ -43,6 +43,16 @@ public:
   // ARP answer): IP is best effort, TCP retransmits.
   virtual void transmit(UniqueRef<Packet> packet, Ipv4Addr next_hop) = 0;
 
+  // A socket joined (or the last one left) a multicast group on this
+  // interface. An Ethernet driver that filters multicast should start (or
+  // stop) accepting frames for the group's MAC address (01:00:5e + the low
+  // 23 bits of the group). The default accepts everything already. Called
+  // with UDP's lock held: must not block.
+  virtual void multicast_changed(Ipv4Addr group, bool joined) {
+    (void)group;
+    (void)joined;
+  }
+
   bool on_link(Ipv4Addr a) const { return (a & netmask) == (addr & netmask); }
 
   NetIf *next_registered = nullptr;

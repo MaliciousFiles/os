@@ -747,7 +747,8 @@ public:
   }
 
   struct FileResult { StrongRef<Node> file; int64_t error; };
-  sync<FileResult> create(StrongRef<Node> start, char *path, uint32_t mode) {
+  sync<FileResult> create(StrongRef<Node> start, char *path, uint32_t mode,
+                          uint16_t type = Ext2Inode::File, bool exclusive = false) {
     if ((co_await superblock.readonly()).data().unallocated_inodes == 0) co_return {{}, Syscall::ENOSPC}; // out of inodes!
 
     struct Copy { char *p; ~Copy() { delete[] p; } } copy{new char[strlen(path) + 1]};
@@ -770,7 +771,7 @@ public:
 
     auto dir_proof = co_await dir->dir_lock; // one create at a time per directory
     if (auto exists = co_await dir->find_entry_inode(name); exists != nullptr)
-      co_return {co_await get_node(exists->inode), 0};
+      co_return exclusive ? FileResult{{}, Syscall::EEXIST} : FileResult{co_await get_node(exists->inode), 0};
 
     uint32_t now = Sys::unix_time();
     co_await dir->edit_inode([now](Ext2Inode& inode) { inode.ctime = std::max(inode.ctime, now); });
@@ -811,7 +812,7 @@ public:
     wr_proof.unlock();
 
     Ext2Inode inode{
-      .mode = (uint16_t)((mode & 0xFFF) | Ext2Inode::File),
+      .mode = (uint16_t)((mode & 0xFFF) | type),
       .atime = now,
       .ctime = now,
       .mtime = now,

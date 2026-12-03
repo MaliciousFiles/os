@@ -68,3 +68,16 @@ int setsockopt(int fd, int level, int name, const void *value, socklen_t len) {
 int getsockopt(int fd, int level, int name, void *value, socklen_t *len) {
   return (int)syscall(SYS_getsockopt, fd, level, name, (long)value, (long)len, 0);
 }
+
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
+  return syscall(SYS_sendmsg, fd, (long)msg, flags, 0, 0, 0);
+}
+ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
+  return syscall(SYS_recvmsg, fd, (long)msg, flags, 0, 0, 0);
+}
+int sendmmsg(int fd, struct mmsghdr *msg, unsigned count, int flags) {
+  return syscall(SYS_sendmmsg, fd, (long)msg, count, flags, 0, 0);
+}
+int recvmmsg(int fd, struct mmsghdr *msg, unsigned count, int flags, struct timespec *timeout) {
+  return syscall(SYS_recvmmsg, fd, (long)msg, count, flags, (long)timeout, 0);
+}

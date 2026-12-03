@@ -100,6 +100,9 @@ QEMU_MEM ?= 128m
 QEMU_TIMEOUT ?= 10
 QEMU_TIMEOUT_CMD ?= timeout
 QEMU_DEBUG ?= # -d int
+# Optional physical networking; empty keeps localhost tests unchanged.
+# Example: QEMU_NET_FLAGS='-netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=on'
+QEMU_NET_FLAGS ?=
 
 QEMU_PREFER = ~gheith/public/tools26/bin/qemu-system-x86_64
 QEMU_CMD ?= ${shell (test -x ${QEMU_PREFER} && echo ${QEMU_PREFER}) || echo qemu-system-x86_64}
@@ -109,6 +112,7 @@ QEMU_CONFIG_FLAGS = -accel ${QEMU_ACCEL} \
 	            -cpu ${QEMU_CPU} \
 	            -smp ${QEMU_SMP} \
 	            -m ${QEMU_MEM} \
+	            ${QEMU_NET_FLAGS} \
 	            ${QEMU_DEBUG}
 
 # The console (user programs' read and write): the second serial port (COM2).
@@ -396,4 +400,3 @@ format:
 
 -include ${shell find build -name '*.d' 2> /dev/null}
 -include *.d
-
