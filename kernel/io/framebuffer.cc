@@ -55,8 +55,7 @@ void write_pixels(uint64_t y, uint64_t x, const uint8_t *source,
   if (!ready || y >= fb.height || x >= fb.width ||
       count > fb.width - x || !supported_format(format)) return;
   LockGuard guard{draw_lock};
-  auto *destination = reinterpret_cast<volatile uint32_t *>(
-      fb.address + y * fb.pitch + x * 4);
+  auto *destination = reinterpret_cast<volatile uint32_t *>(fb.address + y * fb.pitch + x * 4);
   for (uint64_t i = 0; i < count; ++i) {
     const uint8_t *p = source + i * 4;
     const uint8_t r = p[format == FORMAT_BGRA8888 ? 2 : 0];
