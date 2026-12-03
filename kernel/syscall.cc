@@ -18,6 +18,7 @@
 #include "lib/shared.h"
 #include "structures/ccb.h"
 #include "lib/debug.h"
+#include "structures/epoll.h"
 #include "structures/gdt.h"
 #include "lib/handle_queue.h"
 #include "structures/idt.h"
@@ -28,6 +29,7 @@
 #include "machine/x86_64.h"
 #include "net/socket_syscalls.h"
 #include "structures/polling.h"
+#include "structures/eventfd.h"
 
 #include <utility>
 
@@ -608,6 +610,67 @@ sync<uint64_t> dispatch(TCB *t) {
 
     co_return t->process->fd_table.open(StrongRef<impl::OpenFile>{new impl::SeekingFile(file, read, write,
       flags & Syscall::O_APPEND, flags & Syscall::O_NOATIME)}, flags & Syscall::O_CLOEXEC);
+  }
+  case Syscall::EVENTFD2: {
+    uint64_t flags = c.rsi;
+    StrongRef<impl::OpenFile> file{new impl::EventFd(uint32_t(c.rdi))};
+    if (flags & Syscall::EFD_NONBLOCK)
+      file->set_nonblocking(true);
+    co_return t->process->fd_table.install(file, flags & Syscall::EFD_CLOEXEC);
+  }
+  case Syscall::EPOLL_CREATE1: {
+    uint64_t flags = c.rdi;
+    StrongRef<impl::OpenFile> epoll{new impl::EPollFile};
+    co_return t->process->fd_table.install(epoll, flags & Syscall::O_CLOEXEC);
+  }
+  case Syscall::EPOLL_CTL: {
+    StrongRef<impl::OpenFile>
+    epoll_f = t->process->fd_table.get(c.rdi),
+    watchFd = t->process->fd_table.get(c.rdx);
+    int fd = int(c.rdx);
+    impl::EPollFile *epoll = impl::EPollFile::from(epoll_f);
+    if (epoll == nullptr || watchFd == nullptr) co_return Syscall::EBADF;
+    impl::EPoll req{};
+
+    switch (c.rsi) {
+      case Syscall::EPOLL_CTL_ADD: {
+        read_user(&req, (void *)c.r10, sizeof(req));
+        epoll->add(fd, watchFd, req);
+        break;
+      }
+      case Syscall::EPOLL_CTL_MODIFY: {
+        read_user(&req, (void *)c.r10, sizeof(req));
+        epoll->modify(fd, req);
+        break;
+      }
+      case Syscall::EPOLL_CTL_REMOVE: {
+        epoll->remove(fd);
+        break;
+      }
+    }
+    co_return 0;
+  }
+  case Syscall::EPOLL_WAIT: {
+    StrongRef<impl::OpenFile> epoll_f = t->process->fd_table.get(c.rdi);
+    impl::EPollFile *epoll = impl::EPollFile::from(epoll_f);
+    if (epoll == nullptr) co_return Syscall::EBADF;
+    int32_t timeout = int32_t(c.r10); uint64_t deadline = impl::ms_from_now_to_ticks(timeout);
+    const int64_t MAX_EVENTS = 64;
+
+    int64_t max_size = std::min<int64_t>(int32_t(c.rdx), MAX_EVENTS);
+    impl::EPoll ready_events_results[MAX_EVENTS];
+    int64_t ready = 0;
+    while (true) {
+      epoll->waiter.reset();
+      ready = epoll->poll_whos_ready(ready_events_results, max_size);
+      if (ready > 0) break;
+      else if (timeout == 0 || impl::didDeadlinePass(deadline)) break;
+      else if (impl::current_thread_dead()) { ready = Syscall::EINTR; break; }
+      else co_await epoll->waiter.sleep_until(deadline);
+    }
+    if (ready > 0)
+      write_user((void *)c.rsi, ready_events_results, ready * sizeof(impl::EPoll));
+    co_return ready;
   }
   case Syscall::DUP3: {
     uint64_t oldFd = c.rdi;
