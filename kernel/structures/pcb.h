@@ -1020,7 +1020,6 @@ void timer_insert(TimerNode *n, uint64_t deadline);
 bool timer_move(TimerNode *n, uint64_t deadline); // False if not queued
 bool timer_remove(TimerNode *n); // Retain node if already firing
 void poll_timers(); // Fire expired TimerNodes
-void wake_expired_threads();
 
 struct TCB {
     static SpinLock tid_lock;

@@ -1,18 +1,18 @@
 #pragma once
 
 #include "async/atomic.h"
-#include "async/event.h"
+#include "async/interruptible.h"
 #include "async/spin_lock.h"
 #include "async/sync.h"
 #include <cstdint>
 
 namespace impl {
+  // Built on SignalEvent: a signal or the deadline ends the sleep early
   struct WaitingThread {
     SpinLock spin;
-    Event wakeEvent;
+    SignalEvent wakeEvent;
     bool didWakeUp = false;
     uint64_t deadline = 0;
-    WaitingThread* next = nullptr;
 
     void wakeup() { LockGuard g{spin}; didWakeUp = true; wakeEvent.trigger(); }
     void reset()  { LockGuard g{spin}; didWakeUp = false; }

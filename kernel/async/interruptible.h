@@ -42,8 +42,8 @@ struct SignalWait {
 
 class SignalEvent {
 public:
-    SignalWait wait(SpinLock &source) {
-        return {{WaitKey::Event, 0, uintptr_t(this)}, UINT64_MAX, UINT32_MAX, &source};
+    SignalWait wait(SpinLock &source, uint64_t deadline = UINT64_MAX) {
+        return {{WaitKey::Event, 0, uintptr_t(this)}, deadline, UINT32_MAX, &source};
     }
     void trigger() { SignalWait::wake({WaitKey::Event, 0, uintptr_t(this)}); }
 };
