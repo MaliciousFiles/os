@@ -1,0 +1,3 @@
+shared mmap mprotect fsync proc maps ok
+filesystem dup respects shared flags and PR6 limits ok
+getrandom and random device dispatch ok

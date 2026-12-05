@@ -1277,15 +1277,15 @@ sync<void> audio_file_contract(MappedUserMemory &memory) {
   const auto before = audio->snapshot();
   check("audio OpenFile has AUDIO type", file->type == impl::AUDIO);
   check("audio OpenFile is write-only", !file->rd && file->wr);
-  check("audio OpenFile is not seeking", file->seeking() == nullptr);
+  check("audio OpenFile is not seeking", file->node() == nullptr);
   check("audio snapshot forwards accepting phase", before.phase == PlaybackState::Phase::ACCEPTING);
   check_equal("audio snapshot forwards capacity", before.capacity_frames, 4096);
   check("audio virtual read returns encoded EBADF",
-        co_await file->read(nullptr, 4) == static_cast<uint64_t>(Syscall::EBADF));
+        co_await file->read(nullptr, 4) == Syscall::EBADF);
   check("zero-length audio read still returns encoded EBADF",
-        co_await file->read(nullptr, 0) == static_cast<uint64_t>(Syscall::EBADF));
+        co_await file->read(nullptr, 0) == Syscall::EBADF);
   for (char *source : {static_cast<char *>(nullptr), memory.at(UINT64_MAX)}) {
-    auto zero = file->write(source, 0);
+    auto zero = file->write_user(source, 0);
     check("zero audio file write completes immediately", zero.await_ready());
     check_equal("zero audio file write returns zero", co_await zero, 0);
   }
@@ -1304,8 +1304,8 @@ sync<void> audio_file_contract(MappedUserMemory &memory) {
       {"audio file rejects a kernel bounce buffer", reinterpret_cast<char *>(&kernel_source), 4, Syscall::EFAULT},
   };
   for (const auto &request : requests) {
-    check(request.name, co_await file->write(request.source, request.bytes) ==
-                            static_cast<uint64_t>(request.result));
+    check(request.name, co_await file->write_user(request.source, request.bytes) ==
+                            request.result);
     check_equal("rejected audio file write reserves nothing", audio->snapshot().reserved_frames, 0);
   }
   const auto after = audio->snapshot();
@@ -1315,7 +1315,7 @@ sync<void> audio_file_contract(MappedUserMemory &memory) {
   check("audio zero and error calls queue nothing", !playback->try_take_ready(empty));
   char *const source = memory.at(memory.base + 1);
   fill_user_frames(source, 110, 2);
-  check_equal("audio virtual write accepts unaligned user PCM", co_await file->write(source, 8), 8);
+  check_equal("audio virtual write accepts unaligned user PCM", co_await file->write_user(source, 8), 8);
   memset(source, 0, 8);
   check_equal("audio virtual write reserves one slot", audio->snapshot().reserved_frames, period_frames);
   ConsumerBuffer buffer;
@@ -1338,13 +1338,13 @@ sync<void> audio_file_oversized_retry(MappedUserMemory &memory) {
   StrongRef<impl::OpenFile> file{audio};
   char *const source = memory.at(memory.base);
   fill_user_frames(source, 111, 2 * period_frames);
-  const auto first = co_await file->write(source, 2 * period_bytes);
+  const auto first = co_await file->write_user(source, 2 * period_bytes);
   check_equal("oversized audio file write returns 4096 bytes", first, period_bytes);
   check_equal("oversized audio file write uses one slot", audio->snapshot().reserved_frames, period_frames);
   if (first != period_bytes)
     co_return;
   check_equal("audio file retry accepts remaining period",
-              co_await file->write(source + first, 2 * period_bytes - first), period_bytes);
+               co_await file->write_user(source + first, 2 * period_bytes - first), period_bytes);
   check_equal("audio file retry uses exactly two slots", audio->snapshot().reserved_frames, 2 * period_frames);
   memset(source, 0, 2 * period_bytes);
   for (uint32_t i = 0; i < 2; ++i) {
@@ -1375,8 +1375,8 @@ sync<void> audio_file_guard_faults(MappedUserMemory &memory) {
       source[i] = prefix[i];
     const bool has_frame = readable == 5;
     check("audio file fault returns complete bytes or encoded EFAULT",
-          co_await file->write(source, 8) ==
-              static_cast<uint64_t>(has_frame ? 4 : Syscall::EFAULT));
+           co_await file->write_user(source, 8) ==
+              (has_frame ? 4 : Syscall::EFAULT));
     if (readable != 0)
       memset(source, 0, readable);
     check_equal("audio file fault allocates only for a complete frame",
@@ -1400,7 +1400,7 @@ sync<bool> queue_audio_file_slots(const StrongRef<impl::OpenFile> &file,
                                    char *source, uint32_t first_tag) {
   for (uint32_t i = 0; i < period_count; ++i) {
     fill_user_frames(source, first_tag + i, 1);
-    const auto written = co_await file->write(source, 4);
+    const auto written = co_await file->write_user(source, 4);
     check_equal("virtual audio file write fills one slot", written, 4);
     if (written != 4)
       co_return false;
@@ -1418,16 +1418,16 @@ sync<void> audio_file_serializes_writers(MappedUserMemory &memory) {
   if (!co_await queue_audio_file_slots(file, source, 120))
     co_return;
   fill_user_frames(source, 124, 1);
-  auto active = file->write(source, 4);
+  auto active = file->write_user(source, 4);
   check("full storage suspends active file writer", !active.await_ready());
-  auto faulting = file->write(memory.at(memory.guard), 4);
+  auto faulting = file->write_user(memory.at(memory.guard), 4);
   // A faulting request would finish immediately if it bypassed the writer lock.
   check("faulting file writer waits behind active writer", !faulting.await_ready());
   const auto full = audio->snapshot();
   check_equal("file snapshot remains available while writer is blocked", full.reserved_frames, 4096);
   check("file rearm does not wait behind writer lock", !audio->rearm_after_quiesce());
   for (char *zero_source : {static_cast<char *>(nullptr), memory.at(UINT64_MAX)}) {
-    auto zero = file->write(zero_source, 0);
+    auto zero = file->write_user(zero_source, 0);
     const bool immediate = zero.await_ready();
     check("zero file write bypasses held writer lock", immediate);
     if (!immediate)
@@ -1442,9 +1442,9 @@ sync<void> audio_file_serializes_writers(MappedUserMemory &memory) {
   check("file stop bypasses held writer lock", stopped.phase == PlaybackState::Phase::STOPPED);
   check("file stop retains generation", stopped.generation == full.generation);
   check("stop settles active file writer with encoded EPIPE",
-        co_await active == static_cast<uint64_t>(Syscall::EPIPE));
+        co_await active == Syscall::EPIPE);
   check("serialized faulting file writer eventually returns encoded EFAULT",
-        co_await faulting == static_cast<uint64_t>(Syscall::EFAULT));
+        co_await faulting == Syscall::EFAULT);
   check_equal("canceled file writers add no storage", audio->snapshot().reserved_frames, 4096);
   check("file control can rearm after both writers settle", audio->rearm_after_quiesce());
   check_equal("file rearm discards old ready storage", audio->snapshot().reserved_frames, 0);
@@ -1472,8 +1472,8 @@ sync<void> audio_file_completion_handoff(MappedUserMemory &memory) {
   }
   fill_user_frames(source, 134, 1);
   fill_user_frames(queued_source, 135, 1);
-  auto active = file->write(source, 4);
-  auto queued = file->write(queued_source, 4);
+  auto active = file->write_user(source, 4);
+  auto queued = file->write_user(queued_source, 4);
   check("consumer leases block active file writer", !active.await_ready());
   check("held writer lock blocks second valid file writer", !queued.await_ready());
   memset(source, 0, 4);
@@ -1529,8 +1529,8 @@ sync<void> audio_file_stop_rearm_generation(MappedUserMemory &memory) {
   const auto before = audio->snapshot();
   fill_user_frames(source, 144, 1);
   fill_user_frames(queued_source, 145, 1);
-  auto active = file->write(source, 4);
-  auto queued = file->write(queued_source, 4);
+  auto active = file->write_user(source, 4);
+  auto queued = file->write_user(queued_source, 4);
   check("old-generation active file writer is blocked", !active.await_ready());
   check("old-generation second file writer is queued", !queued.await_ready());
   audio->stop();
@@ -1539,9 +1539,9 @@ sync<void> audio_file_stop_rearm_generation(MappedUserMemory &memory) {
   const bool rearmed = audio->rearm_after_quiesce();
   check("file rearm bypasses pending writers with ready-only storage", rearmed);
   check("stop/rearm cancels active file writer with encoded EPIPE",
-        co_await active == static_cast<uint64_t>(Syscall::EPIPE));
+        co_await active == Syscall::EPIPE);
   check("stop/rearm cancels queued file writer with encoded EPIPE",
-        co_await queued == static_cast<uint64_t>(Syscall::EPIPE));
+        co_await queued == Syscall::EPIPE);
   if (!rearmed)
     co_return;
   const auto current = audio->snapshot();
@@ -1550,7 +1550,7 @@ sync<void> audio_file_stop_rearm_generation(MappedUserMemory &memory) {
   ConsumerBuffer empty;
   check("old queued file writers cannot publish new-generation PCM", !playback->try_take_ready(empty));
   fill_user_frames(source, 146, 1);
-  check_equal("new-generation virtual file write succeeds", co_await file->write(source, 4), 4);
+  check_equal("new-generation virtual file write succeeds", co_await file->write_user(source, 4), 4);
   memset(source, 0, 4);
   ConsumerBuffer buffer;
   const bool taken = playback->try_take_ready(buffer);
@@ -1574,8 +1574,8 @@ sync<void> audio_file_failure(MappedUserMemory &memory) {
   if (!co_await queue_audio_file_slots(file, source, 150))
     co_return;
   fill_user_frames(source, 154, 1);
-  auto active = file->write(source, 4);
-  auto queued = file->write(source, 4);
+  auto active = file->write_user(source, 4);
+  auto queued = file->write_user(source, 4);
   check("failure case blocks active file writer", !active.await_ready());
   check("failure case queues second file writer", !queued.await_ready());
   const bool failed = playback->fail(audio->snapshot().generation);
@@ -1583,12 +1583,12 @@ sync<void> audio_file_failure(MappedUserMemory &memory) {
   if (!failed)
     audio->stop();
   check("failure propagates encoded ENODEV to active file writer",
-        co_await active == static_cast<uint64_t>(Syscall::ENODEV));
+        co_await active == Syscall::ENODEV);
   check("failure propagates encoded ENODEV to queued file writer",
-        co_await queued == static_cast<uint64_t>(Syscall::ENODEV));
+        co_await queued == Syscall::ENODEV);
   check("later file write propagates encoded ENODEV",
-        co_await file->write(source, 4) == static_cast<uint64_t>(Syscall::ENODEV));
-  check_equal("failed file still accepts a zero-byte write", co_await file->write(nullptr, 0), 0);
+         co_await file->write_user(source, 4) == Syscall::ENODEV);
+  check_equal("failed file still accepts a zero-byte write", co_await file->write_user(nullptr, 0), 0);
   audio->stop();
   check("file stop preserves failure", audio->snapshot().phase == PlaybackState::Phase::FAILED);
   check("failed file cannot rearm", !audio->rearm_after_quiesce());
@@ -1606,7 +1606,7 @@ sync<void> audio_file_owns_playback() {
   playback = nullptr;
   StrongRef<PlaybackState> promoted{weak};
   check("audio file retains playback after controller drops its reference", promoted != nullptr);
-  check_equal("retained audio file still handles zero writes", co_await file->write(nullptr, 0), 0);
+  check_equal("retained audio file still handles zero writes", co_await file->write_user(nullptr, 0), 0);
   audio->stop();
   check("retained audio file still forwards stop", audio->snapshot().phase == PlaybackState::Phase::STOPPED);
   promoted = nullptr;
@@ -1632,11 +1632,11 @@ public:
   explicit DescriptorProbe(DescriptorCounters &counters)
       : OpenFile(impl::AUDIO, false, true), counters(counters) {}
 
-  sync<uint64_t> read(char *, uint64_t) override {
+  sync<int64_t> read(char *, uint64_t) override {
     co_return static_cast<uint64_t>(Syscall::EBADF);
   }
 
-  sync<uint64_t> write(char *, uint64_t) override {
+  sync<int64_t> write(const char *, uint64_t) override {
     co_return static_cast<uint64_t>(Syscall::EBADF);
   }
 
@@ -1797,8 +1797,8 @@ sync<void> audio_file_last_descriptor_close(MappedUserMemory &memory) {
   ConsumerBuffer held;
   const bool taken = playback->try_take_ready(held);
   check("consumer takes lease before final close", taken);
-  auto active = retained->write(source, 4);
-  auto queued = retained->write(memory.at(memory.guard), 4);
+  auto active = retained->write_user(source, 4);
+  auto queued = retained->write_user(memory.at(memory.guard), 4);
   check("capacity-blocked retained writer suspends", !active.await_ready());
   check("invalid-pointer writer queues behind active writer", !queued.await_ready());
   const auto before = audio->snapshot();
@@ -1823,9 +1823,9 @@ sync<void> audio_file_last_descriptor_close(MappedUserMemory &memory) {
     check("consumer can complete after final close", playback->complete_period(held.ticket));
   }
   check("closed audio refuses rearm after consumer completion", !audio->rearm_after_quiesce());
-  check_equal("closed audio rejects valid future write", co_await retained->write(source, 4), Syscall::EPIPE);
-  check_equal("closed audio rejects invalid future write before copy", co_await retained->write(memory.at(memory.guard), 4), Syscall::EPIPE);
-  check_equal("closed audio still accepts zero write", co_await retained->write(memory.at(UINT64_MAX), 0), 0);
+  check_equal("closed audio rejects valid future write", co_await retained->write_user(source, 4), Syscall::EPIPE);
+  check_equal("closed audio rejects invalid future write before copy", co_await retained->write_user(memory.at(memory.guard), 4), Syscall::EPIPE);
+  check_equal("closed audio still accepts zero write", co_await retained->write_user(memory.at(UINT64_MAX), 0), 0);
   ConsumerBuffer unavailable;
   check("closed playback hands out no further buffers", !playback->try_take_ready(unavailable));
   check("repeated final close fails", !co_await table.close(12));
@@ -1947,8 +1947,8 @@ sync<void> audio_controller_blocked_writers(MappedUserMemory &memory) {
   char *const source = memory.at(memory.base + 1);
   if (!co_await queue_audio_file_slots(retained, source, 190))
     co_return;
-  auto active = retained->write(source, 4);
-  auto queued = retained->write(memory.at(memory.guard), 4);
+  auto active = retained->write_user(source, 4);
+  auto queued = retained->write_user(memory.at(memory.guard), 4);
   check("controller active writer waits for capacity", !active.await_ready());
   check("controller invalid-pointer writer waits for serialization", !queued.await_ready());
   check("controller final descriptor closes during writes", co_await table.close(fd));
@@ -1966,7 +1966,7 @@ sync<void> audio_controller_blocked_writers(MappedUserMemory &memory) {
   if (fresh_fd >= 0) {
     auto fresh = contender.get(fresh_fd);
     if (fresh != nullptr)
-      check_equal("fresh controller stream accepts PCM", co_await fresh->write(source, 4), 4);
+      check_equal("fresh controller stream accepts PCM", co_await fresh->write_user(source, 4), 4);
     else
       check("reopened controller descriptor resolves", false);
     contender.destroy();
@@ -2047,7 +2047,7 @@ sync<void> audio_open_flags(MappedUserMemory &memory) {
     auto *audio = static_cast<impl::AudioFile *>(retained.operator->());
     char *const source = memory.at(memory.base + 1);
     fill_user_frames(source, 200, 1);
-    check_equal("flag-aware audio file accepts mapped PCM", co_await retained->write(source, 4), 4);
+    check_equal("flag-aware audio file accepts mapped PCM", co_await retained->write_user(source, 4), 4);
     check_equal("flag-aware write reserves one period", audio->snapshot().reserved_frames, period_frames);
     table.exec_triggered();
     if (flags & Syscall::O_CLOEXEC) {
@@ -2059,7 +2059,7 @@ sync<void> audio_open_flags(MappedUserMemory &memory) {
     }
     co_await settle_closes();
     check("flag-aware final close stops retained file", audio->snapshot().phase == PlaybackState::Phase::STOPPED);
-    check_equal("flag-aware final close rejects future writes", co_await retained->write(source, 4), Syscall::EPIPE);
+    check_equal("flag-aware final close rejects future writes", co_await retained->write_user(source, 4), Syscall::EPIPE);
     check_equal("flag-aware retained file keeps device busy", controller.open_with_flags(contender, Syscall::O_WRONLY), Syscall::EBUSY);
     retained = nullptr;
   }

@@ -1484,7 +1484,8 @@ sync<int64_t> VMM::flush_file(StrongRef<Node> file) {
   auto cache = co_await file->mapped_blocks;
   for (auto *space = spaces.head; space; space = space->next) {
     auto *root = (PageTableEntry *)space->as->cr3;
-    for (auto *area = space->as->memory_areas; area; area = area->next) {
+    auto *as = space->as.operator->();
+    for (auto *area = vma_first(as); area; area = vma_next(as, area)) {
       if (area->free || area->file != file || !(area->flags & MAP_SHARED)) continue;
       for (uint64_t i = 0; i < area->length; i++) {
         auto *pte = find_entry(VPN{area->base + i}, root);

@@ -337,6 +337,24 @@ public:
         co_return Syscall::EBADF;
     }
 
+    sync<int64_t> ioctl(uint64_t request, uint64_t argument) override {
+        switch (request) {
+        case AudioABI::GET_INFO_V1: {
+            if (current_thread_dead()) co_return Syscall::ESRCH;
+            const auto info = get_info();
+            if (!Syscall::copy_to_user((void *)argument, &info, sizeof(info)))
+                co_return Syscall::EFAULT;
+            if (current_thread_dead()) co_return Syscall::ESRCH;
+            co_return 0;
+        }
+        case AudioABI::STOP:
+            stop();
+            co_return 0;
+        default:
+            co_return Syscall::ENOTTY;
+        }
+    }
+
     sync<int64_t> write_user(const char *user_src, uint64_t byte_count) override {
         if (byte_count == 0)
             co_return 0;
@@ -746,11 +764,11 @@ struct FileDescriptorTable {
     int64_t dup_min(uint64_t oldFd, uint64_t min, bool cloexec) {
         LockGuard g{lock};
         if (oldFd >= capacity || is_free(oldFd)) return Syscall::EBADF;
-        if (min >= MAX_FDS) return Syscall::EINVAL;
+        if (min >= soft_limit) return Syscall::EINVAL;
 
         uint64_t fd = min;
         while (fd < capacity && !is_free(fd)) fd++;
-        if (fd >= MAX_FDS) return Syscall::EMFILE;
+        if (fd >= soft_limit) return Syscall::EMFILE;
         if (fd >= capacity) resize(fd + 1);
 
         table[fd] = FileDescriptor{table[oldFd].file, cloexec};
