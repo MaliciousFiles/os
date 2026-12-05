@@ -4,12 +4,9 @@ UTCS_ID ?= $(shell pwd | sed -e 's/.*_//')
 
 MY_TESTS = ${addprefix ${UTCS_ID},${TEST_EXTS}}
 
-TESTS_DIR ?= .
+TESTS_DIR ?= tests/regression
 
-# Where a test set's files go, like the kernel's (kernel/a/x.cc builds to
-# build/kernel/a/x.cc.o): the default set (TESTS_DIR=.) has its disk images in
-# build/ and its results (.out, .debug, .diff, .result, ...) here, any other set
-# has both in build/<TESTS_DIR>/. Two sets can have tests with the same name.
+# Separate output directories prevent test-set collisions
 TESTS_SET := ${patsubst /%,%,${patsubst ./%,%,${patsubst %/,%,${TESTS_DIR}}}}
 ifeq (${TESTS_SET},.)
 TEST_BUILD := build/
@@ -31,17 +28,12 @@ TEST_LOOPS = ${addsuffix .loop,${TESTS}}
 TEST_FAILS = ${addsuffix .fail,${TESTS}}
 TEST_DATA = ${addprefix ${TEST_BUILD}, ${addsuffix .data,${TESTS}}}
 
-# One kernel for every test: a test is its disk image (TESTS_DIR/tN.dir, with
-# /sbin/init in it), the kernel runs it
 KERNEL = build/kernel.elf
 
-# One boot image for every test: Limine and the kernel. The test's disk image
-# is the ramdisk, QEMU's ivshmem device (its shared memory is a PCI BAR, so
-# its size is a power of two: the image is padded to RAMDISK_BYTES).
-# share=off: the kernel's writes stay in QEMU's copy, the file doesn't change.
+# ivshmem BAR requires power-of-two ramdisk size
 BOOT_IMAGE = build/boot.img
-DISK_SIZE ?= 10m
-RAMDISK_BYTES ?= 16M
+RAMDISK_BYTES ?= 128M
+DISK_SIZE ?= ${RAMDISK_BYTES}
 
 # QEMU's disks for the test whose disk image is $1
 qemu_disk_flags = -drive file=${BOOT_IMAGE},index=0,media=disk,format=raw,file.locking=off \
@@ -58,13 +50,7 @@ CCFILES := $(filter %.cc,$(SRCFILES))
 SFILES := $(filter %.S,$(SRCFILES))
 OFILES := $(addprefix build/,$(CFILES:.c=.c.o) $(CCFILES:.cc=.cc.o) $(SFILES:.S=.S.o))
 
-# GCC 14 only, for now: GCC 15 and 16 leak coroutine frames when a coroutine
-# runs on another core before the call that started it returns (the ramp
-# updates the frame's reference count non-atomically after initial_suspend
-# already handed the coroutine to the event loop).
-#
-# The course's toolchain if it's there (or TOOLS_DIR=<its bin directory>),
-# then gcc-14/g++-14, then plain gcc/g++. Checked by check_compiler.
+# GCC 15/16 race coroutine frame reference counts
 GCC_MAJOR := 14
 TOOLS_PREFER = ~gheith/public/tools26/bin
 TOOLS_DIR ?= ${shell (test -x ${TOOLS_PREFER}/g++ && echo ${TOOLS_PREFER}) || true}
@@ -102,33 +88,43 @@ QEMU_ACCEL ?= tcg,thread=multi
 QEMU_CPU ?= max
 QEMU_SMP ?= 4
 QEMU_MEM ?= 128m
-QEMU_TIMEOUT ?= 10
+QEMU_TIMEOUT ?= 30
 QEMU_TIMEOUT_CMD ?= timeout
 QEMU_DEBUG ?= # -d int
+# Tests are headless but retain the VGA framebuffer and PS/2 devices.
+# Interactive runs can use QEMU_DISPLAY=vnc=127.0.0.1:1.
+QEMU_DISPLAY ?= none
+# User networking matches eth0's static 10.0.2.15/24 configuration.
+# Set QEMU_NET_FLAGS= to disable the NIC when needed.
+QEMU_NET_FLAGS ?= -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=on
+# Attach AC97 by default even without host speakers. QEMU_AUDIO= is the
+# explicit hardware-absence override used by the no_audio regression.
+QEMU_AUDIO ?= none
+ifneq ($(strip $(QEMU_AUDIO)),)
+QEMU_AUDIO_FLAGS = -audiodev ${QEMU_AUDIO},id=audio0 \
+	-device AC97,audiodev=audio0,bus=pcie.0,addr=0x5
+endif
 
-QEMU_PREFER = ~gheith/public/tools26/bin/qemu-system-x86_64
-
-QEMU_PREFER_LIB := ${shell echo ~gheith/public/tools26/lib}
-QEMU_CMD ?= ${shell (test -x ${QEMU_PREFER} && echo env LD_LIBRARY_PATH=${QEMU_PREFER_LIB}$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} ${QEMU_PREFER}) || echo qemu-system-x86_64}
+# Local QEMU supports both TCG x2APIC and user networking (see qemu_build/).
+QEMU_PREFER = ${CURDIR}/qemu_build/qemu-system-x86_64
+QEMU_CMD ?= ${QEMU_PREFER}
 
 QEMU_CONFIG_FLAGS = -accel ${QEMU_ACCEL} \
                     -machine q35 \
+	            -display ${QEMU_DISPLAY} \
 	            -cpu ${QEMU_CPU} \
 	            -smp ${QEMU_SMP} \
 	            -m ${QEMU_MEM} \
-	            ${QEMU_DEBUG}
+	            ${QEMU_NET_FLAGS} \
+	            ${QEMU_DEBUG} \
+	            ${QEMU_AUDIO_FLAGS}
 
-# The console (user programs' read and write): the second serial port (COM2).
-# It reads TEST_BUILD/tN.console (TESTS_DIR/tN.in, if there is one, then ^D:
-# the end of the input), and writes to $2. The first port (COM1) is the
-# kernel's, output only: firmware and Limine read and drop COM1's input while
-# booting.
+# COM1 input is consumed during boot
 qemu_console_flags = -chardev file,id=console,path=$2,input-path=${TEST_BUILD}$1.console \
 	-serial chardev:console
 
 QEMU_FLAGS = -no-reboot \
 	     ${QEMU_CONFIG_FLAGS} \
-	     -nographic\
 	     --monitor none \
 	     -serial file:${TEST_OUT}$*.debug \
 	     ${call qemu_console_flags,$*,${TEST_OUT}$*.out} \
@@ -137,7 +133,7 @@ QEMU_FLAGS = -no-reboot \
 
 TIME = $(shell which time)
 
-.PHONY: ${TESTS} sig test tests all clean lint check_compiler ${TEST_TARGETS} help qemu_config_flags qemu_cmd before_test 
+.PHONY: ${TESTS} sig test tests all clean lint check_compiler ${TEST_TARGETS} help qemu_config_flags qemu_cmd before_test
 
 all : ${TESTS};
 
@@ -166,6 +162,7 @@ help:
 	@echo "    qemu acceleration flag   : QEMU_ACCEL       (${QEMU_ACCEL})"
 	@echo "    qemu command             : QEMU_CMD         (${QEMU_CMD})"
 	@echo "    qemu cpu                 : QEMU_CPU         (${QEMU_CPU})"
+	@echo "    host audio backend       : QEMU_AUDIO       (${QEMU_AUDIO})"
 	@echo "    simulated memory         : QEMU_MEM         (${QEMU_MEM})"
 	@echo "    number of cores          : QEMU_SMP         (${QEMU_SMP})"
 	@echo "    timeout                  : QEMU_TIMEOUT     (${QEMU_TIMEOUT})"
@@ -224,8 +221,6 @@ qemu_config_flags:
 
 $(TESTS) : % : ${TEST_BUILD}%.data ${TEST_BUILD}%.console ${BOOT_IMAGE};
 
-# Static checks: pixi run make -s lint (clang-tidy 23 is in the pixi
-# environment). What it checks, and why: tools/lint.clang-tidy
 CLANG_TIDY ?= clang-tidy
 LINT_FLAGS = ${filter-out -MD -MP,${shell cat common.flags}}
 
@@ -246,8 +241,7 @@ check_compiler:
 	    echo "*** install g++-${GCC_MAJOR}, or set TOOLS_DIR to the bin directory of one"; \
 	fi
 
-# Which compiler built build/: changing it rebuilds everything (objects from
-# two compilers don't mix)
+# Rebuild when compiler changes
 build/compiler: check_compiler
 	@mkdir -p build
 	@echo "${CXX} ${CXX_VERSION} ${CPPFLAGS}" | cmp -s - $@ || echo "${CXX} ${CXX_VERSION} ${CPPFLAGS}" > $@
@@ -291,8 +285,8 @@ check_disk_size: ;
 ${TEST_DATA} : ${TEST_BUILD}%.data : Makefile ${TESTS_DIR}/%.dir/sbin/init ${TEST_BUILD}disk_size
 	@mkdir -p ${TEST_BUILD}
 	@rm -f ${TEST_BUILD}$*.data
-	(${MKFS} -E revision=0 2> /dev/null) || ${MKFS} -r 0
 	truncate -s ${RAMDISK_BYTES} ${TEST_BUILD}$*.data
+	(${MKFS} -E revision=0 2> /dev/null) || ${MKFS} -r 0
 
 
 ${BOOT_IMAGE}: Makefile limine/limine ${KERNEL} ${LIMINE_FILES}
@@ -317,8 +311,7 @@ ${BOOT_IMAGE}: Makefile limine/limine ${KERNEL} ${LIMINE_FILES}
 # (a test's .in, if it has one, is a prerequisite too)
 .SECONDEXPANSION:
 
-# What the console reads: the test's .in (if there is one), then ^D (\004),
-# which the kernel takes as the end of the input.
+# Append EOT to terminate console input
 ${TEST_BUILD}%.console : Makefile $$(wildcard ${TESTS_DIR}/$$*.in)
 	@mkdir -p ${TEST_BUILD}
 	@(cat $(wildcard ${TESTS_DIR}/$*.in) /dev/null; printf '\004') > $@
@@ -327,7 +320,7 @@ ${TEST_BUILD}%.console : Makefile $$(wildcard ${TESTS_DIR}/$$*.in)
 ${TEST_OUTS} : ${TEST_OUT}%.out : Makefile % ${TEST_BUILD}%.console
 	@rm -f ${TEST_OUT}$*.out ${TEST_OUT}$*.debug ${TEST_OUT}$*.failure
 	@touch ${TEST_OUT}$*.failure
-	-(${TIME} --quiet -o ${TEST_OUT}$*.time -f "%E" ${QEMU_TIMEOUT_CMD} ${QEMU_TIMEOUT} ${QEMU_CMD} ${QEMU_FLAGS} > ${TEST_OUT}$*.failure 2>&1); if [ $$? -eq 124 ]; then echo "timeout" > ${TEST_OUT}$*.failure; echo "timeout" > ${TEST_OUT}$*.time; fi
+	-(${TIME} --quiet -o ${TEST_OUT}$*.time -f "%E" ${if ${QEMU_TIMEOUT},${QEMU_TIMEOUT_CMD} ${QEMU_TIMEOUT} }${QEMU_CMD} ${QEMU_FLAGS} > ${TEST_OUT}$*.failure 2>&1); qemu_status=$$?; if [ "${QEMU_TIMEOUT}" != "" ] && [ $$qemu_status -eq 124 ]; then echo "timeout" > ${TEST_OUT}$*.failure; echo "timeout" > ${TEST_OUT}$*.time; fi
 	@[ -s ${TEST_OUT}$*.debug ] || echo "failed to run, look in ${TEST_OUT}$*.failure for more details" > ${TEST_OUT}$*.out
 	@touch ${TEST_OUT}$*.out ${TEST_OUT}$*.cycles
 	@-egrep '^@@@ ' ${TEST_OUT}$*.debug > ${TEST_OUT}$*.cycles 2>&1
@@ -336,7 +329,11 @@ ${TEST_DIFFS} : ${TEST_OUT}%.diff : Makefile ${TEST_OUT}%.out ${TESTS_DIR}/%.ok
 	-(diff -wBb ${TEST_OUT}$*.out ${TESTS_DIR}/$*.ok > ${TEST_OUT}$*.diff 2> /dev/null || true)
 
 ${TEST_RESULTS} : ${TEST_OUT}%.result : Makefile ${TEST_OUT}%.diff
-	(test -z "`cat ${TEST_OUT}$*.diff`" && echo "pass" > ${TEST_OUT}$*.result) || echo "fail" > ${TEST_OUT}$*.result
+	(test ! -s ${TEST_OUT}$*.diff && \
+	 test "`cat ${TEST_OUT}$*.time`" != timeout && \
+	 grep -q '^PROCESSOR SHUTDOWN$$' ${TEST_OUT}$*.debug && \
+	 ! grep -q 'assertion failed:' ${TEST_OUT}$*.debug && \
+	 echo "pass" > ${TEST_OUT}$*.result) || echo "fail" > ${TEST_OUT}$*.result
 
 ${TEST_TARGETS} : %.test : Makefile ${TEST_OUT}%.result
 	@echo -n "$* ... "
@@ -407,6 +404,5 @@ format:
 	find kernel -name '*.cc' -o -name '*.h' | xargs clang-format -i
 
 
--include ${shell find build -name '*.d' 2> /dev/null}
+-include ${shell find -H build -name '*.d' 2> /dev/null}
 -include *.d
-

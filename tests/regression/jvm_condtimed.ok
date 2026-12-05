@@ -1,0 +1,5 @@
+clock_gettime ok
+timed wait timed out
+waited long enough
+woken by signal
+woke early

@@ -15,17 +15,7 @@
 
 #include <cstdint>
 
-/*
- * System calls
- *
- * Linux x86-64 conventions: syscall with the number in RAX, arguments in
- * RDI, RSI, RDX, R10, R8, R9, the result in RAX (-errno on failure). RCX and
- * R11 are clobbered, every other register is preserved.
- *
- * A system call runs as a sync coroutine. If it finishes without blocking
- * the thread goes right back to user mode, otherwise the core goes back to
- * the event loop and the thread is resumed when the call is done.
- */
+// Linux x86-64 syscall ABI, negative errno results
 namespace Syscall {
 
 constexpr uint64_t READ = 0;         // read(fd, buf, len), files and console
@@ -33,17 +23,20 @@ constexpr uint64_t WRITE = 1;        // write(fd, buf, len), to the console
 constexpr uint64_t OPEN = 2;         // open(path, flags, mode)
 constexpr uint64_t CLOSE = 3;        // close(fd)
 constexpr uint64_t STAT = 4;
-constexpr uint64_t FSTAT = 5;
+constexpr uint64_t FSTAT = 5;        // fstat(fd, statbuf)
 constexpr uint64_t LSTAT = 6;
+constexpr uint64_t POLL = 7;
 constexpr uint64_t LSEEK = 8;        // lseek(fd, offset, whence)
-constexpr uint64_t MMAP = 9;         // mmap(addr, length, prot, flags, fd,
-                                     //      offset), anonymous or MAP_PRIVATE
-                                     //      file (MAP_FILE is 0)
+constexpr uint64_t MMAP = 9;
 constexpr uint64_t MUNMAP = 11;      // munmap(addr, length)
+constexpr uint64_t BRK = 12;
+constexpr uint64_t MINCORE = 27;
+constexpr uint64_t MADVISE = 28;
 constexpr uint64_t RT_SIGACTION = 13;
 constexpr uint64_t RT_SIGRETURN = 15;
 constexpr uint64_t IOCTL = 16;
-constexpr uint64_t PREAD64 = 17;
+constexpr uint64_t PREAD64 = 17; // pread64(fd, buf, len, offset)
+constexpr uint64_t WRITEV = 20;
 constexpr uint64_t ACCESS = 21;
 constexpr uint64_t DUP = 32;
 constexpr uint64_t FLOCK = 73;
@@ -52,7 +45,6 @@ constexpr uint64_t FCHDIR = 81;
 constexpr uint64_t STATFS = 137;
 constexpr uint64_t FSTATFS = 138;
 constexpr uint64_t DUP2 = 33;
-constexpr uint64_t FCNTL = 72;
 constexpr uint64_t FSYNC = 74;
 constexpr uint64_t FTRUNCATE = 77;
 constexpr uint64_t NANOSLEEP = 35;
@@ -60,12 +52,27 @@ constexpr uint64_t ALARM = 37;
 constexpr uint64_t KILL = 62;
 constexpr uint64_t SCHED_YIELD = 24; // sched_yield(), always blocks
 constexpr uint64_t GETPID = 39;      // getpid()
+constexpr uint64_t SOCKET = 41;
+constexpr uint64_t CONNECT = 42;
+constexpr uint64_t ACCEPT = 43;
+constexpr uint64_t SENDTO = 44;
+constexpr uint64_t RECVFROM = 45;
+constexpr uint64_t SENDMSG = 46;
+constexpr uint64_t RECVMSG = 47;
+constexpr uint64_t SHUTDOWN = 48;
+constexpr uint64_t BIND = 49;
+constexpr uint64_t LISTEN = 50;
+constexpr uint64_t GETSOCKNAME = 51;
+constexpr uint64_t GETPEERNAME = 52;
+constexpr uint64_t SOCKETPAIR = 53;
+constexpr uint64_t SETSOCKOPT = 54;
+constexpr uint64_t GETSOCKOPT = 55;
+constexpr uint64_t FCNTL = 72;
+constexpr uint64_t ACCEPT4 = 288;
 constexpr uint64_t FORK = 57;        // fork(), the direct system call
 constexpr uint64_t EXECVE = 59;      // execve(path, argv, envp)
 constexpr uint64_t EXIT = 60;        // exit(code), the calling thread
-constexpr uint64_t WAIT4 = 61;       // wait4(pid, status, options, rusage),
-                                     //      specific pid and exit only,
-                                     //      rusage zeroed
+constexpr uint64_t WAIT4 = 61;
 constexpr uint64_t GETCWD = 79;      // getcwd(buf, size), returns bytes including NUL
 constexpr uint64_t CHDIR = 80;       // chdir(path)
 constexpr uint64_t RENAME = 82;
@@ -74,33 +81,66 @@ constexpr uint64_t RMDIR = 84;
 constexpr uint64_t UNLINK = 87;
 constexpr uint64_t READLINK = 89;
 constexpr uint64_t GETPPID = 110;    // getppid()
-constexpr uint64_t REBOOT = 169;     // reboot(magic, magic2, cmd, arg), all
-                                     //      actions shut down
+constexpr uint64_t REBOOT = 169;
 constexpr uint64_t GETTID = 186;     // gettid()
 constexpr uint64_t FUTEX = 202;      // futex(uaddr, op, val, timeout, uaddr2, val3)
 constexpr uint64_t GETDENTS64 = 217;
 constexpr uint64_t EXIT_GROUP = 231; // exit_group(code), the whole process
-constexpr uint64_t OPENAT = 257;     // openat(dirfd, path, flags, mode),
-                                     //      ignore permissions and write to
-                                     //      files
-constexpr uint64_t MKDIRAT = 258;
-constexpr uint64_t NEWFSTATAT = 262;
-constexpr uint64_t UNLINKAT = 263;
-constexpr uint64_t FACCESSAT = 269;
-constexpr uint64_t FACCESSAT2 = 439;
-constexpr uint64_t RENAMEAT = 264;
-constexpr uint64_t RENAMEAT2 = 316;
-constexpr uint64_t GETRANDOM = 318;
-constexpr uint64_t READLINKAT = 267;
+constexpr uint64_t EPOLL_WAIT = 232;
+constexpr uint64_t EPOLL_CTL = 233;
+constexpr uint64_t EPOLL_PWAIT = 281;
+constexpr uint64_t TIMERFD_CREATE = 283;
+constexpr uint64_t TIMERFD_SETTIME = 286;
+constexpr uint64_t TIMERFD_GETTIME = 287;
+constexpr uint64_t RECVMMSG = 299;
+constexpr uint64_t SENDMMSG = 307;
+constexpr uint64_t EPOLL_PWAIT2 = 441;
+constexpr uint64_t OPENAT = 257;
+constexpr uint64_t EVENTFD2 = 290;
+constexpr uint64_t EPOLL_CREATE1 = 291;
+constexpr uint64_t NEWFSTATAT = 262; // newfstatat(dirfd, path, statbuf, flags)
 constexpr uint64_t DUP3 = 292;       // dup3(oldFd, newFd, flags)
 constexpr uint64_t PIPE2 = 293;      // pipe2(pipefd[2], flags)
-constexpr uint64_t EXECVEAT = 322;   // execveat(dirfd, path, argv, envp,
-                                     //      flags)
+constexpr uint64_t EXECVEAT = 322;
+constexpr uint64_t MKDIRAT = 258;
+constexpr uint64_t UNLINKAT = 263;
+constexpr uint64_t RENAMEAT = 264;
+constexpr uint64_t READLINKAT = 267;
+constexpr uint64_t FACCESSAT = 269;
+constexpr uint64_t RENAMEAT2 = 316;
+constexpr uint64_t GETRANDOM = 318;
 constexpr uint64_t STATX = 332;
+constexpr uint64_t FACCESSAT2 = 439;
 constexpr uint64_t CLONE3 = 435;     // clone3(args, size), threads only
+constexpr uint64_t MPROTECT = 10;
+constexpr uint64_t GRAPHICS_FILL = 1000; // test: fill the active framebuffer
+constexpr uint64_t GRAPHICS_GET_INFO = 1001; // graphics_info *out
+constexpr uint64_t GRAPHICS_PRESENT = 1002;  // pixels, stride, pixel format
+constexpr uint64_t GRAPHICS_PRESENT_RECT = 1003; // pixels, stride, format, xy, w, h
 
-// open/openat's flags (Linux's values). Ignores permissions and write to
-// files.
+constexpr uint64_t CLONE = 56;
+constexpr uint64_t UNAME = 63;
+constexpr uint64_t RT_SIGPROCMASK = 14;
+constexpr uint64_t GETTIMEOFDAY = 96;
+constexpr uint64_t SYSINFO = 99;
+constexpr uint64_t GETUID = 102, GETGID = 104, GETEUID = 107, GETEGID = 108;
+constexpr uint64_t RT_SIGPENDING = 127, RT_SIGSUSPEND = 130, SIGALTSTACK = 131;
+constexpr uint64_t PRCTL = 157, ARCH_PRCTL = 158;
+constexpr uint64_t TKILL = 200, SCHED_GETAFFINITY = 204, SET_TID_ADDRESS = 218;
+constexpr uint64_t CLOCK_GETTIME = 228, CLOCK_GETRES = 229, CLOCK_NANOSLEEP = 230;
+constexpr uint64_t TGKILL = 234, SET_ROBUST_LIST = 273, PRLIMIT64 = 302, RSEQ = 334;
+constexpr uint64_t ARCH_SET_GS = 0x1001, ARCH_SET_FS = 0x1002;
+constexpr uint64_t ARCH_GET_FS = 0x1003, ARCH_GET_GS = 0x1004;
+constexpr uint32_t FUTEX_WAIT_BITSET = 9, FUTEX_WAKE_BITSET = 10;
+constexpr uint32_t FUTEX_CLOCK_REALTIME = 256, FUTEX_BITSET_MATCH_ANY = 0xffffffff;
+constexpr uint64_t CLOCK_REALTIME = 0, CLOCK_MONOTONIC = 1, CLOCK_BOOTTIME = 7;
+constexpr uint64_t SIG_BLOCK = 0, SIG_UNBLOCK = 1, SIG_SETMASK = 2;
+constexpr uint64_t SA_NOCLDSTOP = 1, SA_NOCLDWAIT = 2;
+constexpr uint64_t SA_SIGINFO = 4, SA_RESTORER = 0x04000000, SA_ONSTACK = 0x08000000,
+                   SA_RESTART = 0x10000000, SA_NODEFER = 0x40000000, SA_RESETHAND = 0x80000000;
+constexpr uint64_t MINSIGSTKSZ = 2048;
+constexpr int64_t ENOTTY = -25;
+
 constexpr uint64_t O_RDONLY     = 00000000;
 constexpr uint64_t O_WRONLY     = 00000001;
 constexpr uint64_t O_RDWR       = 00000002;
@@ -109,19 +149,25 @@ constexpr uint64_t O_CREAT      = 00000100;
 constexpr uint64_t O_EXCL       = 00000200;
 constexpr uint64_t O_TRUNC      = 00001000;
 constexpr uint64_t O_APPEND     = 00002000;
+constexpr uint64_t O_NONBLOCK   = 00004000;
+constexpr uint64_t EFD_NONBLOCK = 00004000;
 constexpr uint64_t O_DIRECT     = 00040000;
 constexpr uint64_t O_DIRECTORY  = 00200000;
 constexpr uint64_t O_NOFOLLOW   = 00400000;
 constexpr uint64_t O_NOATIME    = 01000000;
 constexpr uint64_t O_CLOEXEC    = 02000000;
 constexpr uint64_t O_PATH       = 010000000;
-constexpr uint64_t O_NONBLOCK   = 00004000;
 constexpr uint64_t O_ASYNC      = 00020000;
 constexpr uint64_t O_ACCMODE    = 00000003;
 
 constexpr uint64_t O_STATUS_FLAGS = O_APPEND | O_NONBLOCK | O_NOATIME | O_DIRECT | O_ASYNC;
 
 constexpr uint64_t F_DUPFD = 0;
+constexpr uint64_t EFD_CLOEXEC  = 02000000;
+constexpr uint64_t EPOLL_CTL_ADD = 1;
+constexpr uint64_t EPOLL_CTL_REMOVE = 2;
+constexpr uint64_t EPOLL_CTL_MODIFY = 3;
+
 constexpr uint64_t F_GETFD = 1;
 constexpr uint64_t F_SETFD = 2;
 constexpr uint64_t F_GETFL = 3;
@@ -187,9 +233,6 @@ constexpr uint64_t SEEK_SET = 0;
 constexpr uint64_t SEEK_CUR = 1;
 constexpr uint64_t SEEK_END = 2;
 
-// clone3's flags (Linux's values). Threads need VM | SIGHAND | THREAD,
-// FS, FILES, and SYSVSEM are accepted and mean nothing here, SETTLS,
-// PARENT_SETTID, and CHILD_CLEARTID work. Anything else is -EINVAL.
 constexpr uint64_t CLONE_VM = 0x100;
 constexpr uint64_t CLONE_FS = 0x200;
 constexpr uint64_t CLONE_FILES = 0x400;
@@ -205,6 +248,10 @@ constexpr int64_t EPERM = -1;
 constexpr int64_t ENOENT = -2;
 constexpr int64_t ESRCH = -3;
 constexpr int64_t ENXIO = -6;
+constexpr int64_t EIO = -5;
+constexpr int64_t E2BIG = -7;
+constexpr int64_t ENOEXEC = -8;
+constexpr int64_t EINTR = -4;
 constexpr int64_t EBADF = -9;
 constexpr int64_t ECHILD = -10;
 constexpr int64_t EAGAIN = -11;
@@ -219,17 +266,39 @@ constexpr int64_t ENOTDIR = -20;
 constexpr int64_t EISDIR = -21;
 constexpr int64_t EINVAL = -22;
 constexpr int64_t EMFILE = -24;
-constexpr int64_t ENOTTY = -25;
 constexpr int64_t EFBIG = -27;
 constexpr int64_t ENOSPC = -28;
 constexpr int64_t ESPIPE = -29;
 constexpr int64_t EPIPE = -32;
+constexpr int64_t EDOM = -33;
 constexpr int64_t ERANGE = -34;
 constexpr int64_t ENAMETOOLONG = -36;
 constexpr int64_t ENOSYS = -38;
 constexpr int64_t ENOTEMPTY = -39;
 constexpr int64_t ELOOP = -40;
 constexpr int64_t EOVERFLOW = -75;
+constexpr int64_t ELIBBAD = -80;
+constexpr int64_t ENOTSOCK = -88;
+constexpr int64_t EDESTADDRREQ = -89;
+constexpr int64_t EMSGSIZE = -90;
+constexpr int64_t EPROTOTYPE = -91;
+constexpr int64_t ENOPROTOOPT = -92;
+constexpr int64_t EPROTONOSUPPORT = -93;
+constexpr int64_t EOPNOTSUPP = -95;
+constexpr int64_t EAFNOSUPPORT = -97;
+constexpr int64_t EADDRINUSE = -98;
+constexpr int64_t EADDRNOTAVAIL = -99;
+constexpr int64_t ENETUNREACH = -101;
+constexpr int64_t ECONNABORTED = -103;
+constexpr int64_t ECONNRESET = -104;
+constexpr int64_t ENOBUFS = -105;
+constexpr int64_t EISCONN = -106;
+constexpr int64_t ENOTCONN = -107;
+constexpr int64_t ETIMEDOUT = -110;
+constexpr int64_t ECONNREFUSED = -111;
+constexpr int64_t EHOSTUNREACH = -113;
+constexpr int64_t EALREADY = -114;
+constexpr int64_t EINPROGRESS = -115;
 
 constexpr uint64_t RUSAGE_STRUCT_SIZE = 152;
 

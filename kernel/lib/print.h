@@ -167,8 +167,6 @@ StringLiteral(const char (&)[N]) -> StringLiteral<0, N>;
 
 template <StringLiteral str> void xprint() {
   puts(str());
-  // print("{}\n", str());
-  // print("{}\n", str.size());
 }
 
 template <StringLiteral str, typename T, typename... Ts>

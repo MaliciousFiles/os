@@ -8,27 +8,6 @@
 
 namespace impl {
 
-void PollQueue::add(PollWaiter *w) {
-  LockGuard g{lock};
-  w->prev = nullptr;
-  w->next = head;
-  if (head) head->prev = w;
-  head = w;
-}
-
-void PollQueue::remove(PollWaiter *w) {
-  LockGuard g{lock};
-  if (w->prev) w->prev->next = w->next;
-  else if (head == w) head = w->next;
-  if (w->next) w->next->prev = w->prev;
-  w->next = w->prev = nullptr;
-}
-
-void PollQueue::notify(uint32_t events) {
-  LockGuard g{lock};
-  for (auto *w = head; w; w = w->next) w->notify(events);
-}
-
 sync<int64_t> OpenFile::read(char *, uint64_t) { co_return Syscall::EINVAL; }
 sync<int64_t> OpenFile::write(const char *, uint64_t) { co_return Syscall::EINVAL; }
 
@@ -82,9 +61,5 @@ sync<int64_t> OpenFile::truncate(uint64_t) { co_return Syscall::EINVAL; }
 
 StrongRef<Node> OpenFile::node() { return {}; }
 StrongRef<vfs::PseudoNode> OpenFile::pseudo() { return {}; }
-
-uint32_t OpenFile::poll_ready() {
-  return (rd ? POLLIN | POLLRDNORM : 0) | (wr ? POLLOUT | POLLWRNORM : 0);
-}
 
 }

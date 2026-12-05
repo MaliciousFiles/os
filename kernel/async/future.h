@@ -16,8 +16,6 @@ template <typename T> class Future {
 public:
   Future(const T &initial_value = {}) { result = initial_value; has_result = false; }
 
-  // the awaitable interface, blocks the caller until the value is ready and
-  // returns that value
   bool await_ready() { return has_result; }
 
   bool await_suspend(std::coroutine_handle<> handle)
@@ -34,8 +32,7 @@ public:
 
   T await_resume() { return result; }
 
-  // sets the value and resumes all waiters
-  // can be called at most once, after which the future is considered "ready"
+  // Set at most once
   [[gnu::noinline]] void set(const T &new_value)
   {
     has_result_lock.lock();

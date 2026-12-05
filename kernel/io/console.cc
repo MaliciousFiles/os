@@ -20,9 +20,6 @@
 
 namespace {
 
-// COM2's registers.
-//   Q: Which bits of the line status register say a character is waiting,
-//      and that the port can take another?
 constexpr uint16_t COM2 = 0x2F8;
 constexpr uint16_t LSR = COM2 + 5;
 

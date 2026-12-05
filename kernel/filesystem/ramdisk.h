@@ -17,10 +17,7 @@
 #include "io/pci.h"
 #include "async/sync.h"
 
-// A BlockIO over the disk image in QEMU's ivshmem device memory.
-//   Q: Where does the image come from? (look for ivshmem in the Makefile)
-//   Q: Why is the constructor that takes a PCI::Bar private?
-//   Q: What happens to the kernel's writes when QEMU exits?
+// Disk image backed by QEMU ivshmem
 class RamDisk : public BlockIO {
 private:
   char *const data;

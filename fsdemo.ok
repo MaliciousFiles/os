@@ -13,8 +13,8 @@ Press Space for a slow, recorded run. Automated input runs straight through.
   read 4 bytes from /dev/zero                  -> 00 00 00 00
 
 == File info, truncate, listing, mmap writeback ==
-  create world/save = "world-v1"               -> inode 23, 8 bytes
-  stat, fstatat, statx on world/save           -> all: inode 23, 8 bytes
+  create world/save = "world-v1"               -> inode 22, 8 bytes
+  stat, fstatat, statx on world/save           -> all: inode 22, 8 bytes
   access: exists? readable? runnable?          -> yes, yes, no (EACCES)
   lstat vs stat on /proc/self/exe              -> symlink vs regular file
   ftruncate stage/pending to 4, then to 8      -> "worl" + 4 zero bytes
@@ -25,8 +25,8 @@ Press Space for a slow, recorded run. Automated input runs straight through.
 == Rename, directories, unlink, /proc, random ==
   rename pending -> save, RENAME_NOREPLACE     -> EEXIST, save is kept
   rename stage/pending -> world/save           -> 0
-  open world/save again                        -> "world-v2" (inode 22)
-  read the fd opened before the rename         -> "world-v1" (inode 23, 0 links)
+  open world/save again                        -> "world-v2" (inode 23)
+  read the fd opened before the rename         -> "world-v1" (inode 22, 0 links)
   mkdir stage/nested                           -> 0
   mv stage/nested -> world/nested              -> nested/.. = inode 21 (world)
   rmdir world (still has files)                -> ENOTEMPTY
@@ -39,8 +39,9 @@ Press Space for a slow, recorded run. Automated input runs straight through.
   getrandom with an unknown flag               -> EINVAL
   read 32 bytes from /dev/random               -> 32 bytes
   read 32 bytes from /dev/urandom              -> 32 bytes
-  statfs(path) vs fstatfs(fd)                  -> both: ext2, 2560 blocks
+  statfs(path) vs fstatfs(fd)                  -> both: ext2, 32768 blocks
   fchdir(world fd), then getcwd                -> /tmp/fsdemo/world
   relative rename, truncate(2), unlink         -> open fd reads "da"
+  write, fsync, read back a 12 MiB file        -> 3072 pages match
 
 *** filesystem demo passed

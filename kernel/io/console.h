@@ -16,24 +16,15 @@
 #include "async/sync.h"
 #include <cstddef>
 
-// The user's console, COM2: stdin and stdout (read's fd 0, write's fd 1).
-// The kernel's own output (putch, KPRINT, debug.h) and stderr go to COM1.
-//   Q: Why give user programs a port of their own?
-//   Q: Why can't these busy-wait like putch?
+// COM2 for users, COM1 for kernel diagnostics
 namespace Console {
 
-// Waits for a character and returns it, yielding while there isn't one.
-//   Q: Why does it keep the input mutex while it yields?
-//   Q: Why not COM1? (what reads it while the machine boots?)
 extern sync<char> getch();
 
 extern sync<int> try_getch();
 
 extern bool readable();
 
-// Sends n characters, yielding while the port is busy.
-//   Q: Why hold the output mutex for all n, not one at a time?
-//   Q: Why a separate mutex from getch's?
 extern sync<void> write(const char *chars, std::size_t n);
 
 inline sync<void> putch(const char ch) { co_await write(&ch, 1); }

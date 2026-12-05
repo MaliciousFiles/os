@@ -37,6 +37,7 @@ void CCB::init_core(uint32_t id, uint32_t apic_id, uint64_t stack_top) {
   wrgsbase(uintptr_t(ccb));
   // While in kernel, KernelGSBase holds the user GS (0 until first resume).
   Msr::KernelGSBase().write(0);
+  physMem.register_core_cache(id, ccb->frame_cache);
 }
 
 

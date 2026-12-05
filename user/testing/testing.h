@@ -13,9 +13,6 @@
 
 #pragma once
 
-/*
- * Helpers for the user tests' init programs (tN.dir/src)
- */
 
 #include <errno.h>
 
@@ -23,9 +20,7 @@ typedef unsigned long u64;
 typedef unsigned short u16;
 typedef unsigned int u32;
 
-// Loads known values into every register a system call has to preserve
-// (all but RAX, RCX, R11), makes a sched_yield (which blocks, the thread can
-// come back on another core) and returns a nonzero value if any changed.
+// Nonzero if syscall clobbers preserved registers
 u64 preserved(void);
 
 // Did call fail the libc way: -1 with errno set to error?

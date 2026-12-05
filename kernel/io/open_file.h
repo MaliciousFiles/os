@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include "async/atomic.h"
+#include "async/poll_queue.h"
 #include "async/spin_lock.h"
 #include "async/sync.h"
 #include "lib/shared.h"
@@ -17,31 +19,7 @@ namespace impl {
 
 bool current_thread_dead();
 
-constexpr uint32_t POLLIN = 0x001;
-constexpr uint32_t POLLPRI = 0x002;
-constexpr uint32_t POLLOUT = 0x004;
-constexpr uint32_t POLLERR = 0x008;
-constexpr uint32_t POLLHUP = 0x010;
-constexpr uint32_t POLLNVAL = 0x020;
-constexpr uint32_t POLLRDNORM = 0x040;
-constexpr uint32_t POLLWRNORM = 0x100;
-
-struct PollWaiter {
-  PollWaiter *next = nullptr;
-  PollWaiter *prev = nullptr;
-  virtual void notify(uint32_t events) = 0;
-  virtual ~PollWaiter() = default;
-};
-
-class PollQueue {
-  SpinLock lock;
-  PollWaiter *head = nullptr;
-
-public:
-  void add(PollWaiter *w);
-  void remove(PollWaiter *w);
-  void notify(uint32_t events);
-};
+enum FileType { SEEKING, CONSOLE, PIPE, INPUT, SOCKET, EPOLL, EVENTFD, TIMERFD, AUDIO, OTHER };
 
 struct FileStat {
   uint64_t dev = 0;
@@ -59,12 +37,18 @@ struct FileStat {
 
 class OpenFile {
 protected:
-  OpenFile(bool rd, bool wr, uint32_t status = 0)
-      : rd(rd), wr(wr), status_flags(status & Syscall::O_STATUS_FLAGS) {}
+  OpenFile(FileType type, bool rd, bool wr, uint32_t status = 0)
+      : rd(rd), wr(wr), type(type), status_flags(status & Syscall::O_STATUS_FLAGS) {}
+  OpenFile(bool rd, bool wr, uint32_t status = 0) : OpenFile(OTHER, rd, wr, status) {}
 
 public:
+  WeakRef<OpenFile> self;
   const bool rd;
   const bool wr;
+  const FileType type;
+
+  PollQueue poll_queue;
+  Atomic<uint64_t> fd_refs{0};
 
   virtual ~OpenFile() = default;
 
@@ -73,6 +57,11 @@ public:
 
   uint32_t status() const { return __atomic_load_n(&status_flags, __ATOMIC_ACQUIRE); }
   bool nonblocking() const { return status() & Syscall::O_NONBLOCK; }
+  bool is_nonblocking() const { return nonblocking(); }
+  void set_nonblocking(bool on) {
+    if (on) __atomic_fetch_or(&status_flags, uint32_t(Syscall::O_NONBLOCK), __ATOMIC_ACQ_REL);
+    else __atomic_fetch_and(&status_flags, ~uint32_t(Syscall::O_NONBLOCK), __ATOMIC_ACQ_REL);
+  }
   void set_status(uint32_t flags) {
     __atomic_store_n(&status_flags, flags & Syscall::O_STATUS_FLAGS, __ATOMIC_RELEASE);
   }
@@ -107,8 +96,8 @@ public:
   virtual StrongRef<Node> node();
   virtual StrongRef<vfs::PseudoNode> pseudo();
 
-  virtual uint32_t poll_ready();
-  virtual PollQueue *poll_queue() { return nullptr; }
+  virtual uint32_t poll_mask() { return Poll::IN | Poll::RDNORM | Poll::OUT | Poll::WRNORM; }
+  virtual sync<void> close_cleanup() { co_return; }
 
 private:
   uint32_t status_flags;

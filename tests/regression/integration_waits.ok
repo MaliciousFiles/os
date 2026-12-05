@@ -1,0 +1,6 @@
+framebuffer available and presentation ok
+eventfd poll epoll EINTR ok
+timerfd EINTR and callback ok
+unix socket read write accept EINTR ok
+tcp accept read EINTR and partial result ok
+udp input EINTR and shared flags ok

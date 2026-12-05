@@ -16,26 +16,54 @@
 #include <algorithm>
 #include <utility>
 
+#include "async/atomic.h"
 #include "async/future.h"
+#include "async/mutex.h"
+#include "io/audio_user_io.h"
+#include "io/playback_state.h"
 #include "lib/shared.h"
 #include "async/spin_lock.h"
 #include "machine/user_context.h"
+#include "syscall.h"
 #include "system_main.h"
 #include <cstdint>
 
 #include "ccb.h"
 #include "elf.h"
-#include "async/event.h"
+#include "async/interruptible.h"
+#include "async/poll_queue.h"
+#include "io/audio_abi.h"
 #include "io/console.h"
 #include "io/open_file.h"
 #include "filesystem/vfs.h"
 #include "memory/vmm.h"
+#include "io/ac97.h"
+#include "io/ps2.h"
 
 namespace impl
 {
 class AddressSpace;
 struct TCB;
 bool current_thread_dead();
+bool current_signal_pending();
+
+void spawn_close_cleanup(StrongRef<OpenFile> f);
+
+class InputFile : public OpenFile {
+public:
+    explicit InputFile(bool nonblocking) : OpenFile(INPUT, true, false) {
+        set_nonblocking(nonblocking);
+        PS2::add_listener(&poll_queue);
+    }
+
+    ~InputFile() override { PS2::remove_listener(&poll_queue); }
+
+    uint32_t poll_mask() override { return PS2::events_ready() ? Poll::IN | Poll::RDNORM : 0; }
+
+    sync<int64_t> read(char *buf, uint64_t len) override {
+        co_return int64_t(co_await PS2::read_events(buf, len, is_nonblocking()));
+    }
+};
 
 class SeekingFile : public OpenFile {
     Mutex<uint64_t> cursor{0};
@@ -58,7 +86,7 @@ class SeekingFile : public OpenFile {
 public:
     const StrongRef<Node> file;
     SeekingFile(StrongRef<Node> file, bool rd, bool wr, uint32_t status)
-        : OpenFile(rd, wr, status), file(file) {}
+        : OpenFile(SEEKING, rd, wr, status), file(file) {}
 
     bool fill_reads() const override { return true; }
     StrongRef<Node> node() override { return file; }
@@ -142,7 +170,10 @@ public:
         if (!rd) co_return Syscall::EACCES;
         if (co_await file->is_dir()) co_return Syscall::ENODEV;
         if ((flags & VMM::MAP_SHARED) && (prot & VMM::PROT_WRITE) && !wr) co_return Syscall::EACCES;
-        void *p = co_await VMM::mmap(addr, length, prot, flags, file, offset);
+        if ((flags & VMM::MAP_SHARED) && !wr) flags |= VMM::VMA_DENY_WRITE;
+        bool collision = false;
+        void *p = co_await VMM::mmap(addr, length, prot, flags, file, offset, &collision);
+        if (collision) co_return Syscall::EEXIST;
         if (p == VMM::MAP_FAILED) co_return Syscall::EINVAL;
         co_return (int64_t)(uintptr_t)p;
     }
@@ -174,7 +205,7 @@ public:
 class ConsoleFile : public OpenFile {
     bool debug;
 public:
-    ConsoleFile(bool debug) : OpenFile(!debug, true), debug(debug) {}
+    ConsoleFile(bool debug) : OpenFile(CONSOLE, !debug, true), debug(debug) {}
 
     uint32_t mode() const override { return Syscall::S_IFCHR | 0620; }
 
@@ -233,11 +264,134 @@ public:
         }
     }
 
-    uint32_t poll_ready() override {
-        uint32_t ready = POLLOUT | POLLWRNORM;
-        if (!debug && Console::readable()) ready |= POLLIN | POLLRDNORM;
+    uint32_t poll_mask() override {
+        uint32_t ready = Poll::OUT | Poll::WRNORM;
+        if (!debug && Console::readable()) ready |= Poll::IN | Poll::RDNORM;
         return ready;
     }
+};
+
+class AudioFile : public OpenFile {
+    StrongRef<PlaybackState> playback_;
+    StrongRef<AC97Driver> hardware_;
+    BlockingLock writer_lock_;
+
+    SpinLock lifecycle_lock_;
+    bool closed_ = false;
+
+    sync<void> close_cleanup() override {
+        LockGuard g{lifecycle_lock_};
+        closed_ = true;
+        playback_->stop();
+        co_return;
+    }
+
+public:
+    explicit AudioFile(StrongRef<PlaybackState> playback)
+            : AudioFile(playback, {}) {}
+
+    AudioFile(StrongRef<PlaybackState> playback, StrongRef<AC97Driver> hardware)
+            : OpenFile(AUDIO, false, true), playback_(playback), hardware_(hardware) {
+        ASSERT(playback_ != nullptr);
+    }
+
+    AudioABI::Info get_info() {
+        LockGuard g{lifecycle_lock_};
+        const auto current = playback_->snapshot();
+
+        AudioABI::Info info{};
+
+        info.version = AudioABI::VERSION;
+        info.struct_bytes = sizeof(info);
+
+        info.sample_rate = 48000;
+        info.channels = 2;
+        info.sample_format = AudioABI::FORMAT_S16_LE;
+        info.frame_bytes = sizeof(PlaybackState::PCMFrame);
+
+        info.capacity_frames = current.capacity_frames;
+        info.reserved_frames = current.reserved_frames;
+        info.generation = current.generation;
+
+        switch (current.phase) {
+        case PlaybackState::Phase::ACCEPTING:
+            info.state = AudioABI::STATE_ACCEPTING;
+            break;
+        case PlaybackState::Phase::STOPPED:
+            info.state = AudioABI::STATE_STOPPED;
+            break;
+        case PlaybackState::Phase::FAILED:
+            info.state = AudioABI::STATE_FAILED;
+            break;
+        }
+
+        if (hardware_ == nullptr)
+            info.flags |= AudioABI::FLAG_SOFTWARE_ONLY;
+        if (closed_)
+            info.flags |= AudioABI::FLAG_CLOSED;
+
+        return info;
+    }
+
+    sync<int64_t> read(char *, uint64_t) override {
+        co_return Syscall::EBADF;
+    }
+
+    sync<int64_t> write_user(const char *user_src, uint64_t byte_count) override {
+        if (byte_count == 0)
+            co_return 0;
+
+        uint64_t gen;
+        {
+            LockGuard g{lifecycle_lock_};
+            if (closed_)
+                co_return static_cast<uint64_t>(Syscall::EPIPE);
+            gen = playback_->snapshot().generation;
+        }
+
+        auto writer = co_await writer_lock_;
+
+        {
+            LockGuard g{lifecycle_lock_};
+            if (closed_)
+                co_return static_cast<uint64_t>(Syscall::EPIPE);
+        }
+
+        const int64_t res = co_await audio_write_from_user(
+                *playback_.operator->(), gen, user_src, byte_count);
+        if (res <= 0 || hardware_ == nullptr)
+            co_return static_cast<uint64_t>(res);
+
+        PlaybackState::ConsumerBuffer period;
+        if (!playback_->try_take_ready(period))
+            co_return static_cast<uint64_t>(Syscall::EPIPE);
+
+        const bool submitted = co_await hardware_->submitAudio(
+                reinterpret_cast<const int16_t *>(period.data), period.frame_count);
+        const bool completed = playback_->complete_period(period.ticket);
+        ASSERT(completed);
+
+        if (!submitted) {
+            playback_->fail(gen);
+            co_return static_cast<uint64_t>(Syscall::EIO);
+        }
+
+        co_return static_cast<uint64_t>(res);
+    }
+
+    void stop() {
+        LockGuard g{lifecycle_lock_};
+        playback_->stop();
+    }
+
+    bool rearm_after_quiesce() {
+        LockGuard g{lifecycle_lock_};
+        if (closed_)
+            return false;
+        return playback_->rearm_after_quiesce();
+    }
+
+    PlaybackState::Snapshot snapshot() { return playback_->snapshot(); }
 };
 
 struct PipePage {
@@ -253,12 +407,12 @@ class PipeFile : public OpenFile {
 
     struct State {
         SpinLock lock;
-        BlockingLock reader_lock;
-        Event readable, writable;
-        PollQueue read_pollers, write_pollers;
+        bool reading = false;
+        SignalEvent readable, writable, readers;
         PipePage *head = nullptr, *tail = nullptr;
         uint64_t pages = 0;
         bool reader = true, writer = true;
+        PipeFile* read_write_ends[2] = {nullptr, nullptr};
 
         bool has_room(uint64_t bytes) const {
             return pages < PIPE_CAPACITY || (tail != nullptr && FRAME_SIZE - tail->writeOffset >= bytes);
@@ -279,27 +433,52 @@ class PipeFile : public OpenFile {
         }
     };
     StrongRef<State> state;
+    bool endpoint_closed = false; // state->lock
 
-    PipeFile(StrongRef<State> state, bool read, uint32_t status) : OpenFile(read, !read, status), state(state) {}
+    static uint32_t ready_bitmask(State &s, bool read_pipe) {
+      if (read_pipe) return (!s.writer ? Poll::HUP : 0) | (s.head ? Poll::IN | Poll::RDNORM : 0);
+      if (s.pages >= PIPE_CAPACITY && !(s.tail && FRAME_SIZE - s.tail->writeOffset >= PIPE_BUF)) {
+        return !s.reader ? Poll::ERR : 0;
+      } else {
+        return Poll::OUT | Poll::WRNORM | (!s.reader ? Poll::ERR : 0);
+      }
+    }
+
+    static void notify_read_and_write_ends(State &s) {
+      if (s.read_write_ends[0]) s.read_write_ends[0]->poll_queue.notify(ready_bitmask(s, true));
+      if (s.read_write_ends[1]) s.read_write_ends[1]->poll_queue.notify(ready_bitmask(s, false));
+    }
+
+    PipeFile(StrongRef<State> state, bool read, uint32_t status) : OpenFile(PIPE, read, !read, status), state(state) {}
 
 public:
-    ~PipeFile() override {
+  uint32_t poll_mask() override {
+    LockGuard g{state->lock};
+    return ready_bitmask(*state.operator->(), rd);
+  }
+    void close_endpoint() {
         LockGuard g{state->lock};
+        if (endpoint_closed) return;
+        endpoint_closed = true;
+        State &s = *state.operator->();
+        s.read_write_ends[rd ? 0 : 1] = nullptr;
         if (rd) {
             state->reader = false;
             state->writable.trigger();
-            state->write_pollers.notify(POLLERR | POLLOUT);
         } else {
             state->writer = false;
             state->readable.trigger();
-            state->read_pollers.notify(POLLHUP | POLLIN);
         }
+        notify_read_and_write_ends(s);
     }
+    ~PipeFile() override { close_endpoint(); }
+    sync<void> close_cleanup() override { close_endpoint(); co_return; }
 
     static std::pair<StrongRef<OpenFile>, StrongRef<OpenFile>> create(uint32_t status = 0) {
         StrongRef state{new State};
-        return {StrongRef<OpenFile>{new PipeFile{state, true, status}},
-                StrongRef<OpenFile>{new PipeFile{state, false, status}}};
+        auto *read = new PipeFile{state, true, status}, *write = new PipeFile{state, false, status};
+        state->read_write_ends[0] = read; state->read_write_ends[1] = write;
+        return {StrongRef<OpenFile>{read}, StrongRef<OpenFile>{write}};
     }
 
     uint32_t mode() const override { return Syscall::S_IFIFO | 0600; }
@@ -307,14 +486,30 @@ public:
     sync<int64_t> read_user(char *buf, uint64_t len) override {
         if (len == 0) co_return 0;
         auto &s = *state.operator->();
-        auto reader = co_await s.reader_lock;
+        s.lock.lock();
+        while (s.reading) {
+            if (co_await s.readers.wait(s.lock)) {
+                s.lock.unlock();
+                co_return Syscall::EINTR;
+            }
+        }
+        s.reading = true;
+        s.lock.unlock();
+        struct Reader {
+            State &s;
+            ~Reader() {
+                LockGuard g{s.lock};
+                s.reading = false;
+                s.readers.trigger();
+            }
+        } reader{s};
         char bounce[FRAME_SIZE];
         uint64_t available = 0;
         {
             LockGuard g{s.lock};
             while (s.head == nullptr && s.writer) {
-                if (nonblocking()) co_return Syscall::EAGAIN;
-                co_await s.readable.wait(s.lock);
+                if (is_nonblocking()) co_return Syscall::EAGAIN;
+                if (co_await s.readable.wait(s.lock)) co_return Syscall::EINTR;
                 if (current_thread_dead()) co_return 0;
             }
             for (auto *p = s.head; p && available < std::min<uint64_t>(len, FRAME_SIZE); p = p->next) {
@@ -344,9 +539,9 @@ public:
                 --s.pages;
                 if (s.head == nullptr) s.tail = nullptr;
                 s.writable.trigger();
-                s.write_pollers.notify(POLLOUT | POLLWRNORM);
             }
         }
+        notify_read_and_write_ends(s);
 
         co_return read ? int64_t(read) : left ? Syscall::EFAULT : 0;
     }
@@ -359,8 +554,8 @@ public:
             LockGuard g{s.lock};
             // Reserve enough room before copying any of this atomic chunk.
             while (s.reader && !s.has_room(writing)) {
-                if (nonblocking()) co_return written == 0 ? Syscall::EAGAIN : int64_t(written);
-                co_await s.writable.wait(s.lock);
+                if (is_nonblocking()) co_return written ? int64_t(written) : Syscall::EAGAIN;
+                if (co_await s.writable.wait(s.lock)) co_return written ? int64_t(written) : Syscall::EINTR;
                 if (current_thread_dead()) co_return written;
             }
             if (!s.reader) co_return written == 0 ? Syscall::EPIPE : int64_t(written);
@@ -385,7 +580,7 @@ public:
                 len -= to_write;
             }
             s.readable.trigger();
-            s.read_pollers.notify(POLLIN | POLLRDNORM);
+            notify_read_and_write_ends(s);
         }
 
         co_return written;
@@ -400,26 +595,38 @@ public:
         }
         co_return Syscall::copy_to_user((void*)arg, &count, sizeof(count)) ? 0 : Syscall::EFAULT;
     }
-
-    uint32_t poll_ready() override {
-        LockGuard g{state->lock};
-        if (rd) {
-            uint32_t ready = state->head ? POLLIN | POLLRDNORM : 0;
-            if (!state->writer) ready |= POLLHUP;
-            return ready;
-        }
-        if (!state->reader) return POLLERR | POLLOUT;
-        return state->has_room(1) ? POLLOUT | POLLWRNORM : 0;
-    }
-
-    PollQueue *poll_queue() override {
-        return rd ? &state->read_pollers : &state->write_pollers;
-    }
 };
 
 struct FileDescriptor {
     StrongRef<OpenFile> file;
     bool close_on_exec = false;
+
+    FileDescriptor() = default;
+    FileDescriptor(StrongRef<OpenFile> f, bool cloexec) : file(f), close_on_exec(cloexec) { acquire(); }
+    FileDescriptor(const FileDescriptor &o) : file(o.file), close_on_exec(o.close_on_exec) { acquire(); }
+    FileDescriptor &operator=(const FileDescriptor &o) {
+        StrongRef<OpenFile> old = file;
+        file = o.file;
+        close_on_exec = o.close_on_exec;
+        acquire();
+        release(old);
+        return *this;
+    }
+    ~FileDescriptor() { release(file); }
+
+    // Last descriptor returns file for cleanup
+    StrongRef<OpenFile> release_last() {
+        StrongRef<OpenFile> f = file;
+        file = nullptr;
+        if (f == nullptr || f->fd_refs.sub_fetch(1) != 0) return {};
+        return f;
+    }
+
+private:
+    void acquire() { if (file != nullptr) file->fd_refs.add_fetch(1); }
+    static void release(StrongRef<OpenFile> f) {
+        if (f != nullptr && f->fd_refs.sub_fetch(1) == 0) spawn_close_cleanup(f);
+    }
 };
 
 struct FileDescriptorTable {
@@ -428,6 +635,7 @@ struct FileDescriptorTable {
 
     uint64_t next_fd;
     uint64_t capacity = 8;
+    uint64_t soft_limit = MAX_FDS, hard_limit = MAX_FDS;
     FileDescriptor *table;
     uint64_t *free_fds;
 
@@ -491,10 +699,11 @@ struct FileDescriptorTable {
     }
 
     uint64_t install(StrongRef<OpenFile> file, bool cloexec) {
-        if (next_fd == MAX_FDS) return Syscall::EMFILE;
+        if (next_fd >= soft_limit) return Syscall::EMFILE;
         if (next_fd == capacity) resize();
         uint64_t fd = next_fd;
-        table[fd] = { .file = file, .close_on_exec = cloexec };
+        file->self = WeakRef{file};
+        table[fd] = FileDescriptor{file, cloexec};
         free_fds[fd/64] &= ~(1ull << (fd % 64));
         find_next();
 
@@ -508,11 +717,10 @@ struct FileDescriptorTable {
 
     int64_t open_pair(StrongRef<OpenFile> read, StrongRef<OpenFile> write, bool cloexec, uint32_t *fds) {
         LockGuard g{lock};
-        if (capacity == MAX_FDS) {
-            uint64_t available = 0;
-            for (uint64_t fd = 0; fd < capacity && available < 2; ++fd) available += is_free(fd) != 0;
-            if (available < 2) return Syscall::EMFILE;
-        }
+        uint64_t available = soft_limit > capacity ? soft_limit - capacity : 0;
+        for (uint64_t fd = 0; fd < std::min(capacity, soft_limit) && available < 2; ++fd)
+            available += is_free(fd) != 0;
+        if (available < 2) return Syscall::EMFILE;
         fds[0] = install(read, cloexec);
         fds[1] = install(write, cloexec);
         return 0;
@@ -522,12 +730,12 @@ struct FileDescriptorTable {
         LockGuard g{lock};
         if (oldFd >= capacity) return Syscall::EBADF;
         if (is_free(oldFd)) return Syscall::EBADF;
-        if (newFd >= MAX_FDS) return Syscall::EBADF;
+        if (newFd >= soft_limit) return Syscall::EBADF;
 
         if (newFd >= capacity) resize(newFd+1);
-        if (!is_free(newFd)) do_close(newFd);
 
-        table[newFd] = { .file = table[oldFd].file, .close_on_exec = cloexec };
+        // Assignment acquires the new file before releasing the displaced one
+        table[newFd] = FileDescriptor{table[oldFd].file, cloexec};
         free_fds[newFd/64] &= ~(1ull << (newFd % 64));
 
         if (newFd == next_fd) find_next();
@@ -545,7 +753,7 @@ struct FileDescriptorTable {
         if (fd >= MAX_FDS) return Syscall::EMFILE;
         if (fd >= capacity) resize(fd + 1);
 
-        table[fd] = { .file = table[oldFd].file, .close_on_exec = cloexec };
+        table[fd] = FileDescriptor{table[oldFd].file, cloexec};
         free_fds[fd/64] &= ~(1ull << (fd % 64));
         if (fd == next_fd) find_next();
 
@@ -575,22 +783,23 @@ struct FileDescriptorTable {
     void do_close(uint64_t fd) {
         ASSERT(!is_free(fd));
 
-        table[fd].file = nullptr;
+        table[fd] = FileDescriptor{}; // Cleanup runs asynchronously
 
         free_fds[fd/64] |= 1ull << (fd % 64);
     }
 
-    bool close(uint64_t fd) {
-        LockGuard g{lock};
-        if (fd >= capacity) return false;
-
-        if (is_free(fd)) return false;
-
-        do_close(fd);
-
-        find_next();
-
-        return true;
+    // Last descriptor waits for cleanup
+    sync<bool> close(uint64_t fd) {
+        StrongRef<OpenFile> last;
+        {
+            LockGuard g{lock};
+            if (fd >= capacity || is_free(fd)) co_return false;
+            last = table[fd].release_last();
+            free_fds[fd/64] |= 1ull << (fd % 64);
+            find_next();
+        }
+        if (last != nullptr) co_await last->close_cleanup();
+        co_return true;
     }
 
     void copy_from(FileDescriptorTable &parent) {
@@ -600,6 +809,8 @@ struct FileDescriptorTable {
         delete[] free_fds;
 
         capacity = parent.capacity;
+        soft_limit = parent.soft_limit;
+        hard_limit = parent.hard_limit;
         table = new FileDescriptor[capacity];
         free_fds = new uint64_t[chunks()];
         memset(free_fds, 0xFF, chunks() * sizeof(uint64_t));
@@ -616,41 +827,217 @@ struct FileDescriptorTable {
     }
 };
 
-/*
- * Ownership (no PCB↔TCB strong cycles):
- *
- * PCB
- *   - StrongRef<AddressSpace> as: owns the mm
- *   - WeakRef<PCB> self: upgrade for free_mm / mmap without StrongRef{this}
- *   - process_table: WeakRef (lookup only)
- *   - leader/tail: non-owning intrusive list
- *
- * TCB
- *   - StrongRef<PCB> process: thread keeps process alive
- *   - WeakRef<TCB> self: upgrade from raw TCB* (current_thread, list walk)
- *   - StrongRef<TCB> anchor: process membership pin; cleared in free_mm
- *   - StrongRef<TCB> queue_pin: held while on thread_queue
- *
- * CCB::current_thread stays a raw TCB* for assembly. Never leave a StrongRef
- * on the stack across bounce_to_yield_ / resume_user_ (those abandon the stack).
- * Blocking syscalls hold StrongRef in the finish_syscall coroutine frame.
- */
+class AudioOpenController {
+    struct Gate {
+        SpinLock lock;
+        bool busy = false;
+    };
+
+    StrongRef<Gate> gate_{new Gate};
+
+public:
+    AudioOpenController() = default;
+
+    AudioOpenController(const AudioOpenController &) = delete;
+    AudioOpenController &operator=(const AudioOpenController &) = delete;
+
+    static bool matches_path(const char *path) {
+        constexpr char device_path[] = "/dev/audio0";
+
+        for (uint64_t i = 0; i < sizeof(device_path); ++i) {
+            if (path[i] != device_path[i])
+                return false;
+        }
+
+        return true;
+    }
+    int64_t open_with_flags(FileDescriptorTable &table, uint64_t flags,
+                                                    StrongRef<AC97Driver> hardware = {}) {
+        if (flags & Syscall::O_DIRECTORY)
+            return Syscall::ENOTDIR;
+
+        const uint64_t access_mode = flags & 0b11;
+
+        if (access_mode != Syscall::O_WRONLY)
+            return Syscall::EINVAL;
+
+        constexpr uint64_t allowed_flags =
+                Syscall::O_WRONLY | Syscall::O_CLOEXEC | Syscall::O_NOFOLLOW;
+
+        if (flags & ~allowed_flags)
+            return Syscall::EINVAL;
+
+        return open(table, (flags & Syscall::O_CLOEXEC) != 0, hardware);
+    }
+
+    int64_t open(FileDescriptorTable &table, bool cloexec,
+                              StrongRef<AC97Driver> hardware = {}) {
+        auto gate = gate_;
+
+        {
+            LockGuard g{gate->lock};
+            if (gate->busy)
+                return Syscall::EBUSY;
+
+            gate->busy = true;
+        }
+
+        StrongRef<OpenFile> file{new AudioFile(
+                StrongRef<PlaybackState>{new PlaybackState}, hardware)};
+
+        file.free_hook([gate] {
+            LockGuard g{gate->lock};
+            ASSERT(gate->busy);
+            gate->busy = false;
+        });
+
+        return static_cast<int64_t>(table.open(file, cloexec));
+    }
+};
+
+// Stack-abandoning calls must not strand StrongRefs
 struct PCB {
     StrongRef<AddressSpace> const as{};
     WeakRef<PCB> self;
     uint64_t const pid;
     uint64_t ppid = 0;
     FileDescriptorTable fd_table;
+    SpinLock limit_lock;
+    uint64_t stack_soft = 8 * 1024 * 1024, stack_hard = 64 * 1024 * 1024;
+    uint64_t main_stack_base = 0, main_stack_top = 0;
+    uint32_t dumpable = 1;
+    static StrongRef<TCB> find_thread(uint64_t tid);
+    static StrongRef<PCB> find_process(uint64_t pid);
+    static uint64_t process_count();
 
-    struct SignalAction { uint64_t handler = 0, flags = 0, restorer = 0, mask = 0; };
-    static constexpr uint64_t SIGNALS = (1ull<<1)|(1ull<<6)|(1ull<<9)|(1ull<<10)|(1ull<<13)|(1ull<<14);
+    // signal action struct
+    // handler: the function to call when the signal is delivered
+    // flags: the flags for the signal
+    // restorer: where the handler returns to; it calls rt_sigreturn
+    // mask: signals also blocked while the handler runs
+    struct SignalAction { 
+        uint64_t handler = 0;
+        uint64_t flags = 0;
+        uint64_t restorer = 0;
+        uint64_t mask = 0;
+    };
+
+    // number of signals
+    static constexpr int NSIG = 65;
+
+    // SIG_DFL: default signal handler
+    // SIG_IGN: ignore signal
+    // SIGKILL: kill process
+    // SIGSTOP: stop process
+    static constexpr uint64_t SIG_DFL = 0;
+    static constexpr uint64_t SIG_IGN = 1;
+    static constexpr uint64_t SIGKILL = 9;
+    static constexpr uint64_t SIGSTOP = 19;
+
+    // get the bit for a signal
+    static constexpr uint64_t sig_bit(uint64_t sig) { return 1ull << (sig - 1); }
+
+    // check if a signal is valid
+    static constexpr bool valid_signal(uint64_t sig) { return sig >= 1 && sig < NSIG; }
+
+    // blockable signals
+    // (plain shifts: sig_bit can't be called here, the class isn't complete yet)
+    static constexpr uint64_t BLOCKABLE = ~((1ull << (SIGKILL - 1)) | (1ull << (SIGSTOP - 1)));
+
+    // default ignored signals: SIGCHLD, SIGURG, SIGWINCH, and, with no job
+    // control, SIGCONT and the stop signals
+    static constexpr uint64_t DEFAULT_IGNORED = (1ull << (17 - 1)) | (1ull << (18 - 1)) | (1ull << (19 - 1)) | (1ull << (20 - 1)) |
+                                                (1ull << (21 - 1)) | (1ull << (22 - 1)) | (1ull << (23 - 1)) | (1ull << (28 - 1));
+    
+    // caller holds signal_lock
+    bool ignores(uint64_t sig) const {
+        uint64_t handler = actions[sig].handler;
+        return handler == SIG_IGN || (handler == SIG_DFL && (DEFAULT_IGNORED & sig_bit(sig)));
+    }
+
+
+    // siginfo's si_code for signals that aren't faults
+    static constexpr int32_t SI_USER = 0;      // kill
+    static constexpr int32_t SI_KERNEL = 0x80; // the kernel (alarm)
+    static constexpr int32_t SI_TKILL = -6;    // tgkill, tkill
+
+    // who sent a pending signal, for its siginfo
+    struct SigSource {
+        uint32_t pid=0;
+        int32_t code = SI_USER;
+    };
+
+    // the kernel's first real-time signal (glibc keeps 32 and 33 for itself)
+    static constexpr uint64_t SIGRTMIN = 32;
+
+    // sigaltstacss ss_flags
+    static constexpr uint32_t SS_ONSTACK = 1, SS_DISABLE = 2;
+
+    // extra instances of real time signals already pending, oldest first
+    // when it's full more are dropped (linux RLIMIT_SIGPENDING)
+    struct SigQueue {
+        static constexpr uint32_t MAX = 32;
+
+        struct Entry {
+            uint32_t sig;
+            SigSource source;
+        };
+
+        Entry entries[MAX];
+
+        uint32_t count=0;
+
+        // removes the oldest instance of sig into source; false if none
+        bool take(uint64_t sig, SigSource &source) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (entries[i].sig != sig) continue;
+                // set the source and keep the queue
+                source = entries[i].source;
+                for (; i+1 < count; ++i) entries[i] = entries[i + 1];
+                --count;
+                return true;
+            }
+            return false;
+        }
+
+        // drops every instance of the signals in bits
+        void discard(uint64_t bits) {
+            uint32_t kept = 0;
+            // discard the signal from the queue
+            for (uint32_t i=0; i < count; ++i)
+                if (!(bits & sig_bit(entries[i].sig))) entries[kept++] = entries[i];
+            count = kept;
+        }
+    };
+
+    // adds sig to a pending set
+    // standard signals dont queue, real-time ones do
+    // caller holds signal_lock
+    static void queue_signal(uint64_t &pending_set, SigSource *sources, SigQueue &queue, uint64_t sig, SigSource source) {
+        // if the signal is not pending
+        // add it to the pending set and set the source
+        if (!(pending_set & sig_bit(sig))) {
+            sources[sig] = source;
+            pending_set |= sig_bit(sig);
+            // if signal is real time signal and queue not full
+        } else if (sig >= SIGRTMIN && queue.count < SigQueue::MAX) {
+            queue.entries[queue.count++] = {uint32_t(sig), source};
+        }
+    }
+
+    // signal_lock guards actions, the process pending set, sources and queue
+    // and every threads thread_pending, thread_source and thread_rt_queue
     SpinLock signal_lock;
-    SignalAction actions[16];
+    SignalAction actions[NSIG];
+    SigSource signal_source[NSIG]{};
+    SigQueue signal_rt_queue;
     uint64_t pending = 0, alarm_deadline = 0;
-    uint32_t signal_sender[16]{};
     uint32_t death_signal = 0;
     bool finished = false;
     static int64_t send_signal(int64_t pid, uint32_t sig, uint32_t sender);
+    // tgkill: sig to thread tid of process tgid only. 0, or ESRCH if there's
+    // no such live thread.
+    static int64_t send_thread_signal(int64_t tgid, int64_t tid, uint32_t sig, uint32_t sender);
     void terminate(uint32_t sig);
 
 private:
@@ -706,9 +1093,9 @@ private:
     SpinLock forkLock;
 public:
     sync<StrongRef<PCB>> fork(const UserContext &ctx);
-    sync<uint64_t> exec(TCB *t, StrongRef<Node> file, char **argv, char **envp);
+    sync<uint64_t> exec(TCB *t, StrongRef<Node> file, const char *path, char **argv, char **envp);
     sync<uint64_t> wait_child(uint64_t pid, bool &found);
-    sync<StrongRef<TCB>> create_thread(uint64_t stack_size);
+    sync<StrongRef<TCB>> create_thread();
     void finish(uint64_t exit_code);
 
     PCB(const PCB &) = delete;
@@ -732,11 +1119,36 @@ void drop_to_kernel_cr3();
 
 constexpr uint64_t USER_FLAGS = 0xCD5;
 constexpr uint64_t FORCED_FLAGS = 0x202;
-constexpr uint64_t PROCESS_STACK_SIZE = 64 * 1024;
+constexpr uint64_t PROCESS_STACK_SIZE = 8 * 1024 * 1024;
+constexpr uint64_t MAX_STACK_SIZE = 64 * 1024 * 1024;
 
 void free_strings(char **v);
-sync<void> sleep_until(uint64_t deadline);
+sync<int64_t> sleep_until(uint64_t deadline);
 void poll_sleepers();
+
+// a CPU fault delivered as a signal
+struct FaultInfo {
+    int sig = 0;          // 0: not a fault
+    int code = 0;         // si_code
+    uintptr_t addr = 0;   // si_addr and CR2
+    uint64_t trapno = 0;  // the exception vector
+    uint64_t err = 0;     // the exception error code
+};
+
+// fire only queues work, without locks.
+// Reinsert afterward, rechecking lazy deadlines.
+struct TimerNode {
+    uint64_t deadline = 0;
+    TimerNode *next = nullptr;
+    bool queued = false;
+    virtual void fire() = 0;
+protected:
+    ~TimerNode() = default;
+};
+void timer_insert(TimerNode *n, uint64_t deadline);
+bool timer_move(TimerNode *n, uint64_t deadline); // False if not queued
+bool timer_remove(TimerNode *n); // Retain node if already firing
+void poll_timers(); // Fire expired TimerNodes
 
 struct TCB {
     static SpinLock tid_lock;
@@ -766,48 +1178,93 @@ struct TCB {
     uint64_t clear_tid_addr = 0;
     sync<void> clear_tid();
     uint64_t blocked_signals = 0, signal_frame = 0;
-    bool deliver_signal(int forced = 0, uintptr_t address = 0, int code = 0);
+    
+    // signals sent to this thread only (tgkill) 
+    // process->signal_lock guards both
+    uint64_t thread_pending = 0;
+    PCB::SigSource thread_source[PCB::NSIG]{};
+    PCB::SigQueue thread_rt_queue;
+
+    // removes next unblocked
+    // not ignored signal from thread_pending
+    // from process->pending; 0 if none
+    // caller holds process->signal_lock
+    int take_pending(PCB::SigSource &source);
+
+    // sigaltstack's stack; flags: SS_DISABLE, or 0 when there is one
+    // only this thread changes it
+    struct { uint64_t sp = 0, size = 0; uint32_t flags = 2;} altstack;
+
+    // ss_flags for user stack pointer sp: SS_DISABLE, SS_ONSTACK or 0
+    uint32_t altstack_flags(uint64_t sp) const {
+        if (altstack.size == 0) return PCB::SS_DISABLE;
+        return sp > altstack.sp && sp - altstack.sp <= altstack.size ? PCB::SS_ONSTACK : 0;
+    }
+
+    struct FutexRestart {
+        uint64_t deadline = UINT64_MAX, instruction = 0;
+        uint64_t address = 0, operation = 0, value = 0, timeout = 0, bits = 0;
+        bool active = false;
+    } futex_restart;
+    uint64_t syscall_deadline = UINT64_MAX;
+    uint64_t syscall_number = 0;
+    bool syscall_restartable = false;
+    uint32_t no_new_privs = 0;
+    char name[16] = "init";
+    void interrupt_wait();
+    uint64_t saved_wait_mask = 0;
+    bool restore_wait_mask = false;
+    bool signal_pending();
+    bool deliver_signal(const FaultInfo &fault = {});
+
     bool restore_signal();
 
-    // Only stacks allocated by setup_stack are kernel-owned. clone3 stacks
-    // are caller-owned and must not be unmapped by the thread-exit path.
-    uint64_t stack_base = 0, stack_size = 0;
+    // Never unmap caller-owned clone3 stacks
+    uint64_t stack_base = 0, stack_size = 0, guard_size = 0;
 
     TCB(StrongRef<PCB> process, uint64_t tid)
         : tid(tid), process(process) {
         context.rflags = FORCED_FLAGS;
     }
 
-    sync<bool> setup_stack(uint64_t stack_size) {
+    sync<bool> setup_stack(uint64_t stack_size, int prot = VMM::PROT_READ | VMM::PROT_WRITE) {
         CCB::current()->current_thread = this;
 
+        bool main = process->leader == nullptr || process->leader == this;
+        if (main) stack_size = MAX_STACK_SIZE;
         this->stack_size = stack_size;
-        stack_base = (uintptr_t)co_await VMM::mmap(
-            (void*)(0x700000000000ull - tid * 0x100000ull), stack_size, VMM::PROT_READ | VMM::PROT_WRITE,
-            VMM::MAP_PRIVATE | VMM::MAP_ANONYMOUS, {}, 0);
-        if ((void *)stack_base == VMM::MAP_FAILED) co_return false;
+        this->guard_size = FRAME_SIZE;
 
+        // aslr: slide stack down rand num of pages (>=256mb)
+        uint64_t slide = 0;
+        slide = ELF::randomSlide(0x10000);
+        void *hint = (void*)(0x700000000000ull - tid * (MAX_STACK_SIZE + FRAME_SIZE) - slide);
+
+        // reserve guard + stack as PROT_NONE, then open up everything above the guard page
+        auto reservation = (uintptr_t)co_await VMM::mmap(
+            hint, guard_size + stack_size, VMM::PROT_NONE,
+            VMM::MAP_PRIVATE | VMM::MAP_ANONYMOUS, {}, 0);
+        if ((void *)reservation == VMM::MAP_FAILED) co_return false;
+
+        stack_base = reservation + guard_size;
+        void *mapped = co_await VMM::mmap((void*)stack_base, stack_size, prot,
+            VMM::MAP_PRIVATE | VMM::MAP_ANONYMOUS | VMM::MAP_FIXED | (main ? VMM::MAP_KERNEL_STACK : 0), {}, 0);
+        if (mapped != (void*)stack_base) {
+            co_await VMM::munmap((void*)reservation, guard_size + stack_size);
+            co_return false;
+        }
         uintptr_t stack_top = (stack_base + stack_size) & ~uintptr_t(15);
+        if (main) {
+            LockGuard g{process->limit_lock};
+            process->main_stack_base = stack_base;
+            process->main_stack_top = stack_top;
+        }
         context.rsp = stack_top;
         co_return true;
     }
 
     TCB(StrongRef<PCB> process, const UserContext &parent_ctx, uint64_t tid)
         : context(parent_ctx), tid(tid), process(process) {}
-
-    sync<void> load_and_enter(StrongRef<Node> file) {
-        CCB::current()->current_thread = this; // all memory operations should operate with this thread
-        context.rip = co_await ELF::load(file);
-        constexpr char name[] = "/sbin/init";
-        uintptr_t arg = context.rsp - sizeof(name);
-        memcpy((void*)arg, name, sizeof(name));
-        // argc, argv[0], NULL, envp NULL, AT_NULL.
-        uint64_t *sp = (uint64_t*)((arg - 6 * sizeof(uint64_t)) & ~uintptr_t(15));
-        for (int i = 0; i < 6; i++) sp[i] = 0;
-        sp[0] = 1;
-        sp[1] = arg;
-        context.rsp = (uintptr_t)sp;
-    }
 
     [[noreturn]] void resume();
 };

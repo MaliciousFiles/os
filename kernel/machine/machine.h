@@ -39,8 +39,10 @@ extern "C" std::uint64_t get_cr4();
 extern "C" std::uint64_t set_cr4(std::uint64_t val);
 
 extern "C" std::uint8_t inb(std::uint16_t port);
+extern "C" std::uint16_t inw(std::uint16_t port);
 extern "C" std::uint32_t inl(std::uint16_t port);
 extern "C" void outb(std::uint16_t port, std::uint8_t val);
+extern "C" void outw(std::uint16_t port, std::uint16_t val);
 extern "C" void outl(std::uint16_t port, std::uint32_t val);
 
 extern "C" void enable_sse();
@@ -115,6 +117,10 @@ extern "C" void killHandler_();
 constexpr uint8_t TIMER_VECTOR = 53;
 extern "C" void timerHandler_();
 extern "C" void syscallHandler_();
+
+extern "C" void ac97Handler_();
+
+
 
 static inline uint64_t rdtsc() {
   uint32_t eax, edx;

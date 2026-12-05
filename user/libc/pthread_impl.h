@@ -17,15 +17,11 @@
 
 #include <stddef.h>
 
-// A thread, what pthread_t points to. The FS base of every thread points to
-// its own (pthread_self, errno): CLONE_SETTLS for the ones pthread_create
-// makes, crt0 for the main thread.
 struct pthread {
   void *(*start)(void *);
   void *arg;
   void *value; // its result
-  // The kernel puts the tid here before the thread runs (PARENT_SETTID) and
-  // sets it to 0 when the thread is gone (CHILD_CLEARTID)
+  // Kernel clears tid on thread exit
   int tid;
   void *stack;
   int err; // its errno
@@ -37,6 +33,5 @@ extern struct pthread __main_thread;
 // System call n, the kernel's raw result (-errno for a failure)
 long __syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5);
 
-// A raw system call result the libc way: a failure (-4095 .. -1, like
-// Linux) sets errno and becomes -1
+// Convert negative errno to libc result
 long __syscall_result(long result);

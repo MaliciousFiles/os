@@ -17,9 +17,6 @@
 #include "async/async.h"
 #include "async/sync.h"
 
-// QEMU's ivshmem device: its PCI ids and the BAR holding the shared memory.
-//   Q: Where else can you see these ids? (try info pci in the QEMU monitor)
-//   Q: What would happen if two ivshmem devices were attached?
 constexpr uint16_t IVSHMEM_VENDOR_ID = 0x1AF4;
 constexpr uint16_t IVSHMEM_DEVICE_ID = 0x1110;
 constexpr uint32_t IVSHMEM_MEMORY_BAR = 2;

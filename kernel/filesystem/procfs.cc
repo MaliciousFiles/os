@@ -159,7 +159,8 @@ public:
     } path;
     {
       auto mapping = co_await p->as->vma_list_lock;
-      for (auto *area = p->as->memory_areas; area != nullptr; area = area->next) {
+      impl::AddressSpace *as = p->as.operator->();
+      for (auto *area = VMM::vma_first(as); area != nullptr; area = VMM::vma_next(as, area)) {
         if (area->free) continue;
         text.hex(area->base << LOG_FRAME_SIZE, 8);
         text.add("-");

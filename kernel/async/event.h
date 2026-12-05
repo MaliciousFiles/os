@@ -3,9 +3,8 @@
 #include "lib/handle_queue.h"
 #include "spin_lock.h"
 
-// Condition variable: the caller holds the same lock for checking its
-// predicate, waiting, and triggering. Waiting releases it and resumes with
-// it reacquired, so a surrounding LockGuard works across the co_await.
+// Check, wait, and trigger under one lock.
+// Wait releases and reacquires that lock.
 class Event {
   HandleQueue<NoLock> waiting;
 

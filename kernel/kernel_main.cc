@@ -11,14 +11,7 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
-/*
- * The kernel's own kernel_main: runs /sbin/init from the ramdisk in an
- * address space of its own, prints its exit code ("init exited: N"), and
- * shuts down once it (every thread of it) is done.
- *
- * Weak: a test with a kernel_main of its own (a kernel-side test) replaces
- * it.
- */
+// Kernel-side tests may override this entry
 
 #include "async/async.h"
 #include "lib/debug.h"
@@ -29,19 +22,28 @@
 #include "io/devices.h"
 #include "machine/machine.h"
 #include "structures/pcb.h"
-#include "structures/elf.h"
 #include "lib/print.h"
 #include "filesystem/ramdisk.h"
 #include "lib/shared.h"
 #include "filesystem/vfs.h"
 #include "filesystem/procfs.h"
+#include "io/ps2.h"
+#include "machine/ioapic.h"
 
-namespace impl { StrongRef<Ext2> fs; }
+#include "net/virtio_driver.h"
+
+namespace impl { StrongRef<Ext2> fs; StrongRef<AC97Driver> ac97; }
 
 using namespace impl;
 
 async<void> kernel_main() {
+    IOAPIC::init(PA{IOAPIC::Q35_BASE}, 0);
+    PS2::start_interrupts();
+    ac97 = StrongRef<AC97Driver>::make();
+    const bool audio_ready = co_await ac97->initialize();
+
     StrongRef<BlockIO> ide{new RamDisk(0)};
+    Net::virtio_net_init();
     fs = co_await Ext2::mount(ide);
     vfs::init();
     devices::init();
@@ -49,7 +51,7 @@ async<void> kernel_main() {
 
     if ((co_await fs->find(fs->root, "tmp")).error == Syscall::ENOENT) {
         char tmp[] = "tmp";
-        auto made = co_await fs->create(fs->root, tmp, 01777, true, Ext2Inode::Directory);
+        auto made = co_await fs->create(fs->root, tmp, 01777, Ext2Inode::Directory, true);
         if (made.error != 0) KPRINT("no /tmp: error ?\n", Dec(-made.error));
     }
 
@@ -58,6 +60,9 @@ async<void> kernel_main() {
 
     StrongRef<TCB> thread = co_await PCB::create(init, PROCESS_STACK_SIZE);
     ASSERT(thread != nullptr);
+    // create leaves init as this core's thread; kernel_main's own waits
+    // (e.g. the AC97 drain after init exits) must not be owned by it
+    CCB::current()->current_thread = nullptr;
     StrongRef<PCB> process = thread->process;
     ASSERT(process != nullptr);
 
@@ -74,5 +79,15 @@ async<void> kernel_main() {
 
     KPRINT("init exited: ?\n", Dec(exit_code));
     co_await fs->flush();
+
+    if (audio_ready) {
+        if (co_await ac97->drainDMA()) {
+            if (ac97->completion_count() != 0)
+                co_await impl::sleep_until(rdtsc() + Sys::tsc_hz / 10);
+        } else {
+            KPRINT("AC97: DMA did not drain before shutdown\n");
+        }
+    }
+
     mark_system_done();
 }

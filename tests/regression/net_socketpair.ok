@@ -1,0 +1,38 @@
+ok   socket: unknown family
+ok   socket: unknown type flag
+ok   socketpair
+ok   write 0->1
+ok   read 0->1
+ok   send 1->0
+ok   recv MSG_PEEK
+ok   recv after peek
+ok   recv MSG_DONTWAIT: EAGAIN
+ok   F_GETFL: O_RDWR, blocking
+ok   F_SETFL O_NONBLOCK
+ok   F_GETFL: O_NONBLOCK
+ok   nonblocking read: EAGAIN
+ok   F_GETFD: 0
+ok   F_SETFD FD_CLOEXEC
+ok   send until full: EAGAIN
+ok   drain gets every byte
+ok   blocking read wakes up
+ok   SO_TYPE
+ok   set SO_KEEPALIVE
+ok   get SO_KEEPALIVE
+ok   getsockname: unnamed AF_UNIX
+ok   getpeername
+ok   send on a non-socket: ENOTSOCK
+ok   sendto with an address: EISCONN
+ok   listen: EINVAL
+ok   accept: EINVAL
+ok   shutdown SHUT_WR
+ok   peer reads end of stream
+ok   other direction still works
+ok   send after SHUT_WR: EPIPE
+ok   close one end
+ok   recv after peer closed: end of stream
+ok   close the other end
+ok   socketpair NONBLOCK|CLOEXEC
+ok   SOCK_NONBLOCK read: EAGAIN
+ok   SOCK_CLOEXEC
+done

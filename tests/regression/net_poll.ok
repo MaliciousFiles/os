@@ -1,0 +1,37 @@
+ok   poll ignores negative fds and reports invalid fds
+ok   eventfd and epoll creation flags
+ok   epoll validation
+ok   empty epoll has no events
+ok   edge notification and user data
+ok   edge notification is not repeated without a transition
+ok   drain and refill produces a new edge
+ok   one-shot disables until MOD rearms
+ok   eventfd accumulates its counter
+ok   eventfd overflow is bounded
+ok   full eventfd readiness and drain
+ok   epoll DEL accepts NULL and validates membership
+ok   eventfd semaphore reads one at a time
+ok   epoll_pwait2 timespec and temporary signal mask
+ok   pipe2 flags
+ok   epoll registration does not hold a pipe endpoint open
+ok   last writer close delivers pipe EOF
+ok   timerfd arms a relative timer
+ok   timerfd poll wakeup and expiration count
+ok   one-shot timerfd drains and disarms
+ok   periodic timerfd fires
+ok   timerfd can be cancelled
+ok   abstract Unix listener
+ok   named Unix connect and listener readiness
+ok   accepted Unix child survives listener close
+ok   named Unix stream data and half-close
+ok   accepted Unix local name preserved
+ok   pathname Unix listener
+ok   named Unix connect and listener readiness
+ok   accepted Unix child survives listener close
+ok   named Unix stream data and half-close
+ok   accepted Unix local name preserved
+ok   UDP batch receiver
+ok   sendmmsg gathers iovecs and preserves datagrams
+ok   recvmmsg receives ordered datagrams
+ok   recvmmsg timeout returns an empty batch
+done

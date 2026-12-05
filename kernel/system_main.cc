@@ -18,11 +18,14 @@
 #include "lib/heap.h"
 #include "structures/idt.h"
 #include "machine/limine++.h"
+#include "io/framebuffer.h"
 #include "lib/print.h"
 #include "structures/tlb.h"
 #include "memory/vmm.h"
 #include "machine/x86_64.h"
+#include "machine/random.h"
 #include <cstdint>
+#include "io/ps2.h"
 
 using namespace limine;
 
@@ -36,7 +39,7 @@ char the_heap[6 * 1024 * 1024];
 [[gnu::section(".limine_requests")]] constexpr volatile MultiProcessor mp{};
 [[gnu::section(".limine_requests")]] constexpr volatile HHDM limine_hhdm{};
 [[gnu::section(".limine_requests")]] constexpr volatile DateAtBoot limine_date{};
-
+[[gnu::section(".limine_requests")]] constexpr volatile Framebuffer limine_framebuffer{};
 uint64_t Sys::core_count = 0;
 volatile bool Sys::bootstraping = true;
 uint64_t Sys::start_tsc = 0;
@@ -85,13 +88,8 @@ extern "C" [[noreturn]] void system_main(void) {
 
   using namespace Sys;
 
-  // Make sure we were loaded by a limine-compliant bootloader that supports the
-  // base revision we require
   ASSERT(base_revision.supported());
 
-  ///////////////////////////////////////////////////////////
-  // Check supported CPU features and enable required ones //
-  ///////////////////////////////////////////////////////////
 
   Features features{};
   features.dump();
@@ -103,8 +101,32 @@ extern "C" [[noreturn]] void system_main(void) {
   CR4().dump();
 
   start_tsc = rdtsc();
+  random_seed(start_tsc);
 
   Sys::hhdm_offset = limine_hhdm.response->offset;
+
+  auto *fb_response = limine_framebuffer.response;
+  if (fb_response != nullptr && fb_response->framebuffer_count > 0 &&
+      fb_response->framebuffers != nullptr &&
+      fb_response->framebuffers[0] != nullptr) {
+    auto *fb = fb_response->framebuffers[0];
+    KPRINT("framebuffer address=? width=? height=? pitch=? bpp=? hhdm=?\n",
+           fb->address, Dec(fb->width), Dec(fb->height), Dec(fb->pitch),
+           Dec(fb->bpp), limine_hhdm.response->offset);
+    if (Graphics::init(fb) && fb->address != nullptr && fb->width > 0 &&
+        fb->height > 0 && fb->pitch % 4 == 0 &&
+        fb->width <= fb->pitch / 4 && fb->bpp == 32 &&
+        fb->memory_model == LIMINE_FRAMEBUFFER_RGB &&
+        fb->red_mask_size == 8 && fb->red_mask_shift == 16 &&
+        fb->green_mask_size == 8 && fb->green_mask_shift == 8 &&
+        fb->blue_mask_size == 8 && fb->blue_mask_shift == 0) {
+      KPRINT("framebuffer initialized\n");
+    } else {
+      KPRINT("unsupported framebuffer format\n");
+    }
+  } else {
+    KPRINT("no framebuffer provided by Limine\n");
+  }
 
   ASSERT(limine_date.response);
   boot_unix_time = limine_date.response->timestamp;
@@ -112,44 +134,26 @@ extern "C" [[noreturn]] void system_main(void) {
   quantum_ticks = calibrate_apic();
   KPRINT("tsc ? Hz, boot time ?\n", Dec(tsc_hz), Dec(uint64_t(boot_unix_time)));
 
-  ///////////////////////////
-  // Initialize Global IDT //
-  ///////////////////////////
 
   IDT::init_system();
 
-  ////////////////////////////////////////
-  // Initialize the TLB shootdown logic //
-  ////////////////////////////////////////
 
   TLB::init_system();
 
-  ////////////////////
-  // Initialize VMM //
-  ////////////////////
 
   VMM::init_system();
 
-  ///////////////////////////
-  // Initialize core count //
-  ///////////////////////////
 
   ASSERT(mp.response);
 
   core_count = mp.response->cpu_count;
-  // Need x2apic support to be available and enabled. This allows access
-  // to the local APIC registers using MSRs instead of MMIO.
   ASSERT(mp.response->flags & LIMINE_MP_RESPONSE_X86_64_X2APIC);
 
-  ////////////////////////////////
-  // Initialize the kernel heap //
-  ////////////////////////////////
 
   heap::init(uintptr_t(the_heap), sizeof(the_heap));
 
-  ///////////////////////////////////////////////////////////////////////////
-  // Run global initializers -- has to be done after initializing the heap //
-  ///////////////////////////////////////////////////////////////////////////
+  PS2::init();
+  // Global constructors need the heap
 
   KPRINT("_init_array_start:? _init_array_end:?\n", &_init_array_start,
          &_init_array_end);
@@ -159,9 +163,6 @@ extern "C" [[noreturn]] void system_main(void) {
     (*((&_init_array_start)[i]))();
   }
 
-  /////////////////////////
-  // Wake up other cores //
-  /////////////////////////
 
   KPRINT("has ? cores, flags=?, bsp_lapic_id=?\n", Dec(core_count),
          mp.response->flags, mp.response->bsp_lapic_id);

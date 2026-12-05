@@ -177,8 +177,7 @@ public:
     middle = nullptr;
     return *this;
   }
-  // Take the new reference before dropping the old one: dropping it might
-  // destroy the object that holds rhs.
+  // Dropping old reference may destroy rhs
   StrongRef &operator=(const WeakRef<T> &rhs) {
     M *m = add_strong(rhs.middle);
     remove_strong(middle);
