@@ -138,12 +138,12 @@ int64_t SocketFile::getsockopt(int level, int name, uint8_t *value, uint32_t &le
 }
 
 // Syscalls bypass these kernel-only wrappers
-sync<uint64_t> SocketFile::read(char *buf, uint64_t len) {
+sync<int64_t> SocketFile::read(char *buf, uint64_t len) {
   if (len > IoBuffer::MAX) len = IoBuffer::MAX;
   IoBuffer data{len};
   int64_t n = co_await recvfrom(data, len, is_nonblocking() ? MSG_DONTWAIT : 0, nullptr);
   if (n > 0) data.read(0, buf, uint64_t(n) < len ? uint64_t(n) : len);
-  co_return uint64_t(n);
+  co_return n;
 }
 
 void SocketFile::signal_pipe(int flags) {
@@ -152,13 +152,13 @@ void SocketFile::signal_pipe(int flags) {
   if (t && t->process != nullptr) impl::PCB::send_signal(t->process->pid, 13, t->process->pid);
 }
 
-sync<uint64_t> SocketFile::write(char *buf, uint64_t len) {
+sync<int64_t> SocketFile::write(const char *buf, uint64_t len) {
   if (len > IoBuffer::MAX) len = IoBuffer::MAX;
   IoBuffer data{len};
   data.write(0, buf, len);
   int64_t result = co_await sendto(data, len, is_nonblocking() ? MSG_DONTWAIT : 0, nullptr);
   if (result == Syscall::EPIPE) signal_pipe(0);
-  co_return uint64_t(result);
+  co_return result;
 }
 
 void register_socket_type(int domain, int type, CreateSocket create, CreateSocketPair create_pair) {

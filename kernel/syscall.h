@@ -22,8 +22,10 @@ constexpr uint64_t READ = 0;         // read(fd, buf, len), files and console
 constexpr uint64_t WRITE = 1;        // write(fd, buf, len), to the console
 constexpr uint64_t OPEN = 2;         // open(path, flags, mode)
 constexpr uint64_t CLOSE = 3;        // close(fd)
-constexpr uint64_t POLL = 7;
+constexpr uint64_t STAT = 4;
 constexpr uint64_t FSTAT = 5;        // fstat(fd, statbuf)
+constexpr uint64_t LSTAT = 6;
+constexpr uint64_t POLL = 7;
 constexpr uint64_t LSEEK = 8;        // lseek(fd, offset, whence)
 constexpr uint64_t MMAP = 9;
 constexpr uint64_t MUNMAP = 11;      // munmap(addr, length)
@@ -35,6 +37,16 @@ constexpr uint64_t RT_SIGRETURN = 15;
 constexpr uint64_t IOCTL = 16;
 constexpr uint64_t PREAD64 = 17; // pread64(fd, buf, len, offset)
 constexpr uint64_t WRITEV = 20;
+constexpr uint64_t ACCESS = 21;
+constexpr uint64_t DUP = 32;
+constexpr uint64_t FLOCK = 73;
+constexpr uint64_t TRUNCATE = 76;
+constexpr uint64_t FCHDIR = 81;
+constexpr uint64_t STATFS = 137;
+constexpr uint64_t FSTATFS = 138;
+constexpr uint64_t DUP2 = 33;
+constexpr uint64_t FSYNC = 74;
+constexpr uint64_t FTRUNCATE = 77;
 constexpr uint64_t NANOSLEEP = 35;
 constexpr uint64_t ALARM = 37;
 constexpr uint64_t KILL = 62;
@@ -63,10 +75,16 @@ constexpr uint64_t EXIT = 60;        // exit(code), the calling thread
 constexpr uint64_t WAIT4 = 61;
 constexpr uint64_t GETCWD = 79;      // getcwd(buf, size), returns bytes including NUL
 constexpr uint64_t CHDIR = 80;       // chdir(path)
+constexpr uint64_t RENAME = 82;
+constexpr uint64_t MKDIR = 83;
+constexpr uint64_t RMDIR = 84;
+constexpr uint64_t UNLINK = 87;
+constexpr uint64_t READLINK = 89;
 constexpr uint64_t GETPPID = 110;    // getppid()
 constexpr uint64_t REBOOT = 169;
 constexpr uint64_t GETTID = 186;     // gettid()
 constexpr uint64_t FUTEX = 202;      // futex(uaddr, op, val, timeout, uaddr2, val3)
+constexpr uint64_t GETDENTS64 = 217;
 constexpr uint64_t EXIT_GROUP = 231; // exit_group(code), the whole process
 constexpr uint64_t EPOLL_WAIT = 232;
 constexpr uint64_t EPOLL_CTL = 233;
@@ -84,6 +102,15 @@ constexpr uint64_t NEWFSTATAT = 262; // newfstatat(dirfd, path, statbuf, flags)
 constexpr uint64_t DUP3 = 292;       // dup3(oldFd, newFd, flags)
 constexpr uint64_t PIPE2 = 293;      // pipe2(pipefd[2], flags)
 constexpr uint64_t EXECVEAT = 322;
+constexpr uint64_t MKDIRAT = 258;
+constexpr uint64_t UNLINKAT = 263;
+constexpr uint64_t RENAMEAT = 264;
+constexpr uint64_t READLINKAT = 267;
+constexpr uint64_t FACCESSAT = 269;
+constexpr uint64_t RENAMEAT2 = 316;
+constexpr uint64_t GETRANDOM = 318;
+constexpr uint64_t STATX = 332;
+constexpr uint64_t FACCESSAT2 = 439;
 constexpr uint64_t CLONE3 = 435;     // clone3(args, size), threads only
 constexpr uint64_t MPROTECT = 10;
 constexpr uint64_t GRAPHICS_FILL = 1000; // test: fill the active framebuffer
@@ -129,6 +156,13 @@ constexpr uint64_t O_DIRECTORY  = 00200000;
 constexpr uint64_t O_NOFOLLOW   = 00400000;
 constexpr uint64_t O_NOATIME    = 01000000;
 constexpr uint64_t O_CLOEXEC    = 02000000;
+constexpr uint64_t O_PATH       = 010000000;
+constexpr uint64_t O_ASYNC      = 00020000;
+constexpr uint64_t O_ACCMODE    = 00000003;
+
+constexpr uint64_t O_STATUS_FLAGS = O_APPEND | O_NONBLOCK | O_NOATIME | O_DIRECT | O_ASYNC;
+
+constexpr uint64_t F_DUPFD = 0;
 constexpr uint64_t EFD_CLOEXEC  = 02000000;
 constexpr uint64_t EPOLL_CTL_ADD = 1;
 constexpr uint64_t EPOLL_CTL_REMOVE = 2;
@@ -138,12 +172,57 @@ constexpr uint64_t F_GETFD = 1;
 constexpr uint64_t F_SETFD = 2;
 constexpr uint64_t F_GETFL = 3;
 constexpr uint64_t F_SETFL = 4;
+constexpr uint64_t F_GETLK = 5;
+constexpr uint64_t F_SETLK = 6;
+constexpr uint64_t F_SETLKW = 7;
+constexpr uint64_t F_OFD_GETLK = 36;
+constexpr uint64_t F_OFD_SETLK = 37;
+constexpr uint64_t F_OFD_SETLKW = 38;
+constexpr uint64_t F_DUPFD_CLOEXEC = 1030;
 constexpr uint64_t FD_CLOEXEC = 1;
+constexpr int16_t F_RDLCK = 0;
+constexpr int16_t F_WRLCK = 1;
+constexpr int16_t F_UNLCK = 2;
+
+constexpr uint64_t TCGETS = 0x5401;
+constexpr uint64_t TCSETS = 0x5402;
+constexpr uint64_t TCSETSW = 0x5403;
+constexpr uint64_t TCSETSF = 0x5404;
+constexpr uint64_t TIOCGWINSZ = 0x5413;
+constexpr uint64_t FIONREAD = 0x541B;
+constexpr uint64_t FIONBIO = 0x5421;
+constexpr uint64_t FIONCLEX = 0x5450;
+constexpr uint64_t FIOCLEX = 0x5451;
+constexpr uint64_t FIOASYNC = 0x5452;
+
+constexpr uint32_t S_IFMT = 0170000;
+constexpr uint32_t S_IFSOCK = 0140000;
+constexpr uint32_t S_IFLNK = 0120000;
+constexpr uint32_t S_IFREG = 0100000;
+constexpr uint32_t S_IFBLK = 0060000;
+constexpr uint32_t S_IFDIR = 0040000;
+constexpr uint32_t S_IFCHR = 0020000;
+constexpr uint32_t S_IFIFO = 0010000;
 
 // openat/execveat's flags (Linux's values)
 constexpr uint64_t AT_FDCWD = -100;
 constexpr uint64_t AT_SYMLINK_NOFOLLOW = 0x100;
+constexpr uint64_t AT_REMOVEDIR = 0x200;
+constexpr uint64_t AT_EACCESS = 0x200;
+
+constexpr uint64_t GRND_NONBLOCK = 1;
+constexpr uint64_t GRND_RANDOM = 2;
+constexpr uint64_t GRND_INSECURE = 4;
+
+constexpr uint64_t LOCK_SH = 1;
+constexpr uint64_t LOCK_EX = 2;
+constexpr uint64_t LOCK_NB = 4;
+constexpr uint64_t LOCK_UN = 8;
+
+constexpr uint64_t RENAME_NOREPLACE = 1;
+constexpr uint64_t AT_NO_AUTOMOUNT = 0x800;
 constexpr uint64_t AT_EMPTY_PATH = 0x1000;
+constexpr uint64_t AT_STATX_SYNC_TYPE = 0x6000;
 
 constexpr uint32_t FUTEX_WAIT = 0;
 constexpr uint32_t FUTEX_WAKE = 1;
@@ -168,6 +247,7 @@ constexpr uint64_t CLONE_CHILD_CLEARTID = 0x200000;
 constexpr int64_t EPERM = -1;
 constexpr int64_t ENOENT = -2;
 constexpr int64_t ESRCH = -3;
+constexpr int64_t ENXIO = -6;
 constexpr int64_t EIO = -5;
 constexpr int64_t E2BIG = -7;
 constexpr int64_t ENOEXEC = -8;
@@ -180,11 +260,13 @@ constexpr int64_t EACCES = -13;
 constexpr int64_t EFAULT = -14;
 constexpr int64_t EBUSY = -16;
 constexpr int64_t EEXIST = -17;
+constexpr int64_t EXDEV = -18;
 constexpr int64_t ENODEV = -19;
 constexpr int64_t ENOTDIR = -20;
 constexpr int64_t EISDIR = -21;
 constexpr int64_t EINVAL = -22;
 constexpr int64_t EMFILE = -24;
+constexpr int64_t EFBIG = -27;
 constexpr int64_t ENOSPC = -28;
 constexpr int64_t ESPIPE = -29;
 constexpr int64_t EPIPE = -32;
@@ -192,6 +274,7 @@ constexpr int64_t EDOM = -33;
 constexpr int64_t ERANGE = -34;
 constexpr int64_t ENAMETOOLONG = -36;
 constexpr int64_t ENOSYS = -38;
+constexpr int64_t ENOTEMPTY = -39;
 constexpr int64_t ELOOP = -40;
 constexpr int64_t EOVERFLOW = -75;
 constexpr int64_t ELIBBAD = -80;
@@ -222,5 +305,9 @@ constexpr uint64_t RUSAGE_STRUCT_SIZE = 152;
 
 // Called on each core, after CCB::init_core and with EFER.SCE set
 extern void init_core();
+
+extern bool user_range(uintptr_t start, uint64_t len);
+extern bool copy_from_user(void *dst, const void *usrc, uint64_t len);
+extern bool copy_to_user(void *udst, const void *src, uint64_t len);
 
 } // namespace Syscall

@@ -145,7 +145,9 @@ public:
     StrongRef<Node> node;
     if (normalized.bytes[2]) {
       auto *t = impl::CCB::current()->current_thread;
-      auto result = co_await impl::fs->create(t->process->get_cwd(), (char *)normalized.bytes + 2,
+      auto cwd = t->process->get_cwd().node;
+      if (cwd == nullptr) co_return Syscall::EACCES;
+      auto result = co_await impl::fs->create(cwd, (char *)normalized.bytes + 2,
                                              0777, Ext2Inode::UnixSocket, true);
       if (result.error) co_return result.error == Syscall::EEXIST ? Syscall::EADDRINUSE : result.error;
       node = result.file;
@@ -174,7 +176,9 @@ public:
     StrongRef<Node> node;
     if (normalized.bytes[2]) {
       auto *t = impl::CCB::current()->current_thread;
-      auto result = co_await impl::fs->find(t->process->get_cwd(), (char *)normalized.bytes + 2);
+      auto cwd = t->process->get_cwd().node;
+      if (cwd == nullptr) co_return Syscall::ECONNREFUSED;
+      auto result = co_await impl::fs->find(cwd, (char *)normalized.bytes + 2);
       if (result.error) co_return result.error;
       if (((co_await result.file->inode.readonly()).data().mode & 0xF000) != Ext2Inode::UnixSocket)
         co_return Syscall::ECONNREFUSED;

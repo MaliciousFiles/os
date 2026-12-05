@@ -21,6 +21,10 @@ namespace Console {
 
 extern sync<char> getch();
 
+extern sync<int> try_getch();
+
+extern bool readable();
+
 extern sync<void> write(const char *chars, std::size_t n);
 
 inline sync<void> putch(const char ch) { co_await write(&ch, 1); }

@@ -343,6 +343,14 @@ sync<int64_t> dispatch(TCB *t) {
 
 sync<int64_t> socket_syscall(TCB *t) { co_return co_await dispatch(t); }
 
+sync<int64_t> SocketFile::read_user(char *ubuf, uint64_t len) {
+  co_return co_await receive(this, ubuf, len, 0, nullptr);
+}
+
+sync<int64_t> SocketFile::write_user(const char *ubuf, uint64_t len) {
+  co_return co_await send(this, ubuf, len, 0, nullptr);
+}
+
 sync<int64_t> socket_read(StrongRef<OpenFile> file, char *user_buf, uint64_t len) {
   co_return co_await receive(SocketFile::from(file.operator->()), user_buf, len, 0, nullptr);
 }

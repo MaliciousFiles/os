@@ -32,8 +32,6 @@ static_assert(offsetof(impl::TCB, context) == 0);
 
 namespace impl {
 
-sync<uint64_t> OpenFile::read(char *, uint64_t) { co_return Syscall::EINVAL; }
-sync<uint64_t> OpenFile::write(char *, uint64_t) { co_return Syscall::EINVAL; }
 bool current_thread_dead() {
     auto *t = CCB::current()->current_thread;
     return t && t->zombie;
@@ -252,7 +250,7 @@ sync<int64_t> prepareExec(StrongRef<Node> file, StrongRef<Node> cwd, ExecFiles &
     if (!files.mainInfo.ok) co_return Syscall::ENOEXEC;
     if (!files.mainInfo.hasInterp) co_return 0;
 
-    auto result = co_await fs->find(cwd, files.mainInfo.interp);
+    auto result = co_await fs->find(cwd != nullptr ? cwd : fs->root, files.mainInfo.interp);
     if (result.error) co_return result.error;
     if (!co_await result.file->is_file()) co_return Syscall::EACCES;
 
@@ -402,7 +400,8 @@ sync<bool> startExec(TCB *t, StrongRef<Node> file, const ExecFiles &files,
 sync<StrongRef<TCB>> PCB::create(StrongRef<Node> init, uint64_t stack_size) {
     StrongRef<PCB> pcb{new PCB{provision_pid()}};
     pcb->self = WeakRef{pcb};
-    pcb->cwd = fs->root;
+    pcb->cwd = vfs::Location{fs->root, {}};
+    pcb->exe = init;
     { LockGuard g{pid_lock}; process_table.put(pcb->pid, WeakRef{pcb}); }
 
     StrongRef<TCB> thread = co_await pcb->create_thread();
@@ -416,7 +415,7 @@ sync<StrongRef<TCB>> PCB::create(StrongRef<Node> init, uint64_t stack_size) {
     char *envp[] = {nullptr};
     ExecFiles files{};
     StackInfo stack{};
-    const int64_t error = co_await prepareExec(init, pcb->get_cwd(), files);
+    const int64_t error = co_await prepareExec(init, pcb->get_cwd().node, files);
     bool ready = !error && measureStack(path, argv, envp, stack_size, stack) && fillRandom(stack);
     if (ready) {
         ready = co_await startExec(thread.operator->(), init, files, path, argv, envp, stack, stack_size);
@@ -436,6 +435,7 @@ sync<StrongRef<PCB>> PCB::fork(const UserContext &ctx) {
     child->self = WeakRef{child};
     child->ppid = pid;
     child->set_cwd(get_cwd());
+    child->set_exe(get_exe());
     {
         LockGuard g{signal_lock};
         for (int i = 0; i < PCB::NSIG; ++i) child->actions[i] = actions[i];
@@ -490,7 +490,7 @@ void free_strings(char **v) {
 sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, const char *path, char **argv, char **envp) {
     ExecFiles files{};
     StackInfo stack{};
-    int64_t error = co_await prepareExec(file, get_cwd(), files);
+    int64_t error = co_await prepareExec(file, get_cwd().node, files);
     uint64_t allowed;
     { LockGuard g{limit_lock}; allowed = stack_soft; }
     if (!error && !measureStack(path, argv, envp, allowed, stack)) {
@@ -540,6 +540,7 @@ sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, const char *path, char **
     alive.data() = 1;
 
     fd_table.exec_triggered();
+    set_exe(file);
 
     CCB::current()->current_thread = t;
     co_await VMM::reset(as);

@@ -34,6 +34,8 @@
 #include "async/poll_queue.h"
 #include "io/audio_abi.h"
 #include "io/console.h"
+#include "io/open_file.h"
+#include "filesystem/vfs.h"
 #include "memory/vmm.h"
 #include "io/ac97.h"
 #include "io/ps2.h"
@@ -44,41 +46,6 @@ class AddressSpace;
 struct TCB;
 bool current_thread_dead();
 bool current_signal_pending();
-
-enum FileType { SEEKING, CONSOLE, PIPE, INPUT, SOCKET, EPOLL, EVENTFD, TIMERFD, AUDIO };
-
-class SeekingFile;
-
-class OpenFile {
-    bool nonblocking = false; // Shared across duplicated descriptors
-
-protected:
-    OpenFile(FileType type, bool rd, bool wr) : rd(rd), wr(wr), type(type) {}
-
-public:
-    WeakRef<OpenFile> self;
-    const bool rd;
-    const bool wr;
-
-
-    virtual ~OpenFile() = default;
-
-    const FileType type;
-
-    // Notify poll_queue on readiness changes
-    PollQueue poll_queue;
-    virtual uint32_t poll_mask() { return Poll::IN | Poll::RDNORM | Poll::OUT | Poll::WRNORM; }
-
-    bool is_nonblocking() const { return __atomic_load_n(&nonblocking, __ATOMIC_ACQUIRE); }
-    void set_nonblocking(bool on) { __atomic_store_n(&nonblocking, on, __ATOMIC_RELEASE); }
-
-    SeekingFile* seeking() { return type == SEEKING ? (SeekingFile*)this : nullptr; }
-    virtual sync<uint64_t> read(char *buf, uint64_t len);
-    virtual sync<uint64_t> write(char *buf, uint64_t len);
-
-    Atomic<uint64_t> fd_refs{0};
-    virtual sync<void> close_cleanup() { co_return; }
-};
 
 void spawn_close_cleanup(StrongRef<OpenFile> f);
 
@@ -93,26 +60,38 @@ public:
 
     uint32_t poll_mask() override { return PS2::events_ready() ? Poll::IN | Poll::RDNORM : 0; }
 
-    sync<uint64_t> read(char *buf, uint64_t len) override{
-        co_return co_await PS2::read_events(buf, len, is_nonblocking());
-    }
-
-    sync<uint64_t> write(char *, uint64_t) override{
-        co_return Syscall::EBADF;
+    sync<int64_t> read(char *buf, uint64_t len) override {
+        co_return int64_t(co_await PS2::read_events(buf, len, is_nonblocking()));
     }
 };
 
 class SeekingFile : public OpenFile {
     Mutex<uint64_t> cursor{0};
-    bool append;
-    bool no_atime;
+
+    sync<void> touch_atime() {
+        if (status() & Syscall::O_NOATIME) co_return;
+        co_await file->edit_inode([] (Ext2Inode& inode) {
+            inode.atime = std::max(inode.atime, Sys::unix_time());
+        });
+    }
+
+    sync<void> touch_mtime() {
+        co_await file->edit_inode([] (Ext2Inode& inode) {
+            uint32_t now = Sys::unix_time();
+            inode.mtime = std::max(inode.mtime, now);
+            inode.ctime = std::max(inode.ctime, now);
+        });
+    }
 
 public:
     const StrongRef<Node> file;
-    SeekingFile(StrongRef<Node> file, bool rd, bool wr, bool append, bool no_atime) : OpenFile(SEEKING, rd, wr),
-    append(append), no_atime(no_atime), file(file) {}
+    SeekingFile(StrongRef<Node> file, bool rd, bool wr, uint32_t status)
+        : OpenFile(SEEKING, rd, wr, status), file(file) {}
 
-    sync<int64_t> seek(int64_t offset, uint64_t whence) {
+    bool fill_reads() const override { return true; }
+    StrongRef<Node> node() override { return file; }
+
+    sync<int64_t> seek(int64_t offset, uint64_t whence) override {
         auto proof = co_await cursor;
 
         int64_t target;
@@ -132,12 +111,9 @@ public:
         co_return target;
     }
 
-    sync<uint64_t> read(char *buf, uint64_t len) override {
-        if (!no_atime) {
-            co_await file->edit_inode([] (Ext2Inode& inode) {
-                inode.atime = std::max(inode.atime, Sys::unix_time());
-            });
-        }
+    sync<int64_t> read(char *buf, uint64_t len) override {
+        if (co_await file->is_dir()) co_return Syscall::EISDIR;
+        co_await touch_atime();
 
         auto proof = co_await cursor;
         if (proof.data() >= UINT32_MAX) co_return 0;
@@ -147,18 +123,82 @@ public:
         co_return read;
     }
 
-    sync<uint64_t> write(char *buf, uint64_t len) override {
-        co_await file->edit_inode([] (Ext2Inode& inode) {
-            inode.mtime = std::max(inode.mtime, Sys::unix_time());
-        });
+    sync<int64_t> write_user(const char *buf, uint64_t len) override {
+        auto proof = co_await file->write_lock;
+        co_return co_await OpenFile::write_user(buf, len);
+    }
 
+    sync<int64_t> write(const char *buf, uint64_t len) override {
         auto proof = co_await cursor;
-        if (append) proof.data() = co_await file->size_in_bytes();
-        if (proof.data() >= UINT32_MAX) co_return 0;
-        int64_t written = co_await file->write_all(proof.data(), std::min<uint64_t>(len, UINT32_MAX - proof.data()), buf);
-        if (written > 0) proof.data() += written;
+        uint64_t offset = proof.data();
+        if (status() & Syscall::O_APPEND) offset = co_await file->size_in_bytes();
+        if (offset >= UINT32_MAX) co_return Syscall::EFBIG;
+        int64_t written = co_await file->write_all(offset, std::min<uint64_t>(len, UINT32_MAX - offset), buf);
+        if (written > 0) {
+            proof.data() = offset + written;
+            co_await touch_mtime();
+        }
 
         co_return written;
+    }
+
+    sync<int64_t> pread(char *buf, uint64_t len, uint64_t offset) override {
+        if (co_await file->is_dir()) co_return Syscall::EISDIR;
+        co_await touch_atime();
+        if (offset >= UINT32_MAX) co_return 0;
+        co_return co_await file->read_all(offset, std::min<uint64_t>(len, UINT32_MAX - offset), buf);
+    }
+
+    sync<int64_t> pwrite(const char *buf, uint64_t len, uint64_t offset) override {
+        auto proof = co_await file->write_lock;
+        if (status() & Syscall::O_APPEND) offset = co_await file->size_in_bytes();
+        if (offset >= UINT32_MAX) co_return Syscall::EFBIG;
+        int64_t written = co_await file->write_all(offset, std::min<uint64_t>(len, UINT32_MAX - offset), buf);
+        if (written > 0) co_await touch_mtime();
+        co_return written;
+    }
+
+    sync<int64_t> ioctl(uint64_t cmd, uint64_t arg) override {
+        if (cmd != Syscall::FIONREAD || co_await file->is_dir()) co_return Syscall::ENOTTY;
+        uint64_t position = (co_await cursor).data();
+        uint64_t size = co_await file->size_in_bytes();
+        int count = position < size ? int(std::min<uint64_t>(size - position, INT32_MAX)) : 0;
+        co_return Syscall::copy_to_user((void*)arg, &count, sizeof(count)) ? 0 : Syscall::EFAULT;
+    }
+
+    sync<int64_t> mmap(void *addr, uint64_t length, int prot, int flags, uint64_t offset) override {
+        if (!rd) co_return Syscall::EACCES;
+        if (co_await file->is_dir()) co_return Syscall::ENODEV;
+        if ((flags & VMM::MAP_SHARED) && (prot & VMM::PROT_WRITE) && !wr) co_return Syscall::EACCES;
+        if ((flags & VMM::MAP_SHARED) && !wr) flags |= VMM::VMA_DENY_WRITE;
+        bool collision = false;
+        void *p = co_await VMM::mmap(addr, length, prot, flags, file, offset, &collision);
+        if (collision) co_return Syscall::EEXIST;
+        if (p == VMM::MAP_FAILED) co_return Syscall::EINVAL;
+        co_return (int64_t)(uintptr_t)p;
+    }
+
+    sync<int64_t> stat(FileStat &out) override {
+        co_return co_await vfs::stat(vfs::Location{file, {}}, out);
+    }
+
+    sync<int64_t> getdents(char *buf, uint64_t len) override {
+        auto proof = co_await cursor;
+        co_return co_await vfs::getdents(vfs::Location{file, {}}, proof.data(), buf, len);
+    }
+
+    sync<int64_t> fsync() override {
+        auto proof = co_await file->write_lock;
+        int64_t result = co_await VMM::flush_file(file);
+        co_await file->ext2->flush();
+        co_return result;
+    }
+
+    sync<int64_t> truncate(uint64_t length) override {
+        if (!wr || !co_await file->is_file()) co_return Syscall::EINVAL;
+        if (length > UINT32_MAX) co_return Syscall::EFBIG;
+        co_await VMM::truncate_file(file, uint32_t(length));
+        co_return 0;
     }
 };
 
@@ -167,17 +207,24 @@ class ConsoleFile : public OpenFile {
 public:
     ConsoleFile(bool debug) : OpenFile(CONSOLE, !debug, true), debug(debug) {}
 
-    sync<uint64_t> read(char *buf, uint64_t len) override {
-        if (debug) co_return -1;
+    uint32_t mode() const override { return Syscall::S_IFCHR | 0620; }
 
+    sync<int64_t> read(char *buf, uint64_t len) override {
+        if (debug) co_return Syscall::EINVAL;
         if (len == 0) co_return 0;
-        char ch = co_await Console::getch();
+        int ch;
+        if (nonblocking()) {
+            ch = co_await Console::try_getch();
+            if (ch < 0) co_return Syscall::EAGAIN;
+        } else {
+            ch = co_await Console::getch();
+        }
         if (ch == '\4') co_return 0;
-        buf[0] = ch;
+        buf[0] = char(ch);
         co_return 1;
     }
 
-    sync<uint64_t> write(char *buf, uint64_t len) override {
+    sync<int64_t> write(const char *buf, uint64_t len) override {
         if (debug) {
             print_lock();
             for (uint64_t i = 0; i < len; i++) putch(buf[i]);
@@ -185,6 +232,42 @@ public:
         } else co_await Console::write(buf, len);
 
         co_return len;
+    }
+
+    sync<int64_t> ioctl(uint64_t cmd, uint64_t arg) override {
+        struct Termios { uint32_t iflag, oflag, cflag, lflag; uint8_t line; uint8_t cc[19]; };
+        static_assert(sizeof(Termios) == 36);
+        struct Winsize { uint16_t rows, cols, xpixel, ypixel; };
+
+        switch (cmd) {
+        case Syscall::TCGETS: {
+            Termios t{};
+            t.cflag = 0000017 | 0000060 | 0000200;
+            co_return Syscall::copy_to_user((void*)arg, &t, sizeof(t)) ? 0 : Syscall::EFAULT;
+        }
+        case Syscall::TCSETS:
+        case Syscall::TCSETSW:
+        case Syscall::TCSETSF: {
+            Termios t;
+            co_return Syscall::copy_from_user(&t, (void*)arg, sizeof(t)) ? 0 : Syscall::EFAULT;
+        }
+        case Syscall::TIOCGWINSZ: {
+            Winsize w{24, 80, 0, 0};
+            co_return Syscall::copy_to_user((void*)arg, &w, sizeof(w)) ? 0 : Syscall::EFAULT;
+        }
+        case Syscall::FIONREAD: {
+            int count = !debug && Console::readable() ? 1 : 0;
+            co_return Syscall::copy_to_user((void*)arg, &count, sizeof(count)) ? 0 : Syscall::EFAULT;
+        }
+        default:
+            co_return Syscall::ENOTTY;
+        }
+    }
+
+    uint32_t poll_mask() override {
+        uint32_t ready = Poll::OUT | Poll::WRNORM;
+        if (!debug && Console::readable()) ready |= Poll::IN | Poll::RDNORM;
+        return ready;
     }
 };
 
@@ -250,11 +333,11 @@ public:
         return info;
     }
 
-    sync<uint64_t> read(char *, uint64_t) override {
-        co_return static_cast<uint64_t>(Syscall::EBADF);
+    sync<int64_t> read(char *, uint64_t) override {
+        co_return Syscall::EBADF;
     }
 
-    sync<uint64_t> write(char *user_src, uint64_t byte_count) override {
+    sync<int64_t> write_user(const char *user_src, uint64_t byte_count) override {
         if (byte_count == 0)
             co_return 0;
 
@@ -331,6 +414,15 @@ class PipeFile : public OpenFile {
         bool reader = true, writer = true;
         PipeFile* read_write_ends[2] = {nullptr, nullptr};
 
+        bool has_room(uint64_t bytes) const {
+            return pages < PIPE_CAPACITY || (tail != nullptr && FRAME_SIZE - tail->writeOffset >= bytes);
+        }
+        uint64_t buffered() const {
+            uint64_t n = 0;
+            for (auto *p = head; p; p = p->next) n += p->writeOffset - p->readOffset;
+            return n;
+        }
+
         ~State() {
             while (head) {
                 auto *old = head;
@@ -357,7 +449,7 @@ class PipeFile : public OpenFile {
       if (s.read_write_ends[1]) s.read_write_ends[1]->poll_queue.notify(ready_bitmask(s, false));
     }
 
-    PipeFile(StrongRef<State> state, bool read) : OpenFile(PIPE, read, !read), state(state) {}
+    PipeFile(StrongRef<State> state, bool read, uint32_t status) : OpenFile(PIPE, read, !read, status), state(state) {}
 
 public:
   uint32_t poll_mask() override {
@@ -382,14 +474,16 @@ public:
     ~PipeFile() override { close_endpoint(); }
     sync<void> close_cleanup() override { close_endpoint(); co_return; }
 
-    static std::pair<StrongRef<OpenFile>, StrongRef<OpenFile>> create() {
+    static std::pair<StrongRef<OpenFile>, StrongRef<OpenFile>> create(uint32_t status = 0) {
         StrongRef state{new State};
-        auto *read = new PipeFile{state, true}, *write = new PipeFile{state, false};
+        auto *read = new PipeFile{state, true, status}, *write = new PipeFile{state, false, status};
         state->read_write_ends[0] = read; state->read_write_ends[1] = write;
         return {StrongRef<OpenFile>{read}, StrongRef<OpenFile>{write}};
     }
 
-    sync<uint64_t> read(char *buf, uint64_t len) override {
+    uint32_t mode() const override { return Syscall::S_IFIFO | 0600; }
+
+    sync<int64_t> read_user(char *buf, uint64_t len) override {
         if (len == 0) co_return 0;
         auto &s = *state.operator->();
         s.lock.lock();
@@ -449,24 +543,22 @@ public:
         }
         notify_read_and_write_ends(s);
 
-        co_return read ? read : left ? Syscall::EFAULT : 0;
+        co_return read ? int64_t(read) : left ? Syscall::EFAULT : 0;
     }
 
-    sync<uint64_t> write(char *buf, uint64_t len) override {
+    sync<int64_t> write(const char *buf, uint64_t len) override {
         auto &s = *state.operator->();
         uint64_t written = 0;
         while (len > 0) {
             uint64_t writing = std::min(len, PIPE_BUF);
             LockGuard g{s.lock};
             // Reserve enough room before copying any of this atomic chunk.
-            while (s.reader && s.pages == PIPE_CAPACITY &&
-                   (s.tail == nullptr || FRAME_SIZE - s.tail->writeOffset < writing)) {
-                if (is_nonblocking())
-                  co_return written ? written : Syscall::EAGAIN;
-                if (co_await s.writable.wait(s.lock)) co_return written ? written : Syscall::EINTR;
+            while (s.reader && !s.has_room(writing)) {
+                if (is_nonblocking()) co_return written ? int64_t(written) : Syscall::EAGAIN;
+                if (co_await s.writable.wait(s.lock)) co_return written ? int64_t(written) : Syscall::EINTR;
                 if (current_thread_dead()) co_return written;
             }
-            if (!s.reader) co_return written == 0 ? Syscall::EPIPE : written;
+            if (!s.reader) co_return written == 0 ? Syscall::EPIPE : int64_t(written);
 
             while (writing > 0) {
                 if (s.tail == nullptr || s.tail->writeOffset == FRAME_SIZE) {
@@ -492,6 +584,16 @@ public:
         }
 
         co_return written;
+    }
+
+    sync<int64_t> ioctl(uint64_t cmd, uint64_t arg) override {
+        if (cmd != Syscall::FIONREAD) co_return Syscall::ENOTTY;
+        int count;
+        {
+            LockGuard g{state->lock};
+            count = int(std::min<uint64_t>(state->buffered(), INT32_MAX));
+        }
+        co_return Syscall::copy_to_user((void*)arg, &count, sizeof(count)) ? 0 : Syscall::EFAULT;
     }
 };
 
@@ -641,23 +743,41 @@ struct FileDescriptorTable {
         return newFd;
     }
 
-    // Copy ownership under the table lock; the caller may safely suspend.
-    StrongRef<OpenFile> get(uint64_t fd) {
+    int64_t dup_min(uint64_t oldFd, uint64_t min, bool cloexec) {
         LockGuard g{lock};
-        if (fd >= capacity || is_free(fd)) return {};
-        return table[fd].file;
+        if (oldFd >= capacity || is_free(oldFd)) return Syscall::EBADF;
+        if (min >= MAX_FDS) return Syscall::EINVAL;
+
+        uint64_t fd = min;
+        while (fd < capacity && !is_free(fd)) fd++;
+        if (fd >= MAX_FDS) return Syscall::EMFILE;
+        if (fd >= capacity) resize(fd + 1);
+
+        table[fd] = FileDescriptor{table[oldFd].file, cloexec};
+        free_fds[fd/64] &= ~(1ull << (fd % 64));
+        if (fd == next_fd) find_next();
+
+        return fd;
     }
 
     int64_t get_cloexec(uint64_t fd) {
         LockGuard g{lock};
         if (fd >= capacity || is_free(fd)) return Syscall::EBADF;
-        return table[fd].close_on_exec;
+        return table[fd].close_on_exec ? Syscall::FD_CLOEXEC : 0;
     }
+
     int64_t set_cloexec(uint64_t fd, bool cloexec) {
         LockGuard g{lock};
         if (fd >= capacity || is_free(fd)) return Syscall::EBADF;
         table[fd].close_on_exec = cloexec;
         return 0;
+    }
+
+    // Copy ownership under the table lock; the caller may safely suspend.
+    StrongRef<OpenFile> get(uint64_t fd) {
+        LockGuard g{lock};
+        if (fd >= capacity || is_free(fd)) return {};
+        return table[fd].file;
     }
 
     void do_close(uint64_t fd) {
@@ -922,16 +1042,27 @@ struct PCB {
 
 private:
     SpinLock cwd_lock;
-    StrongRef<Node> cwd;
+    vfs::Location cwd;
 public:
-    StrongRef<Node> get_cwd() {
+    vfs::Location get_cwd() {
         LockGuard g{cwd_lock};
         return cwd;
     }
-    void set_cwd(StrongRef<Node> dir) {
+    void set_cwd(vfs::Location dir) {
         LockGuard g{cwd_lock};
         cwd = dir;
     }
+    private:
+        StrongRef<Node> exe{};
+    public:
+        StrongRef<Node> get_exe() {
+            LockGuard g{cwd_lock};
+            return exe;
+        }
+        void set_exe(StrongRef<Node> file) {
+            LockGuard g{cwd_lock};
+            exe = file;
+        }
 
     // owned by the parent until wait_child reaps it
     StrongRef<PCB> children{};

@@ -32,7 +32,8 @@ KERNEL = build/kernel.elf
 
 # ivshmem BAR requires power-of-two ramdisk size
 BOOT_IMAGE = build/boot.img
-RAMDISK_BYTES = 128M
+RAMDISK_BYTES ?= 128M
+DISK_SIZE ?= ${RAMDISK_BYTES}
 
 # QEMU's disks for the test whose disk image is $1
 qemu_disk_flags = -drive file=${BOOT_IMAGE},index=0,media=disk,format=raw,file.locking=off \
@@ -72,6 +73,10 @@ UTCS_OPTS ?= -O3
 
 CFLAGS := ${UTCS_OPTS} -std=gnu18 -Wall -Werror @common.flags
 CCFLAGS := ${UTCS_OPTS} -std=gnu++23 -Wall -Werror @common.flags
+
+ifneq (${SYSCALL_TRACE},)
+CPPFLAGS += -DSYSCALL_TRACE
+endif
 LDFLAGS = \
     @common.flags \
     -nostdlib \
@@ -239,7 +244,7 @@ check_compiler:
 # Rebuild when compiler changes
 build/compiler: check_compiler
 	@mkdir -p build
-	@echo "${CXX} ${CXX_VERSION}" | cmp -s - $@ || echo "${CXX} ${CXX_VERSION}" > $@
+	@echo "${CXX} ${CXX_VERSION} ${CPPFLAGS}" | cmp -s - $@ || echo "${CXX} ${CXX_VERSION} ${CPPFLAGS}" > $@
 
 # if ccache is installed, CCACHE will be set to its path
 CCACHE ?= ${shell command -v ccache 2> /dev/null}
@@ -268,10 +273,16 @@ LIMINE_FILES := limine.conf limine/limine-bios.sys limine/BOOTX64.EFI
 # every disk image has 4K blocks
 BLOCK_SIZE = 4096
 
-MKFS = mkfs.ext2 -q -b ${BLOCK_SIZE} -i ${BLOCK_SIZE} -d ${TESTS_DIR}/$*.dir  -I 128 -t ext2 ${TEST_BUILD}$*.data
+MKFS = mkfs.ext2 -q -b ${BLOCK_SIZE} -i ${BLOCK_SIZE} -d ${TESTS_DIR}/$*.dir  -I 128 -t ext2 ${TEST_BUILD}$*.data ${DISK_SIZE}
 
+${TEST_BUILD}disk_size: check_disk_size
+	@mkdir -p ${TEST_BUILD}
+	@echo "${DISK_SIZE} ${RAMDISK_BYTES}" | cmp -s - $@ || echo "${DISK_SIZE} ${RAMDISK_BYTES}" > $@
+
+check_disk_size: ;
+.PHONY: check_disk_size
 # (made again when the test's init is: make -C tN.dir builds it)
-${TEST_DATA} : ${TEST_BUILD}%.data : Makefile ${TESTS_DIR}/%.dir/sbin/init
+${TEST_DATA} : ${TEST_BUILD}%.data : Makefile ${TESTS_DIR}/%.dir/sbin/init ${TEST_BUILD}disk_size
 	@mkdir -p ${TEST_BUILD}
 	@rm -f ${TEST_BUILD}$*.data
 	truncate -s ${RAMDISK_BYTES} ${TEST_BUILD}$*.data

@@ -287,6 +287,7 @@ extern sync<int> mprotect(uintptr_t addr, std::size_t length, int prot);
 extern sync<int> munmap(void *addr, std::size_t length);
 extern sync<int> madvise(uintptr_t addr, std::size_t length, int advice);
 extern sync<void> truncate_file(StrongRef<Node> file, uint32_t length);
+extern sync<int64_t> flush_file(StrongRef<Node> file);
 // Returns the number of bytes not copied on a user-memory fault (zero on success).
 extern "C" std::size_t copy_user_(void *dst, const void *src, std::size_t length);
 extern "C" std::size_t store_user32_(uint32_t *dst, uint32_t value);

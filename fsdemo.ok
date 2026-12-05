@@ -1,0 +1,47 @@
+*** filesystem demo on the course kernel
+Press Space for a slow, recorded run. Automated input runs straight through.
+
+== Setup ==
+  mkdir /tmp/fsdemo, stage/, world/            -> ext2, 4096-byte blocks
+
+== File descriptors, paths, /dev/null, /dev/zero ==
+  file = "abcdefgh", seek fd 6 to 2, read fd 20 -> 'c' (shared offset)
+  ioctl(FIONREAD) on fd 21, a dup3 copy        -> 5 bytes left to read
+  fork + exec: fd 20 plain, fd 21 CLOEXEC      -> 20 still open, 21 closed
+  open /tmp/fsdemo/./stage/../world            -> world dir (inode 21)
+  write 1 byte to /dev/null, then read         -> 1 written, 0 read (EOF)
+  read 4 bytes from /dev/zero                  -> 00 00 00 00
+
+== File info, truncate, listing, mmap writeback ==
+  create world/save = "world-v1"               -> inode 22, 8 bytes
+  stat, fstatat, statx on world/save           -> all: inode 22, 8 bytes
+  access: exists? readable? runnable?          -> yes, yes, no (EACCES)
+  lstat vs stat on /proc/self/exe              -> symlink vs regular file
+  ftruncate stage/pending to 4, then to 8      -> "worl" + 4 zero bytes
+  write "world-v2" into an mmap of pending     -> read() sees "world-v2"
+  fsync(pending) with the mapping still live   -> 0, pages on disk
+  getdents64 on stage/                         -> ., .., pending
+
+== Rename, directories, unlink, /proc, random ==
+  rename pending -> save, RENAME_NOREPLACE     -> EEXIST, save is kept
+  rename stage/pending -> world/save           -> 0
+  open world/save again                        -> "world-v2" (inode 23)
+  read the fd opened before the rename         -> "world-v1" (inode 22, 0 links)
+  mkdir stage/nested                           -> 0
+  mv stage/nested -> world/nested              -> nested/.. = inode 21 (world)
+  rmdir world (still has files)                -> ENOTEMPTY
+  rmdir world/nested (empty)                   -> 0
+  unlink stage/unlinked while it is open       -> open() by name: ENOENT
+  read the still-open fd                       -> "still here"
+  readlink /proc/self/exe                      -> /sbin/init
+  mmap world/save, read /proc/self/maps        -> lists it as rw-s
+  getrandom(32 bytes)                          -> 32 bytes
+  getrandom with an unknown flag               -> EINVAL
+  read 32 bytes from /dev/random               -> 32 bytes
+  read 32 bytes from /dev/urandom              -> 32 bytes
+  statfs(path) vs fstatfs(fd)                  -> both: ext2, 32768 blocks
+  fchdir(world fd), then getcwd                -> /tmp/fsdemo/world
+  relative rename, truncate(2), unlink         -> open fd reads "da"
+  write, fsync, read back a 12 MiB file        -> 3072 pages match
+
+*** filesystem demo passed

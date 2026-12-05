@@ -27,7 +27,7 @@ public:
     LockGuard g{spin}; return mask_locked();
   }
 
-  sync<uint64_t> read(char* buffer, uint64_t len) override {
+  sync<int64_t> read(char* buffer, uint64_t len) override {
     LockGuard g{spin};
     if (len < 8) co_return Syscall::EINVAL;
     while (pending_wakes == 0) {
@@ -40,7 +40,7 @@ public:
     co_return 8;
   }
 
-  sync<uint64_t> write(char* buffer, uint64_t len) override {
+  sync<int64_t> write(const char* buffer, uint64_t len) override {
     if (len < 8) co_return Syscall::EINVAL;
     uint64_t newVal; memcpy(&newVal, buffer, 8);
     if (newVal == ~uint64_t(0)) co_return Syscall::EINVAL;

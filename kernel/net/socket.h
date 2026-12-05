@@ -153,8 +153,10 @@ public:
   virtual int64_t setsockopt(int level, int name, const uint8_t *value, uint32_t len);
   virtual int64_t getsockopt(int level, int name, uint8_t *value, uint32_t &len);
 
-  sync<uint64_t> read(char *buf, uint64_t len) override;
-  sync<uint64_t> write(char *buf, uint64_t len) override;
+  sync<int64_t> read(char *buf, uint64_t len) override;
+  sync<int64_t> write(const char *buf, uint64_t len) override;
+  sync<int64_t> read_user(char *ubuf, uint64_t len) override;
+  sync<int64_t> write_user(const char *ubuf, uint64_t len) override;
 
   void set_error(int64_t error) { __atomic_store_n(&pending_error, error, __ATOMIC_RELEASE); }
   int64_t take_error() { return __atomic_exchange_n(&pending_error, 0, __ATOMIC_ACQ_REL); }

@@ -82,7 +82,7 @@ public:
     update();
     return expirations ? Poll::IN | Poll::RDNORM : 0;
   }
-  sync<uint64_t> read(char *buffer, uint64_t len) override {
+  sync<int64_t> read(char *buffer, uint64_t len) override {
     if (len < 8) co_return Syscall::EINVAL;
     LockGuard g{lock};
     update();

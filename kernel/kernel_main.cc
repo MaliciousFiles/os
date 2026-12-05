@@ -18,11 +18,15 @@
 #include "filesystem/ext2.h"
 #include "lib/handle_queue.h"
 #include "kernel_main.h"
+#include "filesystem/vfs.h"
+#include "io/devices.h"
 #include "machine/machine.h"
 #include "structures/pcb.h"
 #include "lib/print.h"
 #include "filesystem/ramdisk.h"
 #include "lib/shared.h"
+#include "filesystem/vfs.h"
+#include "filesystem/procfs.h"
 #include "io/ps2.h"
 #include "machine/ioapic.h"
 
@@ -41,6 +45,15 @@ async<void> kernel_main() {
     StrongRef<BlockIO> ide{new RamDisk(0)};
     Net::virtio_net_init();
     fs = co_await Ext2::mount(ide);
+    vfs::init();
+    devices::init();
+    procfs::init();
+
+    if ((co_await fs->find(fs->root, "tmp")).error == Syscall::ENOENT) {
+        char tmp[] = "tmp";
+        auto made = co_await fs->create(fs->root, tmp, 01777, Ext2Inode::Directory, true);
+        if (made.error != 0) KPRINT("no /tmp: error ?\n", Dec(-made.error));
+    }
 
     StrongRef<Node> init = (co_await fs->find(fs->root, "/sbin/init")).file;
     ASSERT(init != nullptr);
