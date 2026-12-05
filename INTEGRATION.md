@@ -1,9 +1,39 @@
 # Integration notes
 
-This is a local integration of PRs 1–7, not a claim that Minecraft or a Linux
-JVM already runs. Exact upstream revisions and merge commits are recorded in
-[INTEGRATED_GROUPS.md](INTEGRATED_GROUPS.md). The initial integration was
-published to `main` at `8b3ecfd` after approval.
+PRs 1–7 were integrated and published to `main` at `8b3ecfd` after approval.
+Commands, test observations and the per-PR kernel checklist are in
+[TESTING.md](TESTING.md). This is not a claim that Minecraft or a Linux JVM runs.
+
+## Integrated revisions
+
+Repository: `MaliciousFiles/os`. Fixed pre-integration `main`:
+`807f9d105cfdc240787a49caca032b9213ba4bce` (`update .gitignore`).
+These are the source revisions integrated, not necessarily current PR tips.
+
+| PR / subsystem | Integrated source commit | Merge commit |
+|---|---|---|
+| [1](https://github.com/MaliciousFiles/os/pull/1) Input | `9b3d9b50884c317a6595eb3b94f9d769b26d8888` | `3e7dbee60a36c4be709a5a3a7ee20a343bbecaab` (via PR2) |
+| [2](https://github.com/MaliciousFiles/os/pull/2) Graphics | `eb8ba6f0b781864918403aad394bbda7f02cdca7` | `3e7dbee60a36c4be709a5a3a7ee20a343bbecaab` |
+| [3](https://github.com/MaliciousFiles/os/pull/3) ELF | `40fc8dd62dd63cefa672568a8533f76ca2c49191` | `7bcee30ffd3cd78852e82b40bade5712c7214223` |
+| [4](https://github.com/MaliciousFiles/os/pull/4) VM | `33c3c7f004f03f70ecffce7af0a283c81d8b02bb` | `3e7dbee60a36c4be709a5a3a7ee20a343bbecaab` (via PR2) |
+| [5](https://github.com/MaliciousFiles/os/pull/5) Audio | `790c8295bbcefefb419c6e77e271a2753d9ac1d4` | `ed420b5d3f8c81bdc154a089345e5e763dc2fe10` |
+| [6](https://github.com/MaliciousFiles/os/pull/6) Syscalls/signals | `94b759754db33c2aa78be70fdc188f71092d2aee` | `a5e5448c78066e3ee4d95ac67abbfe992b9fbe3d` |
+| [7](https://github.com/MaliciousFiles/os/pull/7) Networking | `9d7c484152da07d5c1b0266db80e50d8d2ba8d11` | `91a6051a2268ef561b81cc035f2325d0335fe93f` |
+| [8](https://github.com/MaliciousFiles/os/pull/8) Filesystem | `40cd3cb809faa81dcc1b667ccf28833f2225144d` | `df680244e0ee0e5d5ad71251515b1d92b60e0fad` |
+
+PR8 integration started from local/remote `main`
+`d30bc5a032bb1169f9b585f20a5d0f02e9eb65e3` (`organize tests`). It is local;
+JVM/JRE-image work is still not supplied. Integration follow-ups are separate
+commits; PR branches were not
+modified. For later updates, fetch the PR and compare against its source SHA:
+
+```sh
+git fetch origin refs/pull/7/head:refs/remotes/origin/pr/7
+git diff 9d7c484152da07d5c1b0266db80e50d8d2ba8d11 origin/pr/7
+```
+
+Inspect rebased histories before applying updates; do not overwrite integration
+fixes by blindly replacing files with upstream versions.
 
 ## Merge order and per-PR changes
 
@@ -19,6 +49,7 @@ Integration follow-up commits:
 | `264f5fc` | `WaitingThread` on `SignalWait`, separate callback timers retained |
 | `78185e0` | Remaining Event audit/conversions and shared randomness/ELF ASLR policy |
 | `c35661a` | Default devices, ramdisk sizing, VNC, honest test results and integration regression |
+| `c62531a` | PR8 audio/VM/descriptor-limit compatibility, shared randomness, unchanged fixture relocation and integration regression |
 
 ### PR1 — Input
 
@@ -134,6 +165,31 @@ Integration follow-up commits:
   poll watcher and the now-interruptible `WaitingThread`.
 - Unioned fd types, syscalls and errno definitions while removing duplicates.
 
+### PR8 — Filesystem
+
+- Retained its VFS/pseudo-filesystem, ext2 namespace/metadata/writeback,
+  descriptor operations, terminal ioctls, `/proc/self/{exe,maps}`, random
+  devices, `getrandom`, disk-size override and syscall tracing.
+- Restored PR5's GET_INFO/STOP audio ioctls as `AudioFile::ioctl` overrides
+  under PR8's virtual dispatch. Kept existing audio/input special open paths;
+  no device-registry migration or new infrastructure was retained.
+- Adapted the audio tests to PR8's signed `OpenFile` returns, `node()` accessor
+  and `write_user` entry point. Assertions and test cases are unchanged.
+- Changed PR8's `flush_file` VMA scan from linked-list iteration to PR4's
+  existing `vma_first`/`vma_next` tree traversal.
+- Made PR8's `dup_min` obey PR6's `soft_limit`, like existing open/dup paths.
+- Reused `kernel/machine/random.*` for random-device/getrandom bytes instead
+  of a second PRNG. The fallback remains noncryptographic; ELF's strict
+  hardware-random requirement is unchanged.
+- Moved original `t0`, `t1`, `t2`, `fsdemo` fixtures to `tests/filesystem/`
+  without changing their code/data/expected output. Added `integration_fs`
+  for shared mmap/mprotect/fsync/proc maps, descriptor limits/shared flags,
+  and random syscall/device dispatch.
+- Validation: filesystem 5/5 at SMP=1/4; original regressions 19/19 at SMP=1,
+  18/19 at SMP=4 (the previously observed `net_poll` datagram-order failure).
+  Audio retains 3,345 checks per CPU configuration; WAV/no-device tests pass.
+  Existing readiness gaps and the SMP=1 audio-exit failure are not repaired.
+
 ## Shared infrastructure decisions
 
 - One interruptible waiter list (`SignalWait`) plus callback timers
@@ -154,87 +210,15 @@ Integration follow-up commits:
 - Test results now require clean kernel shutdown and reject timeouts and
   assertions, not just matching stdout. Empty expected output can no longer
   turn a hanging demo into a false pass.
-- No new device registry, generic virtual ioctl layer, filesystem,
-  `/proc`, or general `/dev` infrastructure was introduced. Existing special
-  audio/input open paths are retained for the later filesystem integration.
+- PRs 1–7 introduced no generic filesystem/device layer. PR8 now supplies its
+  own VFS and virtual ioctl interface; integration adds no competing framework.
+  Existing audio/input special open paths remain unchanged.
 
-## Validation and reproduction
+## Validation
 
-Builds and large generated data were kept in `/tmp/opencode/integ`, not the
-home checkout. Source the course environment before builds:
-
-```sh
-source /u/mtr2462/cs439h/.env
-make -s build/kernel.elf -j16
-make -s -C user ../tests/regression/integration_waits.dir/sbin/init
-make -s integration_waits.test
-make -s -f tests/audio/Makefile -j4 run
-make -s -C tests/audio/hardware run
-```
-
-The top-level Makefile uses checked-in user binaries; it does not rebuild
-them. Rebuild a changed test with `user/Makefile` before running it.
-
-Validated regression set: `vm_layout dynhello fulltest mprotect clocks
-futex_timeouts jvm_clone jvm_condtimed jvm_threads jvm_tls process_info
-signal_eintr http_example net_demo net_poll net_socketpair net_udp tcp`.
-All 18 passed with the integrated kernel and default hardware.
-Together with `integration_waits`, all 19 finite regressions passed at both
-SMP=1 (one virtual CPU) and SMP=4 (four virtual CPUs), with clean shutdown.
-
-- Audio kernel tests: 3,345 checks, zero failures at both SMP=1 and SMP=4.
-- Audio hardware: tone output and captured WAV validation pass; the explicit
-  no-audio-device test passes.
-- `integration_waits`: eventfd read/write, poll/epoll, timerfd, Unix socket
-  read/write/accept, TCP accept/read and partial `MSG_WAITALL`, UDP, input
-  read/poll interruption, and input shared `O_NONBLOCK` pass.
-  It also initializes a framebuffer surface and presents one frame, providing
-  a finite graphics smoke test without rewriting the interactive demos.
-- PS/2 monitor injection: keyboard, mouse motion/buttons, and Escape events
-  arrived with AC97 attached and init exited. PR1's `.ok` is empty, so this
-  interactive test's output comparison reports failure even for a correct run.
-- Check debug logs for `PROCESSOR SHUTDOWN` as well as stdout: an output-only
-  comparison can hide a panic after init prints its expected output. The base
-  Makefile now enforces this check.
-- Before the test-directory cleanup, a full `make test` also ran `demo2` (Bad Apple), `graphics_demo`,
-  `graphics_test`, and `window_test`. These timed out at 30 seconds; they are
-  not passing finite regressions. The old harness falsely passed the three
-  with empty expected output. No demo code was removed or rewritten here.
-  In particular, the source of `graphics_test` reads an uninitialized
-  `graphics_surface` and loops forever; that demo needs graphics-group review.
-  They now live in `tests/demos/` and are explicitly selected with
-  `TESTS_DIR=tests/demos`; default `make test` runs the 19 finite regressions.
-- The finite integration regression also passed using the VNC display backend.
-
-## Remaining work (not implemented here)
-
-The filesystem/pseudo-filesystem group and JVM bring-up group have not supplied
-PRs in this batch. A working JRE/game disk image, Linux `/proc` and general
-`/dev` compatibility, and real JVM/Minecraft bring-up are not demonstrated.
-Graphics/input/audio demos are not proof of LWJGL/OpenGL/JVM compatibility.
-Missing requirements should go back to their owning groups rather than being
-silently implemented as integration infrastructure.
-
-## Remote graphics, input, and audio
-
-QEMU already provides virtualization; no container or replacement for SSH is
-needed. After rebuilding the custom QEMU with VNC support:
-
-```sh
-# Laptop: keep this SSH connection open.
-ssh -L 5901:127.0.0.1:5901 user@server
-
-# Server: source the course environment and run in the integration tree.
-make graphics_demo.test TESTS_DIR=tests/demos QEMU_DISPLAY=vnc=127.0.0.1:1 QEMU_TIMEOUT=300
-```
-
-Connect a laptop VNC viewer to `127.0.0.1:5901`. It receives graphics and sends
-keyboard/mouse input. The server's VNC listener is bound to loopback only.
-Interactive demos may intentionally run until the timeout and therefore do
-not produce passing automated test results.
-
-X11 forwarding (`ssh -X` or `ssh -Y`) would require a GTK/SDL QEMU build, which
-this build does not provide. Neither X11 forwarding nor this VNC setup forwards
-audio. The AC97 guest device is present, but the default host backend is silent.
-Use the hardware WAV test for captured sound; live remote playback requires a
-separate supported audio backend and tunnel, not a container.
+The 19 finite regressions passed at SMP=1 and SMP=4; audio playback-state,
+hardware WAV and no-device tests passed. `integration_waits` covers framebuffer
+presentation, signal interruption across fd/socket/poll waits, preserved TCP
+partial results and shared input flags. VNC and injected PS/2 events were also
+validated with AC97 attached. Subsequent readiness probes found additional
+gaps, including an SMP=1 audio-exit triple fault: see [TESTING.md](TESTING.md).

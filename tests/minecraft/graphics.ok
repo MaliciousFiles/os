@@ -1,0 +1,16 @@
+PASS graphics_info
+PASS graphics_surface_allocate
+PASS graphics_full_present
+PASS graphics_dirty_present
+PASS graphics_bad_format
+PASS graphics_short_stride
+PASS graphics_bounds
+PASS graphics_surface_allocate
+PASS graphics_full_present
+PASS graphics_dirty_present
+PASS graphics_bad_format
+PASS graphics_short_stride
+PASS graphics_bounds
+DEFER graphics_pixel_readback_visual_correctness_and_frame_pacing
+DEFER graphics_lwjgl_jni_gl_context_textures_shaders_window_layer
+COMPLETE

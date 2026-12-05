@@ -1,0 +1,21 @@
+PASS vm_heap_reserve_256m
+PASS vm_commit_middle
+PASS vm_commit_zero_and_write
+PASS vm_guard_fault
+PASS vm_decommit
+PASS vm_recommit
+PASS vm_dontneed_zero
+PASS vm_unmap_reservation
+PASS vm_jit_rw_to_rx
+PASS vm_flag_MAP_NORESERVE
+PASS vm_flag_MAP_STACK
+PASS vm_flag_MAP_GROWSDOWN
+PASS vm_flag_MAP_POPULATE
+PASS vm_flag_MAP_HUGETLB
+PASS vm_mincore
+PASS vm_madv_free
+PASS vm_madv_hugepage
+PASS vm_mlock
+PASS vm_mremap
+DEFER vm_oom_recovery_refcount_stress_smp_shootdown_and_topdown_layout
+COMPLETE

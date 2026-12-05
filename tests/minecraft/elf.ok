@@ -1,0 +1,25 @@
+PASS elf_argv
+PASS elf_aux_phdr
+PASS elf_aux_phent
+PASS elf_aux_phnum
+PASS elf_aux_pagesz
+PASS elf_aux_entry
+PASS elf_aux_random
+PASS elf_aux_execfn
+PASS elf_aux_clktck
+PASS elf_aux_secure
+PASS elf_aux_identity
+PASS elf_aux_identity
+PASS elf_aux_identity
+PASS elf_aux_identity
+PASS elf_aux_hwcap_present
+PASS elf_exec_argv_envp
+PASS elf_dynamic_argv
+PASS elf_dynamic_main_tls
+PASS elf_dlopen
+PASS elf_dlsym_dynamic_tls
+PASS elf_glibc_pthread_tls_isolation
+PASS elf_dlclose
+PASS elf_dynamic_exec
+DEFER elf_libjvm_lwjgl_dependencies_and_actual_jre
+COMPLETE

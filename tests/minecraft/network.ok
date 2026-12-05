@@ -1,0 +1,19 @@
+PASS net_loopback_listen
+PASS net_nonblocking_connect
+PASS net_accept4
+PASS net_connect_epollout
+PASS net_connect_so_error
+PASS net_tcp_nodelay
+PASS net_keepalive
+PASS net_send
+PASS net_nio_selector
+PASS net_receive_payload
+PASS net_shutdown
+PASS net_eof
+PASS net_peername
+PASS net_selector_wakeup
+PASS net_ppoll
+PASS net_select
+PASS net_pselect6
+DEFER net_dns_external_tcp_udp_loss_backpressure_ipv6_java_nio
+COMPLETE

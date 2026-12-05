@@ -1,0 +1,11 @@
+PASS audio_open
+PASS audio_format_info
+PASS audio_pcm_48k_stereo_s16
+PASS audio_dup
+PASS audio_nonlast_close
+PASS audio_stop
+PASS audio_stopped_epipe
+PASS audio_last_close
+PASS audio_restart
+DEFER audio_openal_shared_library_mixing_streaming_lwjgl_and_captured_waveform
+COMPLETE

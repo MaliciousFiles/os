@@ -1,0 +1,15 @@
+PASS input_open
+PASS input_record_abi
+PASS input_empty_nonblocking
+PASS input_poll_idle
+PASS input_epoll_register
+PASS input_epoll_idle
+PASS input_shared_flags
+INPUT_READY
+PASS input_injected_key_press_release
+PASS input_injected_relative_xy
+PASS input_injected_button_press_release
+PASS input_injected_scroll
+DEFER input_modifiers_repeat_overflow_focus_and_grab
+DEFER input_lwjgl_native_translation_not_custom_stream_alone
+COMPLETE
